@@ -2,17 +2,19 @@
 // judgement + the site's own counts), every shown look (harmony, one weaker piece with a better owned swap)
 // and proposes new looks and capsules from owned items — proposals only, «Додати / Ні». An item worth
 // replacing becomes an open purchase «замінить: …». Runs after changes and weekly; text only, never pictures.
-import type { DB, Item, Job, Need, Season, SlotRef, Slots, Suggestion } from './schema.ts';
+import type { Capsule, DB, Item, Job, Need, Season, SlotRef, Slots, Suggestion } from './schema.ts';
 import { CATEGORIES, SEASONS, emptySlots } from './schema.ts';
 import { newId, now } from './store.ts';
 import { focusLine, replyLanguage } from './person.ts';
 import { CATEGORY_UK, ownedItems } from './analysis.ts';
 import { SCORE_SCALE, SLOT_CATEGORIES, currentPeriod, eyewearBlocked, hasPieces, isBlockedEyewear, isComplete, itemUsage, openSuggestions, siteLooks, weakPiece } from '../src/lib.ts';
 import { hiddenLookIds, isCapsuleHidden } from '../src/rating.ts';
-import { placeLook, placePurchaseInSet, requireParentCapsule, stripFromSets } from './capsule-membership.ts';
-import { alreadySeen, refusedPieces } from '../src/look-memory.ts';
-import { buysFitSet, capsuleSet, fashionCapsules, freePlaces, inSavedSet, pieceGroup, pieceKey, sameTitle } from '../src/capsule-pieces.ts';
+import { assertFitsCapsule, placeLook, placePurchaseInSet, requireParentCapsule, stripFromSets } from './capsule-membership.ts';
+import { alreadySeen, refusedPieces, sameComposition } from '../src/look-memory.ts';
+import { buysFitSet, capsuleSet, fashionCapsules, freePlaces, inSavedSet, matchingNeed, pieceGroup, pieceKey, sameTitle } from '../src/capsule-pieces.ts';
+import { addVariant, closeLook, exactComposition } from './variants.ts';
 import { fitPromptBlock } from './fit.ts';
+import { allCompositions, targetOf, uniqueTargets, type TargetIn } from '../src/look-variation.ts';
 
 const str = { type: 'string' } as const;
 const ids = { type: 'array', items: str } as const;
@@ -61,7 +63,8 @@ export interface AdviseReply {
 export interface AdviceOutcome {
   note: string;
   covered: { itemId: string; needId: string; reason: string }[];
-  modifiedLookIds: string[];
+  /** Looks (ids) and variants whose pieces changed. */
+  modifiedLookIds: TargetIn[];
   createdNeedIds: string[];
 }
 
@@ -194,6 +197,11 @@ const lookScore = (n: unknown) => Math.max(0, Math.min(10, Math.round((Number(n)
 
 /** Item revisions and look versions the advisor sees when its prompt is built: ratings and look scores are stamped with these, so a change made meanwhile is rated again. */
 export const seenRevs = (db: DB) => new Map<string, number>([...itemsToRate(db).map((i) => [i.id, i.rev] as const), ...siteLooks(db).map((l) => [l.id, l.version] as const)]);
+/**
+ * The composition of every shown look when the advisor's prompt is built. «Зробити головним» can swap two outfits that
+ * share a version number, so a late score is matched by pieces, not only by version.
+ */
+export const seenLookSlots = (db: DB) => new Map<string, Slots>(siteLooks(db).map((l) => [l.id, structuredClone(l.slots)] as const));
 const text = (v: unknown, n: number) => String(v ?? '').trim().slice(0, n);
 
 /**
@@ -212,10 +220,10 @@ function slotsFrom(o: Outfit, owned: Map<string, Item>, eyewear: Set<string>): S
 }
 
 /** Saves the advisor's answer: ratings, look advice, new proposals (valid open ones stay), replacement purchases. */
-export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<string, number>): AdviceOutcome {
+export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<string, number>, lookSlots?: Map<string, Slots>): AdviceOutcome {
   const at = now();
   const owned = new Map(advisable(db).map((i) => [i.id, i] as const));
-  const modified: string[] = [];
+  const modified: TargetIn[] = [];
   const createdNeedIds: string[] = [];
   let rated = 0;
   let replaced = 0;
@@ -255,6 +263,9 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
   for (const r of reply.looks ?? []) {
     const look = shown.get(r.id);
     if (!look || currentLookScore(look) !== null) continue;
+    // The look now shows another outfit than the one the advisor scored (promoted meanwhile): the score is not its.
+    const scored = lookSlots?.get(look.id);
+    if (scored && !sameComposition(db, look.slots, scored)) continue;
     const rejected = look.advice?.rejected ?? [];
     const slot = SLOT_KEYS.find((k) => look.slots[k].some((x) => x.kind === 'item' && x.id === r.weakItem));
     const inLook = Object.values(look.slots).flat().some((x) => x.kind === 'item' && x.id === r.swapTo);
@@ -347,7 +358,7 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
     covered.push({ itemId: item.id, needId: need.id, reason });
   }
   const parts = [`Оцінено речей: ${rated}`, added ? `пропозицій: ${added}` : '', replaced ? `замінити: ${replaced}` : '', gaps ? `для капсул: ${gaps}` : ''].filter(Boolean);
-  return { note: parts.join(' · '), covered, modifiedLookIds: [...new Set(modified)], createdNeedIds };
+  return { note: parts.join(' · '), covered, modifiedLookIds: uniqueTargets(modified), createdNeedIds };
 }
 
 /**
@@ -374,7 +385,7 @@ export function replacementHeld(db: DB, need: Need): boolean {
   const productIds = new Set(db.products.filter((p) => p.needId === need.id).map((p) => p.id));
   const hit = (r: SlotRef) => (r.kind === 'need' && r.id === need.id) || (r.kind === 'product' && productIds.has(r.id));
   return db.products.some((p) => p.needId === need.id && (p.status === 'chosen' || p.status === 'purchased'))
-    || db.looks.some((l) => Object.values(l.slots).some((refs) => refs.some(hit)))
+    || allCompositions(db).some(({ comp }) => Object.values(comp.slots).some((refs) => refs.some(hit)))
     || db.capsules.some((c) => (c.pieces ?? []).some(hit) || (c.base ?? []).some(hit));
 }
 
@@ -382,16 +393,16 @@ export function replacementHeld(db: DB, need: Need): boolean {
  * Removes the advisor's own open replacement purchase for an item (nothing bought from it yet). `auto`: the
  * advisor's own decision, which leaves a purchase the owner already built on (replacementHeld) in place.
  */
-function withdrawReplacement(db: DB, itemId: string, auto = false): string[] {
+function withdrawReplacement(db: DB, itemId: string, auto = false): TargetIn[] {
   // A purchase with a search still running stays until the next run (its job must not lose its purchase).
   const gone = db.needs
     .filter((n) => n.replaces === itemId && n.status === 'open' && n.origin === 'agent' && !db.products.some((p) => p.needId === n.id && p.status === 'purchased') && !db.jobs.some((j) => j.needId === n.id && j.state === 'running') && !(auto && replacementHeld(db, n)))
     .map((n) => n.id);
   if (!gone.length) return [];
-  const changed: string[] = [];
-  // Looks that used it get a new version, so the look page offers «Речі змінено» like any other change.
+  const changed: TargetIn[] = [];
+  // Looks and variants that used it get a new version, so the look page offers «Речі змінено» like any other change.
   const drop = (r: SlotRef) => (r.kind === 'need' && gone.includes(r.id)) || (r.kind === 'product' && db.products.some((p) => p.id === r.id && gone.includes(p.needId)));
-  for (const l of db.looks) {
+  for (const { look, variant, comp: l } of allCompositions(db)) {
     if (!Object.values(l.slots).flat().some(drop)) continue;
     const slots = emptySlots();
     for (const k of SLOT_KEYS) slots[k] = l.slots[k].filter((r) => !drop(r));
@@ -400,7 +411,7 @@ function withdrawReplacement(db: DB, itemId: string, auto = false): string[] {
     l.versions.push({ version: l.version, slots, at: now(), note: 'Порадник прибрав свою покупку' });
     l.rev += 1;
     l.updatedAt = now();
-    changed.push(l.id);
+    changed.push(targetOf(look, variant));
   }
   // A withdrawn purchase and its products also leave the capsule sets (pieces, base) they held a place in.
   for (const id of gone) stripFromSets(db, 'need', id);
@@ -415,7 +426,7 @@ function withdrawReplacement(db: DB, itemId: string, auto = false): string[] {
 }
 
 /** «Ні» on «варто замінити» (owner, 18.11): the item stays, its open replacement purchase goes, and it is rated again knowing the owner likes it. */
-export function keepItem(db: DB, item: Item): string[] {
+export function keepItem(db: DB, item: Item): TargetIn[] {
   if (item.rating) {
     item.rating.kept = true;
     item.rating.rev = -1;
@@ -424,7 +435,7 @@ export function keepItem(db: DB, item: Item): string[] {
 }
 
 /** An item that left the wardrobe («Це моя річ? — Ні» or deleted) frees the replacement purchase made for it. */
-export function dropReplacementsFor(db: DB, itemId: string): string[] {
+export function dropReplacementsFor(db: DB, itemId: string): TargetIn[] {
   return withdrawReplacement(db, itemId);
 }
 
@@ -438,48 +449,63 @@ function replacementNeed(item: Item, why: string, title: string, at: string): Ne
   return { id: newId('N'), rev: 1, title, category: item.category, priority: 'optional', description: '', why, fitCheck: '', status: 'open', origin: 'agent', replaces: item.id, sourceNote: `Порадник ${at.slice(0, 10)}: замінить «${item.title}»`, createdAt: at, updatedAt: at };
 }
 
-/** «Додати»: a look goes into its capsule, or a new capsule is created with its looks. Returns what changed for try-ons and pictures. */
-export function acceptSuggestion(db: DB, s: Suggestion): { href: string; lookIds: string[]; modifiedLookIds: string[]; needIds: string[] } {
+/**
+ * «Додати»: a look goes into its capsule, or a new capsule is created with its looks. A look the capsule already has
+ * is not made again, and one within one piece of a look of the capsule becomes that look's variant (owner, 28.11).
+ * Returns what changed for try-ons and pictures.
+ */
+export function acceptSuggestion(db: DB, s: Suggestion): { href: string; lookIds: string[]; variants: TargetIn[]; modifiedLookIds: TargetIn[]; needIds: string[] } {
   const at = now();
   const lookIds: string[] = [];
-  const modifiedLookIds: string[] = [];
+  const variants: TargetIn[] = [];
+  const modifiedLookIds: TargetIn[] = [];
   const needIds: string[] = [];
-  const make = (l: Suggestion['looks'][number], capsuleId: string) => {
+  const sourceNote = `Порадник (${s.jobId}), додано власником ${at.slice(0, 10)}`;
+  /** Saves one proposed look in the capsule; returns where it now lives. */
+  const make = (l: Suggestion['looks'][number], capsule: Capsule, place: (look: DB['looks'][number]) => void): string => {
     // Pieces to buy (search, owner 19.11) become purchases only now; an open purchase of the same name is reused.
     const slots = JSON.parse(JSON.stringify(l.slots)) as Slots;
-    const capsule = db.capsules.find((c) => c.id === capsuleId);
     for (const b of l.buy ?? []) {
       // A planned purchase of the capsule's set is reused first (owner, 20.11), then any open purchase of the same name.
-      const same = (n: Need) => n.status === 'open' && n.category === b.category && sameTitle(n.title, b.title);
-      let need = db.needs.find((n) => same(n) && capsule?.pieces?.some((r) => r.kind === 'need' && r.id === n.id)) ?? db.needs.find(same);
+      let need = matchingNeed(db, b, capsule);
       if (!need) {
         need = { id: newId('N'), rev: 1, title: b.title, category: b.category, priority: 'optional', description: '', why: `Для образу «${l.name}»`, fitCheck: '', status: 'open', origin: 'agent', sourceNote: `Пошук нових образів, додано власником ${at.slice(0, 10)}`, createdAt: at, updatedAt: at };
         db.needs.push(need);
       }
       slots[b.slot] = [...slots[b.slot], { kind: 'need', id: need.id }];
       needIds.push(need.id);
-      if (capsule) modifiedLookIds.push(...placePurchaseInSet(db, capsule, { kind: 'need', id: need.id }, b.replaces));
+      modifiedLookIds.push(...placePurchaseInSet(db, capsule, { kind: 'need', id: need.id }, b.replaces));
     }
-    const look = { id: newId('L'), rev: 1, capsuleId, name: l.name, note: l.why, slots, version: 1, versions: [{ version: 1, slots, at }], favorite: false, origin: 'agent' as const, sourceNote: `Порадник (${s.jobId}), додано власником ${at.slice(0, 10)}`, createdAt: at, updatedAt: at };
+    const same = exactComposition(db, capsule.id, slots);
+    if (same) return same.variant ? `/looks/${same.look.id}?v=${same.variant.id}` : `/looks/${same.look.id}`;
+    const parent = closeLook(db, capsule, slots);
+    if (parent) {
+      // The same closed-set check placeLook runs for a standalone look.
+      assertFitsCapsule(db, slots, capsule);
+      const variant = addVariant(db, parent, { name: l.name, note: l.why, slots, origin: 'agent', sourceNote });
+      variants.push(targetOf(parent, variant));
+      return `/looks/${parent.id}?v=${variant.id}`;
+    }
+    const look = { id: newId('L'), rev: 1, capsuleId: capsule.id, name: l.name, note: l.why, slots, version: 1, versions: [{ version: 1, slots, at }], favorite: false, origin: 'agent' as const, sourceNote, createdAt: at, updatedAt: at };
     db.looks.push(look);
     lookIds.push(look.id);
-    return look;
+    place(look);
+    return `/looks/${look.id}`;
   };
   let target: string;
   if (s.kind === 'capsule') {
     const id = newId('C');
-    const looks = s.looks.map((l) => make(l, id));
-    db.capsules.push({ id, rev: 1, kind: 'capsule', name: s.name, season: s.season ?? 'all', description: s.why, situations: [], favorite: false, lookIds: looks.map((l) => l.id), origin: 'agent', sourceNote: `Порадник, додано власником ${at.slice(0, 10)}`, createdAt: at, updatedAt: at });
+    const capsule: Capsule = { id, rev: 1, kind: 'capsule', name: s.name, season: s.season ?? 'all', description: s.why, situations: [], favorite: false, lookIds: [], origin: 'agent', sourceNote: `Порадник, додано власником ${at.slice(0, 10)}`, createdAt: at, updatedAt: at };
+    db.capsules.push(capsule);
+    for (const l of s.looks) make(l, capsule, (look) => capsule.lookIds.push(look.id));
     target = `/capsules/${id}`;
   } else {
     const capsule = requireParentCapsule(db, s.capsuleId ?? undefined);
-    const look = make(s.looks[0], capsule.id);
-    placeLook(db, look, capsule);
-    target = `/looks/${look.id}`;
+    target = make(s.looks[0], capsule, (look) => placeLook(db, look, capsule));
   }
   s.status = 'accepted';
   s.decidedAt = at;
-  return { href: target, lookIds, modifiedLookIds: [...new Set(modifiedLookIds)].filter((id) => !lookIds.includes(id)), needIds: [...new Set(needIds)] };
+  return { href: target, lookIds, variants, modifiedLookIds: uniqueTargets(modifiedLookIds).filter((id) => typeof id !== 'string' || !lookIds.includes(id)), needIds: [...new Set(needIds)] };
 }
 
 export { itemUsage, openSuggestions };

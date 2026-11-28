@@ -4,7 +4,7 @@ import type { Need, Product } from '../api.ts';
 import { api, thumb, uploadFile } from '../api.ts';
 import { useApp, useDb } from '../store.tsx';
 import { Badge, CategoryIcon, ConfirmButton, Empty, Img, JobBar, Modal, UploadButton } from '../components/ui.tsx';
-import { activeLocale, distinctLooks, fmtDay, itemArt, looksUsing, plainShopName, purchasePlan, purchaseRanking, shopLocation, shopStores, siteLooks, storeKey } from '../lib.ts';
+import { activeLocale, coveredLooks, distinctLooks, fmtDay, itemArt, looksUsing, plainShopName, purchasePlan, purchaseRanking, shopLocation, shopStores, siteLooks, storeKey } from '../lib.ts';
 import { TermInfo } from './Glossary.tsx';
 import { combinationGains } from '../capsule-pieces.ts';
 import { plural, t } from '../i18n.ts';
@@ -305,7 +305,8 @@ function NeedCard({ need, top = false, places }: { need: Need; top?: boolean; pl
   const bought = products.find((p) => p.status === 'purchased');
   const replaces = need.replaces ? db.items.find((i) => i.id === need.replaces) : undefined;
   const forCapsule = need.forCapsule ? db.capsules.find((c) => c.id === need.forCapsule) : undefined;
-  const replacedIn = need.coveredLookIds?.map((id) => db.looks.find((l) => l.id === id)).filter((l): l is NonNullable<typeof l> => Boolean(l)) ?? [];
+  // Looks whose own pieces or a variant's took the owner's item, each once.
+  const replacedIn = coveredLooks(db, need);
   const using = looksUsing(db, 'need', need.id);
   const looks = need.status === 'covered' ? distinctLooks(db, replacedIn) : siteLooks(db).filter((l) => using.some((x) => x.id === l.id));
   // «Найкраще пасує» only when one variant is clearly ahead of the next.

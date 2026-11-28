@@ -6,7 +6,7 @@ import { thumb, uploadFile } from '../api.ts';
 import { useApp, useDb } from '../store.tsx';
 import { api } from '../api.ts';
 import { ratingOf } from '../rating.ts';
-import type { ResolvedRef } from '../lib.ts';
+import type { LookView, ResolvedRef } from '../lib.ts';
 import { REF_KIND_LABEL, currentCover, indoorOnly, expectedSeconds, jobProgress, lookJob, missingInfo, piecesOf, progressShare } from '../lib.ts';
 import { TermInfo } from '../pages/Glossary.tsx';
 import { t } from '../i18n.ts';
@@ -347,11 +347,12 @@ export function JobEta({ job }: { job: Job }) {
   return <>{jobProgress(db, job, now).label}</>;
 }
 
-export function LookArt({ look, w = 700, max, busy, label = false, reviewLatest = false, eager = false }: { look: Look; w?: number; max?: number; busy?: boolean; label?: boolean; reviewLatest?: boolean; eager?: boolean }) {
+/** A look's picture, or a variant's when given a variant view (lookCompositions / variantView). */
+export function LookArt({ look, w = 700, max, busy, label = false, reviewLatest = false, eager = false }: { look: LookView; w?: number; max?: number; busy?: boolean; label?: boolean; reviewLatest?: boolean; eager?: boolean }) {
   const db = useDb();
   const cover = currentCover(db, look, reviewLatest);
   // `busy` = the owner asked on this page: waiting counts too; elsewhere only running work shows.
-  const job = busy === false ? undefined : lookJob(db, look.id, busy === true);
+  const job = busy === false ? undefined : lookJob(db, look.id, busy === true, look.variantId);
   return (
     <span className="look-art">
       {cover ? <img src={thumb(cover.imagePath, w)} alt={look.name} loading={eager ? 'eager' : 'lazy'} /> : <LookCollage slots={look.slots} max={max} />}

@@ -105,6 +105,8 @@ export function withBuys(slots: Slots, buy: { slot: keyof Slots; title: string }
 export function seenCompositions(db: DB): Slots[] {
   return [
     ...db.looks.flatMap((l) => [l.slots, ...l.versions.map((v) => v.slots)]),
+    // A variant is a composition too (owner, 28.11): nothing proposes it, or a near-copy, again.
+    ...(db.variants ?? []).flatMap((v) => [v.slots, ...v.versions.map((ver) => ver.slots)]),
     ...(db.suggestions ?? []).flatMap((s) => s.looks.map((l) => withBuys(l.slots, l.buy))),
     ...(db.lookMemory ?? []).map((m) => m.slots),
   ];
@@ -121,6 +123,8 @@ export function refusedPieces(db: DB, hidden: Set<string>): Set<string> {
     const ids = new Set(s.looks.flatMap((l) => Object.values(l.slots).flat().filter((r) => r.kind === 'item').map((r) => r.id)));
     for (const id of ids) count.set(id, (count.get(id) ?? 0) + 1);
   }
-  const kept = new Set(db.looks.filter((l) => !hidden.has(l.id)).flatMap((l) => Object.values(l.slots).flat().filter((r) => r.kind === 'item').map((r) => r.id)));
+  const keptLooks = new Set(db.looks.filter((l) => !hidden.has(l.id)).map((l) => l.id));
+  const keptSlots = [...db.looks.filter((l) => keptLooks.has(l.id)).map((l) => l.slots), ...(db.variants ?? []).filter((v) => keptLooks.has(v.lookId)).map((v) => v.slots)];
+  const kept = new Set(keptSlots.flatMap((slots) => Object.values(slots).flat().filter((r) => r.kind === 'item').map((r) => r.id)));
   return new Set([...count].filter(([id, n]) => n >= 2 && !kept.has(id)).map(([id]) => id));
 }

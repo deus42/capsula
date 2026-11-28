@@ -1,12 +1,12 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { ArrowLeftRight, ImageOff, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
-import type { DB, Job, Look, SlotKey, SlotRef } from '../api.ts';
+import type { DB, Job, Look, LookVariant, SlotKey, SlotRef } from '../api.ts';
 import { api, media, quotaNote, thumb } from '../api.ts';
 import { go, useApp, useDb } from '../store.tsx';
-import { Badge, CategoryIcon, Empty, LookArt, Missing, Modal, RateButtons } from '../components/ui.tsx';
-import type { ResolvedRef } from '../lib.ts';
-import { SLOT_CATEGORIES, SLOT_LABEL, capsuleLooks, coverForLook, currentCover, currentWear, distinctLooks, eyewearBlocked, indoorOnly, isBlockedEyewear, itemArt, lookGroup, resolveRef, scoreLabel, sharedAdvice } from '../lib.ts';
+import { Badge, CategoryIcon, ConfirmButton, Empty, LookArt, Missing, Modal, RateButtons } from '../components/ui.tsx';
+import type { LookView, ResolvedRef } from '../lib.ts';
+import { SLOT_CATEGORIES, SLOT_LABEL, capsuleLooks, compositionRedirect, coverForLook, currentCover, currentWear, distinctLooks, eyewearBlocked, indoorOnly, isBlockedEyewear, itemArt, lookCompositions, resolveRef, scoreLabel, sharedAdvice, variantsOf } from '../lib.ts';
 import { hiddenLookIds } from '../rating.ts';
 import { freePlaces, inSavedSet, normalizePiece, pieceCategory, pieceGroup, pieceKey, visibleCapsuleLooks } from '../capsule-pieces.ts';
 import { rendersPaused } from '../render-need.ts';
@@ -61,14 +61,22 @@ function accessoryOptions(db: DB, look: Look) {
     .filter((x): x is NonNullable<typeof x> => Boolean(x));
 }
 
+/** Where a composition lives: the look's own page, or its variant on it. */
+export const lookHref = (lookId: string, variantId?: string) => (variantId ? `/looks/${lookId}?v=${variantId}` : `/looks/${lookId}`);
+const viewKey = (l: LookView) => l.variantId ?? '';
+
+/** What the server answers when a composition is (or becomes) a variant, or leaves its look. */
+type VariantReply = { lookId: string; variant?: LookVariant; movedToLookId?: string; promotedToLookId?: string };
+
 /**
  * The one screen of a look (owner, 17.11): its best picture, the owner's
  * "Це я?" check, its pieces (tap one to swap it), accessory options and the
  * other looks of the capsule. A look is its set of pieces; the rating
  * survives a new picture or a swapped piece, and a changed composition gets
- * a new try-on by itself.
+ * a new try-on by itself. Its variants (owner, 28.11) are slides of the same
+ * card, at /looks/:id?v=:variantId, with one heading and one score.
  */
-export function LookPage({ id }: { id: string }) {
+export function LookPage({ id, variantId }: { id: string; variantId?: string | null }) {
   const db = useDb();
   const { act, toast, session } = useApp();
   const [editing, setEditing] = useState(false);
@@ -81,46 +89,52 @@ export function LookPage({ id }: { id: string }) {
     if (askedState === 'error') toast(t(askedJob?.stateNote ?? 'Не вдалося оновити картинку'), true);
     if (askedState === 'error' || askedState === 'done' || askedState === 'needs_data') setAsked(null);
   }, [askedState, askedJob?.stateNote, toast]);
-  const look = db.looks.find((l) => l.id === id);
-  if (!look) return <div className="page"><Empty icon={<ImageOff />} title={t('Образ не знайдено')} /></div>;
+  const found = db.looks.find((l) => l.id === id);
+  // A saved link keeps working: a look that is now a variant, a variant that moved to another look, became a look of
+  // its own or was promoted, opens where that composition lives now.
+  const redirect = compositionRedirect(db, id, variantId);
+  useEffect(() => {
+    if (redirect) go(redirect, true);
+  }, [redirect]);
+  if (redirect) return null;
+  if (!found) return <div className="page"><Empty icon={<ImageOff />} title={t('Образ не знайдено')} /></div>;
+  const look = found;
   const capsule = db.capsules.find((c) => c.id === look.capsuleId);
   const isSelection = capsule?.kind === 'selection';
-  const shown = currentCover(db, look, true);
-  const wear = currentWear(db, look);
+  // The look and its variants are one card (owner, 26.11): swipe it, or tap a name above it.
+  const deck = lookCompositions(db, look);
+  const view: LookView = deck.find((l) => l.variantId === variantId && variantId) ?? look;
+  const shown = currentCover(db, view, true);
+  const wear = currentWear(db, view);
   const hidden = hiddenLookIds(db).has(look.id);
-  // The look and the variants made from it are one card (owner, 26.11): swipe it, or tap a name above it.
-  // Similar looks folded into the same group are looks of their own, so they stay out of the swipe.
-  const group = lookGroup(db, look);
-  const members = group ? [group.primary, ...group.variants] : [];
-  const root = members.find((l) => l.id === (look.variantOf && members.some((m) => m.id === look.variantOf) ? look.variantOf : look.id));
-  const family = root ? [root, ...members.filter((l) => l.variantOf === root.id)] : [];
-  const deck = family.length > 1 && family.some((l) => l.id === look.id) ? family : [look];
   // Switching variants must not move anything: one heading, one shared score, a verdict line that keeps its place.
   const advice = sharedAdvice(db, look);
   const rating = advice?.score ?? null;
-  const indoor = indoorOnly(db, look);
-  const capsuleMains = capsule ? distinctLooks(db, capsuleLooks(db, capsule.lookIds)) : [];
-  // Similar looks of the group join «Ще в капсулі»; another look's variants stay folded under it.
-  const similar = members.filter((l) => !(l.variantOf && members.some((m) => m.id === l.variantOf)));
-  const siblings = [...capsuleMains, ...similar].filter((l, i, all) => l.id !== look.id && !deck.some((d) => d.id === l.id) && all.findIndex((x) => x.id === l.id) === i);
-  const canMakePrimary = members.length > 1 && !capsuleMains.some((l) => l.id === look.id);
+  const indoor = indoorOnly(db, view);
+  // «Ще в капсулі» is the same on every look and variant of the capsule: its other visible looks.
+  const siblings = capsule ? distinctLooks(db, capsuleLooks(db, capsule.lookIds)).filter((l) => l.id !== look.id) : [];
   // The owner asked for a new picture: the slider runs until it arrives (queued or being made).
-  const busy = rendering(db, look);
+  const busy = rendering(db, view);
   const paused = rendersPaused(db);
   // Accounts: the month's try-ons are used up (or the budget paused generation).
   const limit = quotaNote(session, 'tryon');
-  const options = accessoryOptions(db, look);
+  const options = accessoryOptions(db, view);
 
-  const update = async (target: Look = look) => {
+  const update = async (target: LookView = view) => {
     // The server uses the pinned identity reference when there is one.
-    const job = await act(() => api<Job>('POST', '/api/jobs', { lookId: target.id, basePhotoIds: db.profile.basePhotoIds, instructions: '', run: true }));
+    const job = await act(() => api<Job>('POST', '/api/jobs', { lookId: target.id, ...(target.variantId ? { variantId: target.variantId } : {}), basePhotoIds: db.profile.basePhotoIds, instructions: '', run: true }));
     if (job?.state === 'needs_data') toast(t(job.stateNote ?? 'Зараз не вийде'), true);
     else if (job) setAsked(job.id);
   };
-  const swapAccessory = (current: SlotRef, id: string) =>
-    act(() => api('PATCH', `/api/looks/${look.id}`, { rev: look.rev, slots: { ...look.slots, accessories: look.slots.accessories.map((r) => (same(r, current) ? { kind: 'item', id } : r)) } }));
+  const swapAccessory = (current: SlotRef, id: string) => {
+    const slots = { ...view.slots, accessories: view.slots.accessories.map((r) => (same(r, current) ? { kind: 'item' as const, id } : r)) };
+    return act(async () => {
+      const out = await saveSlots(view, { rev: view.rev, slots });
+      followReply(out, view);
+    });
+  };
 
-  const pieces = SLOTS.flatMap((slot) => look.slots[slot].map((ref) => ({ slot, r: resolveRef(db, ref) })));
+  const pieces = SLOTS.flatMap((slot) => view.slots[slot].map((ref) => ({ slot, r: resolveRef(db, ref) })));
   const own = pieces.filter((p) => p.r.kind === 'owned' || p.r.kind === 'candidate');
   const buy = pieces.filter((p) => p.r.kind === 'need' || p.r.kind === 'product');
   // A piece opens its own page (wardrobe item or the purchase); swapping is the small icon on its picture.
@@ -137,6 +151,7 @@ export function LookPage({ id }: { id: string }) {
       <span className="nm">{r.title}<TermInfo texts={[r.title]} /></span>
     </a>
   );
+  const activeVariant = view.variantId ? variantsOf(db, look.id).find((v) => v.id === view.variantId) : undefined;
 
   return (
     <div className="page">
@@ -146,17 +161,17 @@ export function LookPage({ id }: { id: string }) {
       </div>
       <div className="page-head">
         <div>
-          <h1>{deck[0].name}</h1>
+          <h1>{look.name}</h1>
           {(rating !== null || indoor || deck.length > 1) && <p className="item-verdict">
             {rating !== null && <>{scoreLabel(rating)}{advice!.why && <InfoMark title={scoreLabel(rating)} text={advice!.why} />}</>}
             {indoor && <>{rating !== null ? ' · ' : ''}{t('у приміщенні')}</>}
-            {rating === null && !indoor && ' '}
+            {rating === null && !indoor && '\u00a0'}
           </p>}
           {hidden && <div className="row wrap" style={{ marginTop: 12 }}><Badge>{look.disliked ? t('приховано') : capsule?.disliked ? t('капсулу приховано') : t('схожий на прихований')}</Badge></div>}
         </div>
         <div className="actions">
           <RateButtons kind="look" target={look} />
-          <button className="icon-btn" aria-label={t('Редагувати образ')} onClick={() => setEditing(true)}><Pencil size={14} /></button>
+          <button className="icon-btn" aria-label={view.variantId ? t('Редагувати варіант') : t('Редагувати образ')} onClick={() => setEditing(true)}><Pencil size={14} /></button>
           {capsule && !hidden && pieces.length > 0 && (
             <button type="button" className="btn" onClick={() => setSwap({ variant: true })}>
               <Plus size={15} /> {t('Створити варіант')}
@@ -167,7 +182,7 @@ export function LookPage({ id }: { id: string }) {
 
       <div className="look-page">
         <div className="look-hero">
-          <LookDeck look={look} deck={deck} busy={busy}>
+          <LookDeck view={view} deck={deck} busy={busy}>
             {!paused && (
               <button className="refresh-btn" disabled={busy || Boolean(limit)} onClick={() => void update()} aria-label={t('Оновити картинку')} title={limit ?? t('Оновити картинку')}>
                 <RefreshCw size={15} />
@@ -176,15 +191,15 @@ export function LookPage({ id }: { id: string }) {
           </LookDeck>
           {/* Each variant's questions share one place under the card, as tall as the tallest, so switching moves nothing. */}
           {deck.length > 1
-            ? <div className="deck-asks">{deck.map((l) => <div key={l.id} inert={l.id !== look.id || undefined}><LookAsks look={l} onUpdate={(target) => void update(target)} /></div>)}</div>
-            : <LookAsks look={look} onUpdate={(target) => void update(target)} />}
+            ? <div className="deck-asks">{deck.map((l) => <div key={viewKey(l)} inert={viewKey(l) !== viewKey(view) || undefined}><LookAsks look={l} onUpdate={(target) => void update(target)} /></div>)}</div>
+            : <LookAsks look={view} onUpdate={(target) => void update(target)} />}
           {limit && <p className="miss" role="status" style={{ marginTop: 8 }}>{limit}{session?.support && <> · <a href={session.support} target="_blank" rel="noreferrer">{t('Підтримати')}</a></>}</p>}
           {wear && <>
             <div className="section-head"><h2 className="h2">{t('Реальне фото')}</h2></div>
             <WearPair wear={wear} coverId={shown?.id} />
             <WearReview wear={wear} />
           </>}
-          <AddWear look={look} />
+          <AddWear look={view} />
         </div>
         <div className="look-side">
           <div className="section-head"><h2 className="h2">{t('Речі образу')} <span className="count">{own.length}</span></h2></div>
@@ -226,11 +241,9 @@ export function LookPage({ id }: { id: string }) {
           </div>
         </>
       )}
-      {editing && <EditLook
-        look={look}
-        onClose={() => setEditing(false)}
-        onMakePrimary={canMakePrimary ? () => void act(() => api('POST', `/api/looks/${look.id}/primary`, { rev: look.rev })).then((saved) => { if (saved) setEditing(false); }) : undefined}
-      />}
+      {editing && (activeVariant
+        ? <EditVariant look={look} variant={activeVariant} onClose={() => setEditing(false)} />
+        : <EditLook look={look} onClose={() => setEditing(false)} />)}
       {swap?.variant && !swap.current ? (
         <Modal title={t('Яку річ замінити?')} onClose={() => setSwap(null)} wide>
           <div className="own-picks">
@@ -242,16 +255,92 @@ export function LookPage({ id }: { id: string }) {
             ))}
           </div>
         </Modal>
-      ) : swap && <SwapModal look={look} slot={swap.slot} current={swap.current} variant={swap.variant} onClose={() => setSwap(null)} />}
+      ) : swap && <SwapModal look={view} slot={swap.slot} current={swap.current} variant={swap.variant} onClose={() => setSwap(null)} />}
     </div>
   );
 }
 
-/** Try-on jobs of a look that are still queued or being made. */
-const rendering = (db: DB, look: Look) => db.jobs.some((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === look.id && (j.state === 'queued' || j.state === 'running'));
+/** Saves new pieces of a look's own composition, or of the variant a view shows. */
+function saveSlots(view: LookView, body: Record<string, unknown>) {
+  return view.variantId
+    ? api<VariantReply>('PATCH', `/api/variants/${view.variantId}`, body)
+    : api<Look | VariantReply>('PATCH', `/api/looks/${view.id}`, body);
+}
 
-/** The questions under a look's picture: «Це я?», a failed render, changed pieces, the advisor's swap. */
-function LookAsks({ look, onUpdate }: { look: Look; onUpdate: (look: Look) => void }) {
+/** After a save the composition may live elsewhere: a finished draft became a variant, a variant moved or became a look. */
+function followReply(out: Look | VariantReply | undefined, view: LookView) {
+  if (!out || !('lookId' in out)) return;
+  if (out.promotedToLookId) go(lookHref(out.promotedToLookId), true);
+  else if (out.variant && (out.lookId !== view.id || out.variant.id !== view.variantId)) go(lookHref(out.lookId, out.variant.id), true);
+}
+
+/** The pencil of a variant: its name and note, «Зробити головним» and deleting it. */
+function EditVariant({ look, variant, onClose }: { look: Look; variant: LookVariant; onClose: () => void }) {
+  const db = useDb();
+  const { act } = useApp();
+  const [name, setName] = useState(variant.name);
+  const [note, setNote] = useState(variant.note ?? '');
+  const renders = db.results.filter((r) => r.lookId === look.id && r.variantId === variant.id).length;
+  return (
+    <Modal
+      title={t('Варіант')}
+      onClose={onClose}
+      footer={
+        <>
+          <ConfirmButton
+            className="btn ghost danger"
+            title={t('Видалити варіант')}
+            message={<>{t('Видалити «{name}»?', { name: variant.name })}{renders ? ` ${t('Разом з ним зникнуть {n} примірок цього образу.', { n: renders })}` : ''} {t('Речі в гардеробі залишаться.')}</>}
+            onConfirm={async () => {
+              const ok = await act(() => api('DELETE', `/api/variants/${variant.id}`), t('Варіант видалено'));
+              if (ok === undefined) return;
+              onClose();
+              go(lookHref(look.id), true);
+            }}
+          >
+            <Trash2 size={15} />
+          </ConfirmButton>
+          <span style={{ flex: 1 }} />
+          <button className="btn" onClick={onClose}>{t('Скасувати')}</button>
+          <button
+            className="btn primary"
+            disabled={!name.trim()}
+            onClick={async () => {
+              const ok = await act(() => api('PATCH', `/api/variants/${variant.id}`, { rev: variant.rev, name, note }), t('Збережено'));
+              if (ok) onClose();
+            }}
+          >
+            {t('Зберегти')}
+          </button>
+        </>
+      }
+    >
+      <div className="grid-form">
+        <label className="field full"><span>{t('Назва')}</span><input className="input" value={name} onChange={(e) => setName(e.target.value)} /></label>
+        <label className="field full"><span>{t('Нотатка')}</span><textarea className="textarea" value={note} onChange={(e) => setNote(e.target.value)} /></label>
+      </div>
+      <div className="row wrap" style={{ marginTop: 12 }}>
+        <button
+          className="btn ghost"
+          onClick={async () => {
+            const ok = await act(() => api('POST', `/api/variants/${variant.id}/primary`, { rev: variant.rev }));
+            if (!ok) return;
+            onClose();
+            go(lookHref(look.id), true, true);
+          }}
+        >
+          {t('Зробити головним')}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+/** Try-on jobs of a look (or of the variant a view shows) that are still queued or being made. */
+const rendering = (db: DB, look: LookView) => db.jobs.some((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === look.id && (j.variantId ?? undefined) === look.variantId && (j.state === 'queued' || j.state === 'running'));
+
+/** The questions under a look's (or variant's) picture: «Це я?», a failed render, changed pieces, the advisor's swap. */
+function LookAsks({ look, onUpdate }: { look: LookView; onUpdate: (look: LookView) => void }) {
   const db = useDb();
   const { act, session } = useApp();
   const [keptNow, setKeptNow] = useState('');
@@ -260,20 +349,21 @@ function LookAsks({ look, onUpdate }: { look: Look; onUpdate: (look: Look) => vo
   const stale = cover && cover.lookVersion !== look.version;
   const shown = currentCover(db, look, true);
   const busy = rendering(db, look);
-  const latest = db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === look.id && j.lookVersion === look.version).at(-1);
+  const latest = db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === look.id && (j.variantId ?? undefined) === look.variantId && j.lookVersion === look.version).at(-1);
   const renderIssue = latest?.state === 'needs_data' ? t(latest.stateNote ?? 'Потрібні дані')
     : latest?.state === 'error' ? t('Не вдалося оновити картинку') : undefined;
   const kept = look.keptVersion === look.version;
+  const keyNow = `${look.id}:${look.variantId ?? ''}:${look.version}`;
   // Manual fallback when an automatic update is unavailable.
-  const askUpdate = Boolean(stale) && !busy && !rendersPaused(db) && !quotaNote(session, 'tryon') && !kept && keptNow !== `${look.id}:${look.version}`;
-  // The advisor's one better owned piece for this version of the look.
+  const askUpdate = Boolean(stale) && !busy && !rendersPaused(db) && !quotaNote(session, 'tryon') && !kept && keptNow !== keyNow;
+  // The advisor's one better owned piece for this version of the look (a variant view carries no advice of its own).
   const sw = look.advice?.version === look.version ? look.advice.swap : undefined;
   const active = (id?: string) => db.items.find((i) => i.id === id && i.status !== 'inactive' && !i.mergedInto);
   const swapAdvice = sw && active(sw.from) && active(sw.to) && (!capsule?.pieces || inSavedSet(db, capsule, { kind: 'item', id: sw.to }))
     ? { from: active(sw.from)!, to: active(sw.to)! } : null;
   const keep = () => {
-    setKeptNow(`${look.id}:${look.version}`);
-    void act(() => api('PATCH', `/api/looks/${look.id}`, { rev: look.rev, keptVersion: look.version }));
+    setKeptNow(keyNow);
+    void act(() => saveSlots(look, { rev: look.rev, keptVersion: look.version }));
   };
   const itsMe = (yes: boolean) =>
     shown &&
@@ -310,7 +400,7 @@ function LookAsks({ look, onUpdate }: { look: Look; onUpdate: (look: Look) => vo
 }
 
 /** Swap, remove or add a piece, with an explicit set change for a piece outside the capsule. */
-function SwapModal({ look, slot, current, variant, onClose }: { look: Look; slot?: SlotKey; current?: SlotRef; variant?: boolean; onClose: () => void }) {
+function SwapModal({ look, slot, current, variant, onClose }: { look: LookView; slot?: SlotKey; current?: SlotRef; variant?: boolean; onClose: () => void }) {
   const db = useDb();
   const { act } = useApp();
   const capsule = db.capsules.find((c) => c.id === look.capsuleId && c.pieces);
@@ -339,13 +429,15 @@ function SwapModal({ look, slot, current, variant, onClose }: { look: Look; slot
     setSaving(true);
     const rev = include?.lookRev ?? look.rev;
     const setChange = include ? { capsuleRev: include.capsuleRev, replaceCapsulePiece: replacement } : {};
+    // A new variant is made from the composition on screen (the look's own or a variant's).
     const saved = await act(() => variant
-      ? api<Look>('POST', '/api/looks', { variant: { lookId: look.id, rev, slot, from: current, to: selected }, ...setChange })
-      : api<Look>('PATCH', `/api/looks/${look.id}`, { rev, slots, ...setChange }));
+      ? api<VariantReply>('POST', `/api/looks/${look.id}/variants`, { rev, slot, from: current, to: selected, ...(look.variantId ? { fromVariantId: look.variantId } : {}), ...setChange })
+      : saveSlots(look, { rev, slots, ...setChange }));
     setSaving(false);
     if (saved) {
       onClose();
-      if (variant) go(`/looks/${saved.id}`);
+      if (variant && 'lookId' in saved) go(lookHref(saved.lookId, saved.variant?.id), true, true);
+      else followReply(saved, look);
     }
   };
   const choose = (s: SlotKey, ref: SlotRef) => {
@@ -364,7 +456,9 @@ function SwapModal({ look, slot, current, variant, onClose }: { look: Look; slot
     const category = pieceCategory(db, ref);
     if (!category || pieceGroup(category) !== group) return false;
     const used = (slots: Look['slots']) => Object.values(slots).some((refs) => refs.some((r) => same(normalizePiece(db, r), normalizePiece(db, ref))));
-    return !used(pending.slots) && !visibleCapsuleLooks(db, capsule).some((other) => (variant || other.id !== look.id) && used(other.slots));
+    // Free only when no other composition of the capsule — a look or a variant — still wears it.
+    const others = visibleCapsuleLooks(db, capsule).flatMap((other) => lookCompositions(db, other));
+    return !used(pending.slots) && !others.some((other) => (variant || other.id !== look.id || other.variantId !== look.variantId) && used(other.slots));
   }) : [];
   const slots = slot ? [slot] : SLOTS;
   return (
@@ -426,17 +520,17 @@ function SwapModal({ look, slot, current, variant, onClose }: { look: Look; slot
 
 /**
  * The look's picture as one card with its variants side by side: swipe it,
- * or tap a variant's name above it. Each variant keeps its own page, so
- * switching replaces the address without adding history or jumping the page.
+ * or tap a variant's name above it. Each variant keeps its own address
+ * (?v=), so switching replaces the address without adding history or jumping the page.
  */
-function LookDeck({ look, deck, busy, children }: { look: Look; deck: Look[]; busy: boolean; children?: ReactNode }) {
+function LookDeck({ view, deck, busy, children }: { view: LookView; deck: LookView[]; busy: boolean; children?: ReactNode }) {
   const db = useDb();
   const track = useRef<HTMLDivElement>(null);
   const timer = useRef(0);
-  const latest = useRef({ deck, id: look.id });
-  latest.current = { deck, id: look.id };
-  const index = Math.max(0, deck.findIndex((l) => l.id === look.id));
-  const open = (l: Look) => go(`/looks/${l.id}`, true, true);
+  const latest = useRef({ deck, key: viewKey(view) });
+  latest.current = { deck, key: viewKey(view) };
+  const index = Math.max(0, deck.findIndex((l) => viewKey(l) === viewKey(view)));
+  const open = (l: LookView) => go(lookHref(l.id, l.variantId), true, true);
   // A tapped name (or the address) shows its slide at once, so the card never disagrees with the selector.
   useEffect(() => {
     const el = track.current;
@@ -449,7 +543,7 @@ function LookDeck({ look, deck, busy, children }: { look: Look; deck: Look[]; bu
     if (!el || deck.length < 2) return;
     const settled = () => {
       const next = latest.current.deck[Math.round(el.scrollLeft / el.clientWidth)];
-      if (next && next.id !== latest.current.id) open(next);
+      if (next && viewKey(next) !== latest.current.key) open(next);
     };
     const event = 'onscrollend' in window ? 'scrollend' : 'scroll';
     const onEvent = event === 'scrollend' ? settled : () => { window.clearTimeout(timer.current); timer.current = window.setTimeout(settled, 150); };
@@ -461,17 +555,18 @@ function LookDeck({ look, deck, busy, children }: { look: Look; deck: Look[]; bu
       {deck.length > 1 && (
         <div className="filters start deck-names" role="group" aria-label={t('Варіанти')}>
           {deck.map((l, i) => (
-            <button key={l.id} type="button" className={l.id === look.id ? 'on' : undefined} aria-pressed={l.id === look.id} onClick={() => open(l)}>{i === 0 ? t('Основний') : l.name}</button>
+            <button key={viewKey(l)} type="button" className={viewKey(l) === viewKey(view) ? 'on' : undefined} aria-pressed={viewKey(l) === viewKey(view)} onClick={() => open(l)}>{i === 0 ? t('Основний') : l.name}</button>
           ))}
         </div>
       )}
       <div className="hero-pic">
         <div className="deck" ref={track}>
           {deck.map((l) => {
+            const current = viewKey(l) === viewKey(view);
             const pic = currentCover(db, l, true);
             return (
-              <a key={l.id} className="cover" href={pic ? media(pic.imagePath) : undefined} target={pic ? '_blank' : undefined} rel="noreferrer" aria-hidden={l.id !== look.id || undefined} tabIndex={l.id === look.id ? undefined : -1}>
-                <LookArt look={l} w={960} busy={l.id === look.id ? busy : undefined} label reviewLatest eager={deck.length > 1} />
+              <a key={viewKey(l)} className="cover" href={pic ? media(pic.imagePath) : undefined} target={pic ? '_blank' : undefined} rel="noreferrer" aria-hidden={!current || undefined} tabIndex={current ? undefined : -1}>
+                <LookArt look={l} w={960} busy={current ? busy : undefined} label reviewLatest eager={deck.length > 1} />
               </a>
             );
           })}

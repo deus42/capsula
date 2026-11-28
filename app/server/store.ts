@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { DB } from './schema.ts';
 import { validateDb } from './schema.ts';
+import { hasLegacyVariants, migrateLookVariants } from './variants.ts';
 
 export class HttpError extends Error {
   status: number;
@@ -48,6 +49,8 @@ export function createStore(dataDir: string, seed: () => DB): Store {
   function parseValid(f: string): DB | null {
     try {
       const db = JSON.parse(fs.readFileSync(f, 'utf8')) as DB;
+      // A database from before 28.11 names variants with `variantOf`: they become LookVariants on load (written back on the next change).
+      if (hasLegacyVariants(db)) migrateLookVariants(db);
       return validateDb(db) ? null : db;
     } catch {
       return null;

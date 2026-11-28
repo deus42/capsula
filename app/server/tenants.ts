@@ -46,7 +46,7 @@ export function emptyDb(): DB {
     schemaVersion: SCHEMA_VERSION,
     revision: 1,
     updatedAt: at,
-    photos: [], items: [], needs: [], products: [], looks: [], capsules: [], jobs: [], results: [], comparisons: [],
+    photos: [], items: [], needs: [], products: [], looks: [], variants: [], capsules: [], jobs: [], results: [], comparisons: [],
     profile: {
       rev: 1,
       basePhotoIds: [],

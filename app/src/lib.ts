@@ -1,10 +1,13 @@
 import type { Capsule, Category, DB, FitType, Item, Job, Look, MeasureKey, Need, Period, Result, Season, SlotKey, SlotRef, Wear } from './api.ts';
 import { hiddenLookIds, isCapsuleHidden } from './rating.ts';
-import { groupLookVariations } from './look-variation.ts';
+import { compositionSlots, lookCompositions, sameVariantId, type LookView } from './look-variation.ts';
 import { itemCoverOptions } from './item-images.ts';
-import { tooClose, withBuys } from './look-memory.ts';
-import { buysFitSet, capsulePieceRefs, combinationGains, fashionCapsules, inSavedSet } from './capsule-pieces.ts';
+import { tooClose } from './look-memory.ts';
+import { buysFitSet, capsulePieceRefs, combinationGains, fashionCapsules, inSavedSet, resolveSuggestionSlots } from './capsule-pieces.ts';
 import { LOOKS, currentLanguage, plural, t } from './i18n.ts';
+
+export { compositionRedirect, compositionSlots, coveredLooks, findVariant, findVariantByAnyId, lookCompositions, variantView, variantsOf } from './look-variation.ts';
+export type { LookView } from './look-variation.ts';
 
 /** Garment cuts as shops name them (owner, 28.11): the same words in both languages. */
 export const FIT_LABEL: Record<FitType, string> = {
@@ -124,8 +127,9 @@ export function resolveRef(db: DB, ref: SlotRef): ResolvedRef {
 type CoverResult = Omit<Result, 'prompt'>;
 type CoverState<R extends CoverResult = CoverResult> = Pick<DB, 'jobs' | 'photos' | 'profile'> & { results: R[] };
 
-export function resultsForLook<R extends CoverResult>(db: CoverState<R>, lookId: string) {
-  return db.results.filter((r) => r.lookId === lookId).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+/** Pictures of a look's own composition, or of one variant: never the two mixed. */
+export function resultsForLook<R extends CoverResult>(db: CoverState<R>, lookId: string, variantId?: string) {
+  return db.results.filter((r) => r.lookId === lookId && sameVariantId(r.variantId, variantId)).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 function pendingForCurrentIdentity(db: CoverState, result: CoverResult) {
@@ -149,8 +153,8 @@ function pendingForCurrentIdentity(db: CoverState, result: CoverResult) {
  * A rejected try-on (not the owner's face) is never shown; the look shows its
  * pieces instead (owner, 17.11). Rejected attempts stay in the archive.
  */
-export function coverForLook<R extends CoverResult>(db: CoverState<R>, look: Look): R | undefined {
-  const rs = resultsForLook(db, look.id).filter((r) => !r.hiddenAt);
+export function coverForLook<R extends CoverResult>(db: CoverState<R>, look: LookView, variantId = look.variantId): R | undefined {
+  const rs = resultsForLook(db, look.id, variantId).filter((r) => !r.hiddenAt);
   const best = (results: R[]) => results.find((r) => r.review === 'accepted') ?? results.find((r) => pendingForCurrentIdentity(db, r));
   return best(rs.filter((r) => r.lookVersion === look.version)) ?? best(rs);
 }
@@ -159,36 +163,36 @@ export function coverForLook<R extends CoverResult>(db: CoverState<R>, look: Loo
  * The picture shown for a look (owner, 19.11): a try-on of an older composition is not shown — the collage of the
  * current pieces stands in until a new try-on (⟳) — unless the owner answered «Ні» to «Речі змінено» for this version.
  */
-export function currentCover<R extends CoverResult>(db: CoverState<R>, look: Look, reviewLatest = false): R | undefined {
-  const cover = coverForLook(db, look);
+export function currentCover<R extends CoverResult>(db: CoverState<R>, look: LookView, reviewLatest = false, variantId = look.variantId): R | undefined {
+  const cover = coverForLook(db, look, variantId);
   const saved = cover && (cover.lookVersion === look.version || look.keptVersion === look.version) ? cover : undefined;
   if (!reviewLatest) return saved;
-  const pending = resultsForLook(db, look.id).find((result) => result.lookVersion === look.version && pendingForCurrentIdentity(db, result));
+  const pending = resultsForLook(db, look.id, variantId).find((result) => result.lookVersion === look.version && pendingForCurrentIdentity(db, result));
   return pending && (!saved || saved.lookVersion !== look.version || pending.createdAt > saved.createdAt) ? pending : saved;
 }
 
 /**
  * The reference photos of the current composition, separate from its render.
  */
-export function currentWear(db: DB, look: Look): Wear | undefined {
-  return (db.wears ?? []).filter((w) => w.lookId === look.id && w.lookVersion === look.version).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+export function currentWear(db: DB, look: LookView, variantId = look.variantId): Wear | undefined {
+  return (db.wears ?? []).filter((w) => w.lookId === look.id && sameVariantId(w.variantId, variantId) && w.lookVersion === look.version).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 }
 
 /** The person's own photos of a wear, in the order they were added. */
 export const wearPhotoPaths = (db: DB, wear: Wear) => wear.photoIds.map((id) => db.photos.find((p) => p.id === id && p.kind === 'worn')?.path).filter((p): p is string => Boolean(p));
 
 /** The render pinned beside a wear, while it is still shown (a hidden or deleted one is gone from the state). */
-export const wearRenderOf = (db: DB, wear: Wear) => (wear.resultId ? db.results.find((r) => r.id === wear.resultId && !r.hiddenAt && r.review !== 'rework' && r.lookId === wear.lookId && r.lookVersion === wear.lookVersion) : undefined);
+export const wearRenderOf = (db: DB, wear: Wear) => (wear.resultId ? db.results.find((r) => r.id === wear.resultId && !r.hiddenAt && r.review !== 'rework' && r.lookId === wear.lookId && sameVariantId(r.variantId, wear.variantId) && r.lookVersion === wear.lookVersion) : undefined);
 
 /** The latest review job of a wear. */
 export const wearJob = (db: DB, wearId: string) => db.jobs.filter((j) => j.kind === 'wearreview' && j.wearId === wearId).sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
 
-/** A try-on of this look is being made right now (a queued one is not shown as work in progress). */
-export const lookBusy = (db: DB, lookId: string) => db.jobs.some((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === lookId && j.state === 'running');
+/** A try-on of this look (or one variant) is being made right now (a queued one is not shown as work in progress). */
+export const lookBusy = (db: DB, lookId: string, variantId?: string) => db.jobs.some((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === lookId && sameVariantId(j.variantId, variantId) && j.state === 'running');
 
-/** The look's picture job: running, or also waiting when the owner just asked for it. */
-export const lookJob = (db: DB, lookId: string, includeQueued = false) =>
-  db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === lookId && (j.state === 'running' || (includeQueued && j.state === 'queued'))).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+/** The picture job of a look or one variant: running, or also waiting when the owner just asked for it. */
+export const lookJob = (db: DB, lookId: string, includeQueued = false, variantId?: string) =>
+  db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === lookId && sameVariantId(j.variantId, variantId) && (j.state === 'running' || (includeQueued && j.state === 'queued'))).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
 
 const FALLBACK_SECONDS: Record<string, number> = { tryon: 140, packshot: 80, intake: 25, analyze: 60, shopsearch: 320, advise: 240, storefind: 240, discover: 120, wearreview: 60, identity_prep: 90, capsule_plan: 35, capsule_match: 45, fit_analysis: 40 };
 
@@ -220,10 +224,10 @@ export function jobProgress(db: DB, job: Job, now = Date.now()) {
   return { pct, label };
 }
 
-/** Looks (visible on the site) that use this piece. */
+/** Looks (visible on the site) that use this piece, in their own composition or a variant: each look once. */
 export function looksUsing(db: DB, kind: SlotRef['kind'], id: string) {
   const hidden = hiddenLookIds(db);
-  return db.looks.filter((l) => !hidden.has(l.id) && Object.values(l.slots).some((refs) => refs.some((r) => r.kind === kind && r.id === id)));
+  return db.looks.filter((l) => !hidden.has(l.id) && compositionSlots(db, l).some((slots) => Object.values(slots).some((refs) => refs.some((r) => r.kind === kind && r.id === id))));
 }
 
 export function piecesOf(db: DB, slots: Look['slots']): ResolvedRef[] {
@@ -253,35 +257,13 @@ export function fmtDay(iso?: string) {
   return new Date(iso).toLocaleDateString(activeLocale(), { day: 'numeric', month: 'long', year: 'numeric' });
 }
 
-// Stable: the representative of near-copies does not change as pictures arrive.
-const lookScore = (db: DB, l: Look) => (l.favorite ? 8 : 0) + (isComplete(db, l) ? 4 : 0);
-
 /**
- * One card per look: hidden looks are dropped and near-copies (owner's rule:
- * identical or one piece different) fold into the best representative —
- * the chosen main look, or liked and complete looks first for an unlinked group.
+ * One card per look: hidden looks are dropped, the rest ranked. Every look in db.looks is a distinct look since
+ * 28.11 — a variant (one piece apart) lives under its look in db.variants, never as a card of its own.
  */
 export function distinctLooks(db: DB, looks: Look[]): Look[] {
   const hidden = hiddenLookIds(db);
-  const visible = looks.filter((l) => !hidden.has(l.id));
-  const best = visible.map((l, i) => ({ l, i, s: lookScore(db, l) })).sort((a, b) => b.s - a.s || a.i - b.i).map((e) => e.l);
-  const reps = new Set(groupLookVariations(db, best).map((g) => g.primary.id));
-  return rankLooks(db, visible.filter((l) => reps.has(l.id)));
-}
-
-export function lookGroup(db: DB, look: Look) {
-  const capsule = look.capsuleId ? db.capsules.find((c) => c.id === look.capsuleId) : undefined;
-  if (!capsule) return;
-  const hidden = hiddenLookIds(db);
-  const visible = capsuleLooks(db, capsule.lookIds).filter((l) => !hidden.has(l.id));
-  const best = visible.map((l, i) => ({ l, i, s: lookScore(db, l) })).sort((a, b) => b.s - a.s || a.i - b.i).map((e) => e.l);
-  return groupLookVariations(db, best).find((g) => g.primary.id === look.id || g.variants.some((v) => v.id === look.id));
-}
-
-/** The other looks displayed in this look's group. */
-export function lookVariants(db: DB, look: Look): Look[] {
-  const group = lookGroup(db, look);
-  return group ? [group.primary, ...group.variants].filter((l) => l.id !== look.id) : [];
+  return rankLooks(db, looks.filter((l) => !hidden.has(l.id)));
 }
 
 /** Recommendations a look still waits for (a shop option counts as its recommendation). */
@@ -350,11 +332,10 @@ const scoreFormats = {
 export const scoreLabel = (n: number) => `${scoreFormats[currentLanguage()].format(n)}/10`;
 /** A look's score counts only while it belongs to the pieces the look has now. */
 export const lookRating = (l: Look) => (l.advice && l.advice.version === l.version ? l.advice.score : null);
-/** A look and the variants made from it share one score (owner, 26.11): the main look's, else the first variant's that is current. */
+/** A look and its variants share one score (owner, 26.11): the look's own, while it is current. A variant view reads its look's. */
 export function sharedAdvice(db: DB, look: Look) {
-  const main = (look.variantOf && db.looks.find((l) => l.id === look.variantOf)) || look;
-  const rated = [main, ...db.looks.filter((l) => l.variantOf === main.id)].find((l) => lookRating(l) !== null);
-  return rated?.advice ?? null;
+  const main = db.looks.find((l) => l.id === look.id) ?? look;
+  return lookRating(main) !== null ? main.advice! : null;
 }
 /** A capsule's score: the mean of its shown looks' current scores (owner, 19.11). */
 export function capsuleRating(db: DB, c: Pick<Capsule, 'lookIds'>) {
@@ -370,7 +351,8 @@ export const isAutoCapsule = (id: string) => id === BEST_CAPSULE_ID || id === WA
 
 /** Count where an item is used, including when it appears only in a saved variant. */
 export function itemPlacements(db: DB, itemId: string, ready = wardrobeCapsule(db)) {
-  const contains = (look: Look) => Object.values(look.slots).flat().some((r) => r.kind === 'item' && r.id === itemId);
+  // A piece used only in a variant counts for its look, once.
+  const contains = (look: Look) => compositionSlots(db, look).some((slots) => Object.values(slots).flat().some((r) => r.kind === 'item' && r.id === itemId));
   const matching = db.looks.filter(contains);
   const groups = db.capsules.flatMap((capsule) => {
     if (isCapsuleHidden(db, capsule)) return [];
@@ -444,13 +426,17 @@ export const isBlockedEyewear = (db: DB, title: string) => eyewearBlocked(db) &&
 export function openSuggestions(db: DB) {
   const active = new Set(db.items.filter((i) => i.status !== 'inactive' && !i.mergedInto && !isBlockedEyewear(db, i.title) && !weakPiece(i)).map((i) => i.id));
   const parents = new Set(db.capsules.filter((c) => !isCapsuleHidden(db, c)).map((c) => c.id));
-  // A proposal that a look made meanwhile already covers is not shown (look memory, owner 19.11).
+  // A proposal that a look or variant made meanwhile already covers is not shown (look memory, owner 19.11).
+  const existing = db.looks.flatMap((l) => compositionSlots(db, l));
   // A proposal for a capsule with a closed set shows only while its owned pieces are in that set (owner, 20.11).
   const fitsSet = (s: NonNullable<DB['suggestions']>[number]) => {
     const c = s.kind === 'look' && s.capsuleId ? db.capsules.find((x) => x.id === s.capsuleId) : undefined;
     return !c?.pieces || s.looks.every((l) => Object.values(l.slots).flat().every((r) => inSavedSet(db, c, r)) && buysFitSet(db, c, l.buy));
   };
-  return (db.suggestions ?? []).filter((s) => s.status === 'open' && fitsSet(s) && (s.kind === 'capsule' || Boolean(s.capsuleId && parents.has(s.capsuleId))) && s.looks.every((l) => Object.values(l.slots).flat().every((r) => r.kind !== 'item' || active.has(r.id))) && !s.looks.some((l) => db.looks.some((x) => tooClose(db, withBuys(l.slots, l.buy), x.slots))));
+  // Pieces to buy that an open purchase already plans are compared as that purchase, as accepting would reuse it.
+  const resolved = (s: NonNullable<DB['suggestions']>[number], l: NonNullable<DB['suggestions']>[number]['looks'][number]) =>
+    resolveSuggestionSlots(db, l.slots, l.buy, s.kind === 'look' && s.capsuleId ? db.capsules.find((x) => x.id === s.capsuleId) : undefined);
+  return (db.suggestions ?? []).filter((s) => s.status === 'open' && fitsSet(s) && (s.kind === 'capsule' || Boolean(s.capsuleId && parents.has(s.capsuleId))) && s.looks.every((l) => Object.values(l.slots).flat().every((r) => r.kind !== 'item' || active.has(r.id))) && !s.looks.some((l) => existing.some((x) => tooClose(db, resolved(s, l), x))));
 }
 
 /** «Де шукати» (Profile → Магазини): the owner's shopping place; empty means online only. */
@@ -522,6 +508,14 @@ export function siteLooks(db: DB): Look[] {
   return out;
 }
 
+/** The composition of a look — its own or a variant's — that needs this purchase, with the fewest other pieces missing. */
+function compositionNeeding(db: DB, look: Look, needId: string): LookView | undefined {
+  return lookCompositions(db, look)
+    .filter((c) => missingNeeds(db, c).includes(needId))
+    .map((c, i) => ({ c, i, n: missingTitles(db, c).length }))
+    .sort((a, b) => a.n - b.n || a.i - b.i)[0]?.c;
+}
+
 export function purchaseRanking(db: DB) {
   const open = db.needs.filter((n) => n.status === 'open');
   const visible = siteLooks(db);
@@ -532,7 +526,8 @@ export function purchaseRanking(db: DB) {
   return open
     .map((n) => {
       // Same cards as everywhere else: the visible looks with near-copies folded once for the whole site.
-      const looks = visible.filter((l) => missingNeeds(db, l).includes(n.id));
+      // A purchase a variant needs counts for its look, once.
+      const looks = visible.map((l) => compositionNeeding(db, l, n.id)).filter((l): l is LookView => Boolean(l));
       let completes = 0;
       let closer = 0;
       let liked = 0;
@@ -553,7 +548,7 @@ export function purchaseRanking(db: DB) {
  * enough, the smallest set of open purchases after which a look — liked first — can be worn.
  */
 export function purchasePlan(db: DB, needId: string) {
-  const looks = siteLooks(db).filter((l) => missingNeeds(db, l).includes(needId));
+  const looks = siteLooks(db).map((l) => compositionNeeding(db, l, needId)).filter((l): l is LookView => Boolean(l));
   // Only looks whose every missing piece is a purchase (not an item taken out of the wardrobe).
   const buyable = looks.filter((l) => missingTitles(db, l).length === missingNeeds(db, l).length);
   const completes = buyable.filter((l) => missingNeeds(db, l).length === 1).length;

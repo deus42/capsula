@@ -67,10 +67,14 @@ function uniquePieces(db: Pick<DB, 'products'>, refs: SlotRef[]): SlotRef[] {
 
 const slotPieces = (slots: Slots) => SLOT_ORDER.flatMap((k) => slots[k]);
 
+/** A look's own composition and its variants' (owner, 28.11): both are made of the capsule's set. */
+export const lookSlotsWithVariants = (db: Pick<DB, 'variants'>, look: Pick<Look, 'id' | 'slots'>): Slots[] =>
+  [look.slots, ...(db.variants ?? []).filter((v) => v.lookId === look.id).map((v) => v.slots)];
+
 /** The capsule's set: saved pieces, or — until it is saved — every piece its visible looks use. */
 export function capsulePieceRefs(db: DB, c: Capsule): SlotRef[] {
   if (c.pieces) return uniquePieces(db, c.pieces);
-  return uniquePieces(db, visibleCapsuleLooks(db, c).flatMap((l) => slotPieces(l.slots)));
+  return uniquePieces(db, visibleCapsuleLooks(db, c).flatMap((l) => lookSlotsWithVariants(db, l).flatMap(slotPieces)));
 }
 
 /** The combinations formula: (tops × bottoms + dresses) × (layers + 1) × shoes. */
@@ -84,7 +88,7 @@ export interface CapsulePiece {
   group: PieceGroup;
   /** Where the piece is worn: the slot it fills most often in the capsule's looks, else its category's usual one. */
   role: PieceRole;
-  /** Visible looks of this capsule that use it. */
+  /** Visible looks of this capsule that use it, in their own composition or a variant (each look once). */
   looks: number;
   owned: boolean;
   base: boolean;
@@ -112,8 +116,9 @@ export function capsuleSet(db: DB, c: Capsule): CapsuleSet {
     let used = 0;
     for (const l of looks) {
       let inLook = false;
+      const compositions = lookSlotsWithVariants(db, l);
       for (const k of SLOT_ORDER) {
-        if (!l.slots[k].some((r) => pieceKey(normalizePiece(db, r)) === key)) continue;
+        if (!compositions.some((slots) => slots[k].some((r) => pieceKey(normalizePiece(db, r)) === key))) continue;
         slotUse.set(k, (slotUse.get(k) ?? 0) + 1);
         inLook = true;
       }
@@ -221,6 +226,28 @@ export function sameTitle(a: string, b: string) {
   const wb = new Set(normTitle(b).split(' ').filter((w) => w.length > 2));
   const shared = [...wa].filter((w) => wb.has(w)).length;
   return normTitle(a) === normTitle(b) || (shared >= 2 && shared / Math.min(wa.size, wb.size) >= 0.75);
+}
+
+/**
+ * The open purchase a proposed piece to buy would become on accepting (the same rule as accepting): a planned
+ * purchase of the capsule's set first, then any open purchase of the same kind and name.
+ */
+export function matchingNeed(db: Pick<DB, 'needs'>, buy: { title: string; category: Category }, capsule?: Pick<Capsule, 'pieces'>) {
+  const same = (n: DB['needs'][number]) => n.status === 'open' && n.category === buy.category && sameTitle(n.title, buy.title);
+  return db.needs.find((n) => same(n) && capsule?.pieces?.some((r) => r.kind === 'need' && r.id === n.id)) ?? db.needs.find(same);
+}
+
+/**
+ * A proposed look as it would be saved: each piece to buy is the open purchase it would reuse, or stands in by its
+ * name as a purchase still to make. Duplicate and closeness checks compare this, never the raw names.
+ */
+export function resolveSuggestionSlots(db: Pick<DB, 'needs'>, slots: Slots, buy: { slot: SlotKey; title: string; category: Category }[] = [], capsule?: Pick<Capsule, 'pieces'>): Slots {
+  const out = JSON.parse(JSON.stringify(slots)) as Slots;
+  for (const b of buy) {
+    const need = matchingNeed(db, b, capsule);
+    out[b.slot] = [...(out[b.slot] ?? []), { kind: 'need', id: need ? need.id : `new:${normTitle(b.title)}` }];
+  }
+  return out;
 }
 
 /**

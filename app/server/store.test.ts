@@ -14,13 +14,15 @@ import { MAX_IMAGE_REFS, buildPackshotPrompt, buildPrompt, createRunner, pickRef
 import { ANALYZE_SCHEMA, INTAKE_SCHEMA, VISUAL_DEDUP_SCHEMA, analyzePrompt, applyAnalyze, applyIntake, intakeComparisonCandidates, intakePrompt, type IntakeReply } from './analysis.ts';
 import { hiddenLookIds, isCapsuleHidden, sameLook } from '../src/rating.ts';
 import { createHash } from 'node:crypto';
-import { distinctLooks, itemArt, lookVariants } from '../src/lib.ts';
+import { distinctLooks, findVariantByAnyId, itemArt, looksUsing, variantView, variantsOf } from '../src/lib.ts';
+import { migrateLookVariants } from './variants.ts';
+import { placePurchaseInSet, setCapsulePieces } from './capsule-membership.ts';
 import { changedCoreSlots, groupLookVariations } from '../src/look-variation.ts';
-import { looksNeedingRender } from '../src/render-need.ts';
+import { looksNeedingRender, targetsNeedingRender } from '../src/render-need.ts';
 import { coverForLook, currentCover, currentPeriod, indoorOnly, purchasePlan, todayLooks, openSuggestions, storeKey, capsuleCount, capsuleRating, isComplete, itemPlacements, itemRating, itemVerdict, lookRating, missingInfo, sharedAdvice, purchaseRanking, scoreLabel, usageLabel, wardrobeCapsule } from '../src/lib.ts';
 import { applyShopSearch, applyStoreFind, shopSearchPrompt, storeFindPrompt, storesToFind } from './shop-search.ts';
 import { MAX_OPEN_REPLACEMENTS, SCORE_SCALE, sameTitle, adviceDue, advisePrompt, applyAdvice, itemsToRate, looksToScore, seenRevs } from './advisor.ts';
-import { refusedPieces, tooClose } from '../src/look-memory.ts';
+import { alreadySeen, refusedPieces, tooClose } from '../src/look-memory.ts';
 import { applyDiscover, discoverPrompt } from './discover.ts';
 import { stylistContext } from './stylist-context.ts';
 import { CAPSULE_LIMITS, capsuleCombinations, capsuleSet, combinationGains } from '../src/capsule-pieces.ts';
@@ -194,19 +196,22 @@ test('saved looks and completed drafts automatically request one try-on of their
   await call('PATCH', `/api/looks/${draft.id}`, { slots: { top: slots.top } });
   assert.equal(jobs(draft.id).length, 0);
   await assert.rejects(call('PATCH', `/api/looks/${draft.id}`, { slots }), /уже є в цій капсулі/);
+  // Finished within one piece of «Saved»: the draft becomes its variant, and the variant gets the try-on.
   const filled = await call('PATCH', `/api/looks/${draft.id}`, { slots: { ...slots, layer: [{ kind: 'item', id: 'W-J' }] } });
-  assert.equal(jobs(draft.id)[0].lookVersion, filled.version);
-  await call('PATCH', `/api/looks/${draft.id}`, { name: 'Renamed' });
-  assert.equal(jobs(draft.id).length, 1);
+  assert.equal(filled.lookId, look.id);
+  const variantJobs = (variantId: string) => store.read().jobs.filter((job) => job.variantId === variantId);
+  assert.equal(variantJobs(filled.variant.id)[0].lookVersion, filled.variant.version);
+  await call('PATCH', `/api/variants/${filled.variant.id}`, { name: 'Renamed' });
+  assert.equal(variantJobs(filled.variant.id).length, 1, 'a new name is not a new composition');
 
   const missing = await create('Missing garment', { ...slots, top: [{ kind: 'need', id: 'N-1' }] });
-  assert.equal(jobs(missing.id)[0].state, 'needs_data');
+  assert.equal(variantJobs(missing.variant.id)[0].state, 'needs_data');
   await store.mutate((db) => { db.profile.basePhotoIds = []; });
   const noReference = await create('Missing base', { ...slots, shoes: [] });
-  assert.equal(jobs(noReference.id)[0].state, 'needs_data');
+  assert.equal(variantJobs(noReference.variant.id)[0].state, 'needs_data');
 });
 
-test('one-piece variants are unique, auto-linked and can represent their family', async () => {
+test('one-piece variants are LookVariants under their look, unique, and can become the main composition', async () => {
   const { store, call } = setup();
   const ref = (id: string) => ({ kind: 'item' as const, id });
   const baseSlots = { ...emptySlots(), top: [ref('W-T1')], bottom: [ref('W-1')], shoes: [ref('W-S')] };
@@ -222,46 +227,121 @@ test('one-piece variants are unique, auto-linked and can represent their family'
   });
   const base = store.read().looks[0];
   const capsule = store.read().capsules[0];
-  const request = { variant: { lookId: base.id, rev: base.rev, slot: 'bottom', from: ref('W-1'), to: ref('W-2') }, capsuleRev: capsule.rev };
-  await assert.rejects(call('POST', '/api/looks', { ...request, capsuleRev: capsule.rev - 1 }), { status: 409 });
-  await assert.rejects(call('POST', '/api/looks', { ...request, replaceCapsulePiece: 'item:W-1' }), { status: 409 });
-  await assert.rejects(call('POST', '/api/looks', { ...request, variant: { ...request.variant, to: ref('W-S') } }), { status: 400 });
-  const manual = await call('POST', '/api/looks', request);
-  assert.equal(manual.variantOf, base.id);
-  assert.equal(manual.version, 1);
-  assert.equal((await call('POST', '/api/looks', request)).id, manual.id);
+  const request = { rev: base.rev, slot: 'bottom', from: ref('W-1'), to: ref('W-2'), capsuleRev: capsule.rev };
+  await assert.rejects(call('POST', `/api/looks/${base.id}/variants`, { ...request, capsuleRev: capsule.rev - 1 }), { status: 409 });
+  await assert.rejects(call('POST', `/api/looks/${base.id}/variants`, { ...request, replaceCapsulePiece: 'item:W-1' }), { status: 409 });
+  await assert.rejects(call('POST', `/api/looks/${base.id}/variants`, { ...request, to: ref('W-S') }), { status: 400 });
+  const manual = await call('POST', `/api/looks/${base.id}/variants`, request);
+  assert.equal(manual.lookId, base.id);
+  assert.match(manual.variant.id, /^V-/);
+  assert.equal(manual.variant.version, 1);
+  assert.deepEqual(manual.variant.slots.bottom, [ref('W-2')]);
+  assert.equal((await call('POST', `/api/looks/${base.id}/variants`, request)).variant.id, manual.variant.id, 'the same swap again returns the same variant');
+  // Older clients: POST /api/looks with `variant` makes the same kind of variant.
+  const legacy = await call('POST', '/api/looks', { variant: { lookId: base.id, rev: base.rev, slot: 'bottom', from: ref('W-1'), to: ref('W-2') } });
+  assert.equal(legacy.variant.id, manual.variant.id);
+  // A new look within one piece of a visible look of the capsule is stored as its variant, never a second look.
   const direct = await call('POST', '/api/looks', { capsuleId: 'C-1', name: 'Another tee', slots: { ...baseSlots, top: [ref('W-T2')] } });
-  assert.equal(direct.variantOf, base.id);
+  assert.equal(direct.lookId, base.id);
+  assert.equal(direct.variant.name, 'Another tee');
+  // A draft finished within one piece of the look becomes its variant too; its old id still opens it.
   const draft = await call('POST', '/api/looks', { capsuleId: 'C-1', name: 'Other shoes' });
   await call('PATCH', `/api/looks/${draft.id}`, { slots: { top: baseSlots.top } });
-  assert.equal(store.read().looks.find((look) => look.id === draft.id)?.variantOf, undefined);
+  assert.ok(store.read().looks.some((look) => look.id === draft.id), 'an unfinished draft stays a look');
   const assembled = await call('PATCH', `/api/looks/${draft.id}`, { slots: { ...baseSlots, shoes: [ref('W-S2')] } });
-  assert.equal(assembled.variantOf, base.id);
+  assert.equal(assembled.lookId, base.id);
+  assert.equal(assembled.variant.legacyLookId, draft.id);
+  assert.equal(store.read().looks.some((look) => look.id === draft.id), false);
+  assert.equal(store.read().capsules[0].lookIds.includes(draft.id), false);
   const other = await call('POST', '/api/capsules', { name: 'Other capsule' });
-  const outside = await call('POST', '/api/looks', { capsuleId: other.id, name: 'Outside', slots: direct.slots });
-  assert.equal(outside.variantOf, undefined);
+  const outside = await call('POST', '/api/looks', { capsuleId: other.id, name: 'Outside', slots: direct.variant.slots });
+  assert.match(outside.id, /^L-/, 'another capsule takes it as a look of its own');
 
-  const before = store.read();
-  assert.deepEqual(before.looks[0], base);
-  assert.ok(before.jobs.some((job) => job.lookId === manual.id && job.lookVersion === 1 && job.state === 'queued'));
-  await assert.rejects(call('POST', `/api/looks/${manual.id}/primary`, { rev: manual.rev - 1 }), { status: 409 });
-  const primary = await call('POST', `/api/looks/${manual.id}/primary`, { rev: manual.rev });
-  const after = store.read();
-  assert.equal(primary.variantOf, undefined);
-  assert.equal(primary.version, manual.version);
-  assert.deepEqual(after.jobs, before.jobs);
-  assert.deepEqual(after.looks.filter((look) => look.variantOf === primary.id).map((look) => look.id), [base.id, direct.id, draft.id]);
-  assert.deepEqual(distinctLooks(after, after.looks).map((look) => look.id), [primary.id, outside.id]);
-  assert.deepEqual(new Set(lookVariants(after, primary).map((look) => look.id)), new Set([base.id, direct.id, draft.id]));
+  let db = store.read();
+  assert.equal(validateDb(db), null);
+  assert.deepEqual(db.looks.filter((l) => l.capsuleId === 'C-1').map((l) => l.id), [base.id]);
+  assert.deepEqual(variantsOf(db, base.id).map((v) => v.id), [manual.variant.id, direct.variant.id, assembled.variant.id]);
+  assert.deepEqual(distinctLooks(db, db.looks).map((look) => look.id), [base.id, outside.id]);
+  const job = db.jobs.find((j) => j.variantId === manual.variant.id);
+  assert.equal(job?.lookId, base.id);
+  assert.equal(job?.lookVersion, 1);
+  assert.equal(job?.state, 'queued');
+  assert.equal(job?.snapshot.lookName, manual.variant.name);
 
-  const similarToSibling = await call('PATCH', `/api/looks/${direct.id}`, { slots: { ...direct.slots, shoes: [ref('W-S2')] } });
-  assert.equal(similarToSibling.variantOf, primary.id, 'a match with a sibling keeps the family link');
+  // «Зробити головним»: compositions swap, pictures and jobs follow their composition, the look keeps its id and rating.
+  await store.mutate((d) => {
+    // A picture belongs to its own job's composition (validateDb holds results to their jobs).
+    d.jobs.push({ id: 'J-main', lookId: base.id, lookVersion: 1, snapshot: { lookName: base.name, slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'done', origin: 'site', createdAt: at });
+    d.results.push({ id: 'R-main', jobId: 'J-main', lookId: base.id, lookVersion: 1, imagePath: 'm.png', tool: 't', model: 'm', prompt: '', sources: [], usedItemPhotos: false, review: 'accepted', favorite: false, createdAt: at });
+    d.results.push({ id: 'R-var', jobId: job!.id, lookId: base.id, variantId: manual.variant.id, lookVersion: 1, imagePath: 'v.png', tool: 't', model: 'm', prompt: '', sources: [], usedItemPhotos: false, review: 'accepted', favorite: false, createdAt: at });
+    d.looks[0].advice = { score: 8, why: 'shared', version: d.looks[0].version, swap: { from: 'W-S', to: 'W-S2' } };
+  });
+  const variantRev = store.read().variants!.find((v) => v.id === manual.variant.id)!.rev;
+  await assert.rejects(call('POST', `/api/variants/${manual.variant.id}/primary`, { rev: variantRev - 1 }), { status: 409 });
+  const promoted = await call('POST', `/api/variants/${manual.variant.id}/primary`, { rev: variantRev });
+  db = store.read();
+  const look = db.looks.find((l) => l.id === base.id)!;
+  assert.equal(promoted.lookId, base.id);
+  assert.deepEqual(look.slots.bottom, [ref('W-2')]);
+  assert.equal(look.favorite, true);
+  assert.equal(sharedAdvice(db, look)?.score, 8, 'the shared score stays with the look');
+  assert.equal(look.advice?.swap, undefined, 'the advisor swap was for the other composition');
+  // The demoted composition gets a fresh id; the old variant id now opens the look (the promoted outfit).
+  assert.notEqual(promoted.variant.id, manual.variant.id);
+  assert.ok(look.legacyIds?.includes(manual.variant.id));
+  assert.equal(db.variants!.some((v) => v.id === manual.variant.id), false);
+  assert.deepEqual(db.variants!.find((v) => v.id === promoted.variant.id)!.slots.bottom, [ref('W-1')]);
+  assert.equal(db.results.find((r) => r.id === 'R-var')!.variantId, undefined);
+  assert.equal(db.results.find((r) => r.id === 'R-main')!.variantId, promoted.variant.id);
+  assert.equal(coverForLook(db, look)?.id, 'R-var');
+  assert.equal(validateDb(db), null);
+
+  // Pieces two apart from the look and every sibling: the variant leaves as a look of its own, with its pictures.
+  const v = db.variants!.find((x) => x.id === direct.variant.id)!;
+  await assert.rejects(call('PATCH', `/api/variants/${v.id}`, { rev: v.rev, slots: look.slots }), /уже є в цій капсулі/);
+  const near = await call('PATCH', `/api/variants/${v.id}`, { rev: v.rev, slots: { ...v.slots, shoes: [ref('W-S2')] } });
+  assert.equal(near.variant.id, v.id, 'still one piece from a sibling: it stays a variant');
+  assert.equal(near.lookId, base.id);
+  await store.mutate((d) => {
+    const j = d.jobs.find((x) => x.variantId === v.id)!;
+    j.state = 'done';
+    d.results.push({ id: 'R-detach', jobId: j.id, lookId: base.id, variantId: v.id, lookVersion: 2, imagePath: 'd.png', tool: 't', model: 'm', prompt: '', sources: [], usedItemPhotos: false, review: 'pending', favorite: false, createdAt: at });
+  });
   const unrelatedSlots = { ...emptySlots(), top: [ref('W-T3')], bottom: [ref('W-B3')], shoes: [ref('W-S3')] };
-  const unrelated = await call('PATCH', `/api/looks/${direct.id}`, { slots: unrelatedSlots });
-  assert.equal(unrelated.variantOf, undefined);
-  const edited = store.read();
-  assert.ok(distinctLooks(edited, edited.looks).some((look) => look.id === direct.id));
+  const detached = await call('PATCH', `/api/variants/${v.id}`, { rev: near.variant.rev, slots: unrelatedSlots });
+  assert.ok(detached.promotedToLookId);
+  db = store.read();
+  const standalone = db.looks.find((l) => l.id === detached.promotedToLookId)!;
+  assert.equal(standalone.capsuleId, 'C-1');
+  assert.ok(db.capsules[0].lookIds.includes(standalone.id));
+  assert.equal(standalone.version, 3);
+  assert.equal(db.variants!.some((x) => x.id === v.id), false);
+  assert.deepEqual(pick(db.results.find((r) => r.id === 'R-detach')!, ['lookId', 'variantId']), { lookId: standalone.id, variantId: undefined });
+  assert.ok(db.jobs.filter((j) => j.lookId === standalone.id).every((j) => j.variantId === undefined));
+  assert.equal(validateDb(db), null);
+  assert.deepEqual(distinctLooks(db, db.looks.filter((l) => l.capsuleId === 'C-1')).map((l) => l.id).sort(), [base.id, standalone.id].sort());
+
+  // A variant two pieces from its look but within one of another look moves under that look.
+  const moving = db.variants!.find((x) => x.id === assembled.variant.id)!;
+  const moved = await call('PATCH', `/api/variants/${moving.id}`, { rev: moving.rev, slots: { ...unrelatedSlots, shoes: [ref('W-S')] } });
+  assert.equal(moved.movedToLookId, standalone.id);
+  assert.equal(store.read().variants!.find((x) => x.id === moving.id)!.lookId, standalone.id);
+  assert.ok(store.read().jobs.filter((j) => j.variantId === moving.id).every((j) => j.lookId === standalone.id));
+
+  // Deleting a variant keeps the look; its composition joins the look memory.
+  const memory = store.read().lookMemory?.length ?? 0;
+  await call('DELETE', `/api/variants/${moving.id}`);
+  db = store.read();
+  assert.equal(db.variants!.some((x) => x.id === moving.id), false);
+  assert.ok(db.looks.some((l) => l.id === standalone.id));
+  assert.ok((db.lookMemory?.length ?? 0) > memory);
+  assert.equal(db.jobs.some((j) => j.variantId === moving.id), false);
+  assert.equal(validateDb(db), null);
 });
+
+function pick<T extends object, K extends keyof T>(o: T, keys: K[]) {
+  return Object.fromEntries(keys.map((k) => [k, o[k]])) as Pick<T, K>;
+}
 
 test('sports tagging preserves item categories and a multisport capsule can store four accessories', async () => {
   const { store, call } = setup();
@@ -2226,17 +2306,19 @@ test('scores on cards: a look\'s only while current, a capsule\'s is the mean of
   assert.equal(capsuleRating(db, db.capsules[0]), null);
 });
 
-test('a look and its variants share one score: the main look\'s, even when a variant\'s own is stale or missing', () => {
+test('a look and its variants share one score: the look\'s own, read the same from every variant view', () => {
   const look = (id: string, extra: Partial<Look> = {}): Look => ({ id, rev: 1, capsuleId: 'C-1', name: id, note: '', slots: { layer: [], top: [], bottom: [], shoes: [], accessories: [] }, version: 2, versions: [], favorite: false, origin: 'owner', createdAt: at, updatedAt: at, ...extra });
   const main = look('L-main', { advice: { score: 7.6, why: 'main', version: 2 } });
-  const stale = look('L-stale', { variantOf: 'L-main', advice: { score: 5, why: 'old', version: 1 } });
-  const bare = look('L-bare', { variantOf: 'L-main' });
   const other = look('L-other', { advice: { score: 9, why: 'other', version: 2 } });
-  const db = { looks: [main, stale, bare, other] } as unknown as DB;
-  for (const l of [main, stale, bare]) assert.equal(sharedAdvice(db, l)?.score, 7.6);
+  const variant = { id: 'V-1', rev: 1, lookId: 'L-main', name: 'Swap', slots: main.slots, version: 5, versions: [], origin: 'owner' as const, createdAt: at, updatedAt: at };
+  const db = { looks: [main, other], variants: [variant] } as unknown as DB;
+  const view = variantView(main, variant);
+  assert.equal(view.variantId, 'V-1');
+  assert.equal(lookRating(view), null, 'a variant view carries no score of its own');
+  for (const l of [main, view]) assert.equal(sharedAdvice(db, l)?.score, 7.6);
   assert.equal(sharedAdvice(db, other)?.score, 9, 'an unrelated look keeps its own');
-  const unrated = { looks: [{ ...main, advice: undefined }, { ...bare, advice: { score: 6.5, why: 'v', version: 2 } }] } as unknown as DB;
-  assert.equal(sharedAdvice(unrated, unrated.looks[0])?.score, 6.5, 'without a main score the first current variant score is shared');
+  const stale = { looks: [{ ...main, advice: { score: 6, why: 'old', version: 1 } }], variants: [variant] } as unknown as DB;
+  assert.equal(sharedAdvice(stale, stale.looks[0]), null, 'a stale score is not shared');
 });
 
 test('round 7: look memory keeps deleted and refused compositions, closeness catches near-copies and twins; honest scale scores only what changed', async () => {
@@ -2707,6 +2789,9 @@ test('a proposal is shown only while its purchases fit the closed set: planned, 
   db.capsules[0].pieces = [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }, { kind: 'item', id: 'W-S' }, { kind: 'item', id: 'SH-1' }, { kind: 'item', id: 'SH-2' }];
   const slots = { ...emptySlots(), bottom: [{ kind: 'item' as const, id: 'W-1' }], shoes: [{ kind: 'item' as const, id: 'W-S' }] };
   const card = (id: string, buy: NonNullable<DB['suggestions']>[number]['looks'][number]['buy']) => ({ id, kind: 'look' as const, status: 'open' as const, name: id, why: '', capsuleId: 'C-1', looks: [{ name: id, why: '', slots, buy }], jobId: 'J', createdAt: at });
+  // The fixture's own look wears the planned tee with the same trousers: «planned» would be one piece from it.
+  db.looks[0].slots.top = [];
+  db.looks[0].slots.bottom = [{ kind: 'item', id: 'W-2' }];
   db.suggestions = [
     card('planned', [{ slot: 'top', title: 'Молочна футболка', category: 'tees' }]),
     card('no-place', [{ slot: 'top', title: 'Футболка', category: 'tees' }, { slot: 'shoes', title: 'Челсі', category: 'shoes' }]),
@@ -2791,12 +2876,15 @@ test('creating a look wakes the queue only when its try-on survives quota trimmi
     await store.mutate((db) => {
       db.items[1].photoIds = ['P-1'];
       db.profile.basePhotoIds = ['P-2'];
+      for (const [id, category] of [['W-T1', 'tees'], ['W-S1', 'shoes'], ['W-T2', 'shirts'], ['W-S2', 'shoes']] as const) db.items.push({ ...db.items[1], id, title: id, category });
     });
-    const create = (id: string) => dispatch(ctx, 'POST', '/api/looks', { capsuleId: 'C-1', slots: { bottom: [{ kind: 'item', id }] } }) as Promise<DB['looks'][number]>;
-    const first = await create('W-1');
+    // Two looks more than one piece apart from each other and from the capsule's look.
+    const outfit = (n: 1 | 2) => ({ top: [{ kind: 'item', id: `W-T${n}` }], bottom: [{ kind: 'item', id: `W-${n}` }], shoes: [{ kind: 'item', id: `W-S${n}` }] });
+    const create = (n: 1 | 2) => dispatch(ctx, 'POST', '/api/looks', { capsuleId: 'C-1', slots: outfit(n) }) as Promise<DB['looks'][number]>;
+    const first = await create(1);
     assert.equal(drains, 1);
-    assert.equal((await create('W-1')).id, first.id);
-    const second = await create('W-2');
+    assert.equal((await create(1)).id, first.id);
+    const second = await create(2);
     const db = store.read();
     assert.ok(db.looks.some((look) => look.id === second.id));
     assert.deepEqual(db.jobs.map((job) => [job.lookId, job.state]), [[first.id, 'queued']]);
@@ -3295,14 +3383,16 @@ test('eyewear preference: blocked by default, allowed when enabled in profile', 
   const job = await call('POST', '/api/analyze', { itemIds: ['W-G'] });
   assert.equal(job.kind, 'analyze');
   const withEyewear = await call('POST', '/api/looks', variant);
-  const tryOn = await call('POST', '/api/jobs', { lookId: withEyewear.id }) as Job;
+  const target = { lookId: withEyewear.lookId, variantId: withEyewear.variant.id };
+  const tryOn = await call('POST', '/api/jobs', target) as Job;
+  assert.equal(tryOn.variantId, withEyewear.variant.id);
   assert.ok(tryOn.snapshot.slots.some((slot) => slot.id === 'W-G'));
   assert.match(buildPrompt(tryOn, 'result.png'), /No glasses unless explicitly listed/);
   await call('DELETE', `/api/jobs/${tryOn.id}`);
   await call('PATCH', '/api/profile', { rev: db.profile.rev, allowEyewear: false });
   assert.equal(store.read().profile.identity?.noGlasses, true);
   await assert.rejects(call('POST', '/api/looks', variant), blocked);
-  const withoutEyewear = await call('POST', '/api/jobs', { lookId: withEyewear.id }) as Job;
+  const withoutEyewear = await call('POST', '/api/jobs', target) as Job;
   assert.equal(withoutEyewear.snapshot.slots.some((slot) => slot.id === 'W-G'), false);
   assert.match(buildPrompt(withoutEyewear, 'result.png'), /ABSOLUTELY NO GLASSES/);
 });
@@ -3323,19 +3413,38 @@ test('readCapped stops reading chunked responses once they exceed the byte limit
   assert.equal(ok?.toString('utf8'), 'hello');
 });
 
-test('deleting a look frees its variants: no variantOf points at a look that is gone', async () => {
+test('deleting a look takes its variants along; validateDb holds every variant reference to its look', async () => {
   const { deleteLook } = await import('./routes.ts');
   const db = fixture();
   const base = db.looks[0];
-  const other = { ...structuredClone(base), id: 'L-2', variantOf: base.id };
-  db.looks.push(other);
+  const variant = { id: 'V-1', rev: 1, lookId: base.id, name: 'Swap', slots: base.slots, version: 1, versions: [{ version: 1, slots: base.slots, at }], origin: 'owner' as const, createdAt: at, updatedAt: at };
+  db.variants = [variant];
+  db.jobs.push({ id: 'J-v', lookId: base.id, variantId: 'V-1', lookVersion: 1, snapshot: { lookName: 'Swap', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'done', origin: 'site', createdAt: at });
+  db.results.push({ id: 'R-v', jobId: 'J-v', lookId: base.id, variantId: 'V-1', lookVersion: 1, imagePath: 'v.png', tool: 't', model: 'm', prompt: '', sources: [], usedItemPhotos: false, review: 'accepted', favorite: false, createdAt: at });
+  db.photos.push({ id: 'P-worn', kind: 'worn', path: 'media/worn.jpg', originalName: 'worn.jpg', source: 'upload', createdAt: at });
+  db.wears = [{ id: 'E-1', lookId: base.id, variantId: 'V-1', lookVersion: 1, photoIds: ['P-worn'], resultId: 'R-v', key: 'k', createdAt: at }];
   assert.equal(validateDb(db), null);
-  for (const variantOf of ['L-missing', other.id, 42]) {
-    const invalid = { ...db, looks: [base, { ...other, variantOf }] };
-    assert.match(validateDb(invalid) ?? '', /основний образ/);
+  const broken: [string, (d: DB) => void, RegExp][] = [
+    ['legacy link', (d) => { (d.looks[0] as Look & { variantOf?: string }).variantOf = 'L-x'; }, /окремим записом/],
+    ['duplicate id', (d) => { d.variants!.push({ ...d.variants![0] }); }, /повторний id/],
+    ['missing look', (d) => { d.variants![0].lookId = 'L-missing'; }, /немає варіанта образу|Варіант V-1: немає образу/],
+    ['job of another look', (d) => { d.looks.push({ ...structuredClone(d.looks[0]), id: 'L-2' }); d.jobs[0].lookId = 'L-2'; }, /немає варіанта образу/],
+    ['result of a gone variant', (d) => { d.results[0].variantId = 'V-gone'; }, /немає варіанта образу|рендер іншого образу/],
+    ['wear of a gone variant', (d) => { d.wears![0].variantId = 'V-gone'; }, /немає варіанта образу/],
+    ['wear version of the variant', (d) => { d.wears![0].lookVersion = 7; }, /немає версії образу/],
+    ['broken piece', (d) => { d.variants![0].slots.top = [{ kind: 'item', id: 'W-404' }]; }, /битий звʼязок/],
+  ];
+  for (const [label, breakIt, error] of broken) {
+    const copy = structuredClone(db);
+    breakIt(copy);
+    assert.match(validateDb(copy) ?? '', error, label);
   }
   deleteLook(db, base.id);
-  assert.equal(db.looks.find((l) => l.id === 'L-2')?.variantOf, undefined);
+  assert.deepEqual(db.variants, []);
+  assert.deepEqual(db.results, []);
+  assert.deepEqual(db.wears, []);
+  assert.ok(db.photos.some((p) => p.id === 'P-worn'), 'the real photo stays in «Мої фото»');
+  assert.ok(db.lookMemory!.some((m) => m.ref === 'V-1'), 'the variant joins the look memory');
   assert.equal(validateDb(db), null);
 });
 
@@ -4226,4 +4335,217 @@ test('avoided cuts: negations, hem/collar details and European cut names are rea
   assert.equal(store.read().profile.fitProfile, undefined, 'nothing was cleared or saved');
   const saved = await call('PATCH', '/api/profile', { fitProfile: { preferred: ['slim'], bodySummary: ' Довгі ноги. ' } });
   assert.deepEqual([saved.fitProfile.preferred, saved.fitProfile.avoid, saved.fitProfile.bodySummary], [['slim'], [], 'Довгі ноги.']);
+});
+
+// ── «Варіант образу» (28.11): variants are LookVariants, never looks of their own ─────────────────────────
+
+/** A capsule as the owner found it on 28.11: explicit `variantOf` links, near-copies folded only at render time, a disliked look. */
+function legacyVariantsFixture() {
+  const db = fixture();
+  const item = (id: string, category: DB['items'][number]['category']) => ({ ...db.items[0], id, title: id, category, status: 'confirmed' as const });
+  db.items.push(item('W-T1', 'tees'), item('W-T2', 'tees'), item('W-T3', 'shirts'), item('W-B2', 'shorts'), item('W-S1', 'shoes'), item('W-S2', 'shoes'), item('W-S3', 'shoes'), item('W-A1', 'accessories'));
+  const slots = (...ids: string[]) => {
+    const s = emptySlots();
+    for (const id of ids) {
+      const category = db.items.find((i) => i.id === id)!.category;
+      const slot = category === 'shoes' ? 'shoes' : category === 'accessories' ? 'accessories' : category === 'trousers' || category === 'shorts' ? 'bottom' : 'top';
+      s[slot].push({ kind: 'item', id });
+    }
+    return s;
+  };
+  const look = (id: string, s: DB['looks'][number]['slots'], extra: Record<string, unknown> = {}) =>
+    ({ id, rev: 1, capsuleId: 'C-1', name: id, slots: s, version: 1, versions: [{ version: 1, slots: s, at }], favorite: false, origin: 'owner' as const, createdAt: at, updatedAt: at, ...extra }) as Look;
+  db.looks = [
+    look('L-a', slots('W-T1', 'W-1', 'W-S1'), { favorite: true }),
+    look('L-b', slots('W-T1', 'W-1', 'W-S2'), { advice: { score: 7, why: 'b', version: 1 } }),
+    look('L-c', slots('W-T2', 'W-B2', 'W-S3')),
+    look('L-d', slots('W-T2', 'W-B2', 'W-S3', 'W-A1'), { variantOf: 'L-c' }),
+    look('L-e', slots('W-T3', 'W-1', 'W-S1'), { disliked: true }),
+    look('L-g', slots('W-T1', 'W-1', 'W-S2', 'W-A1'), { variantOf: 'L-b' }),
+  ];
+  db.capsules[0].lookIds = db.looks.map((l) => l.id);
+  db.photos.push({ id: 'P-worn', kind: 'worn', path: 'media/worn.jpg', originalName: 'worn.jpg', source: 'upload', createdAt: at });
+  const job = (id: string, lookId: string) => ({ id, lookId, lookVersion: 1, snapshot: { lookName: lookId, slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'done' as const, origin: 'site' as const, createdAt: at });
+  db.jobs.push(job('J-b', 'L-b'), job('J-g', 'L-g'), job('J-a', 'L-a'));
+  const result = (id: string, jobId: string, lookId: string) => ({ id, jobId, lookId, lookVersion: 1, imagePath: `${id}.png`, tool: 't', model: 'm', prompt: '', sources: [], usedItemPhotos: false, review: 'accepted' as const, favorite: false, createdAt: at });
+  db.results.push(result('R-b', 'J-b', 'L-b'), result('R-g', 'J-g', 'L-g'), result('R-a', 'J-a', 'L-a'));
+  db.wears = [{ id: 'E-b', lookId: 'L-b', lookVersion: 1, photoIds: ['P-worn'], resultId: 'R-b', key: 'k', createdAt: at }];
+  db.needs[0].coveredLookIds = ['L-b', 'L-a'];
+  db.needs[0].status = 'covered';
+  db.needs[0].coveredByItem = 'W-T1';
+  return db;
+}
+
+const capsuleLooksOf = (db: DB, capsuleId: string) => db.capsules.find((c) => c.id === capsuleId)!.lookIds.map((id) => db.looks.find((l) => l.id === id)!).filter(Boolean);
+
+test('migration turns legacy variantOf links and folded near-copies into LookVariants, idempotently and with every reference', () => {
+  const db = legacyVariantsFixture();
+  assert.match(validateDb(db) ?? '', /окремим записом/, 'a legacy database is not valid as it is');
+  const out = migrateLookVariants(db);
+  assert.equal(validateDb(db), null);
+  assert.equal(out.migrated, 3);
+  assert.deepEqual(db.looks.map((l) => l.id), ['L-a', 'L-c', 'L-e'], 'disliked looks stay as hidden history');
+  assert.deepEqual(db.capsules[0].lookIds, ['L-a', 'L-c', 'L-e']);
+  assert.ok(db.looks.every((l) => !('variantOf' in l)));
+  const byLegacy = (id: string) => db.variants!.find((v) => v.legacyLookId === id)!;
+  assert.equal(byLegacy('L-d').lookId, 'L-c', 'an explicit variant goes under its look');
+  assert.equal(byLegacy('L-b').lookId, 'L-a', 'a near-copy goes under the liked look');
+  assert.equal(byLegacy('L-g').lookId, 'L-a', 'a variant of a folded look follows it to the main look');
+  assert.equal(byLegacy('L-b').id, 'V-b', 'ids are derived from the old look, so every process migrates the same way');
+  assert.deepEqual(findVariantByAnyId(db, 'L-b'), byLegacy('L-b'));
+  // Pictures, jobs and wears follow their composition; purchases point at the main look once.
+  const row = (list: { id: string; lookId?: string; variantId?: string }[], id: string) => { const r = list.find((x) => x.id === id)!; return [r.lookId, r.variantId]; };
+  assert.deepEqual(row(db.jobs, 'J-b'), ['L-a', 'V-b']);
+  assert.deepEqual(row(db.results, 'R-b'), ['L-a', 'V-b']);
+  assert.deepEqual(row(db.results, 'R-g'), ['L-a', byLegacy('L-g').id]);
+  assert.deepEqual(row(db.results, 'R-a'), ['L-a', undefined]);
+  assert.deepEqual(row(db.wears!, 'E-b'), ['L-a', 'V-b']);
+  assert.deepEqual(db.needs[0].coveredLookIds, ['L-a']);
+  assert.equal(db.looks[0].advice?.score, 7, 'a score only the variant had stays shown for the look');
+  assert.equal(db.looks[0].advice?.version, db.looks[0].version);
+  assert.equal(coverForLook(db, db.looks[0])?.id, 'R-a');
+  assert.equal(coverForLook(db, variantView(db.looks[0], byLegacy('L-b')))?.id, 'R-b');
+  // Every look is a distinct card; «Ще в капсулі» is the same set seen from every look.
+  const mains = distinctLooks(db, db.looks.filter((l) => l.capsuleId === 'C-1')).map((l) => l.id);
+  assert.deepEqual(mains, ['L-a', 'L-c']);
+  // The look page shows the capsule's other visible looks; from a variant it is its look's page.
+  const siblings = (lookId: string) => distinctLooks(db, capsuleLooksOf(db, 'C-1')).map((l) => l.id).filter((x) => x !== lookId);
+  for (const look of db.looks.filter((l) => mains.includes(l.id))) {
+    for (const comp of [look, ...variantsOf(db, look.id).map((v) => variantView(look, v))]) assert.deepEqual([comp.id, ...siblings(comp.id)].sort(), [...mains].sort());
+  }
+  const again = structuredClone(db);
+  assert.equal(migrateLookVariants(again).migrated, 0, 'a second run changes nothing');
+  assert.deepEqual(again, db);
+});
+
+test('a legacy database migrates on load; a current one with near-copies is never folded silently', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capsula-legacy-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'db.json'), JSON.stringify(legacyVariantsFixture()));
+    const store = createStore(dir, fixture);
+    const db = store.read();
+    assert.equal(store.recovered(), false);
+    assert.deepEqual(db.looks.map((l) => l.id), ['L-a', 'L-c', 'L-e']);
+    assert.equal(db.variants!.length, 3);
+    assert.deepEqual(store.read().variants!.map((v) => v.id), db.variants!.map((v) => v.id), 'the same ids on every read');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+  const current = fs.mkdtempSync(path.join(os.tmpdir(), 'capsula-current-'));
+  try {
+    const db = legacyVariantsFixture();
+    for (const l of db.looks) delete (l as Look & { variantOf?: string }).variantOf;
+    fs.writeFileSync(path.join(current, 'db.json'), JSON.stringify(db));
+    const read = createStore(current, fixture).read();
+    assert.equal(read.looks.length, 6, 'without legacy links the store reads looks as they are');
+    assert.equal(read.variants, undefined);
+  } finally {
+    fs.rmSync(current, { recursive: true, force: true });
+  }
+});
+
+test('variants are first-class in replacements, renders, sets, usage and look memory', async () => {
+  const { store, call } = setup();
+  const ref = (kind: 'item' | 'need', id: string) => ({ kind, id });
+  await store.mutate((db) => {
+    db.items.push({ ...db.items[0], id: 'W-T', title: 'Tee', category: 'tees', status: 'confirmed', photoIds: ['P-1'] });
+    db.items.push({ ...db.items[0], id: 'W-S', title: 'Sneaker', category: 'shoes', photoIds: ['P-1'] });
+    db.items.push({ ...db.items[0], id: 'W-S2', title: 'Loafer', category: 'shoes', photoIds: ['P-1'] });
+    db.needs.push({ ...db.needs[0], id: 'N-2', title: 'Belt', category: 'accessories' });
+    const slots = { ...emptySlots(), top: [ref('need', 'N-1')], bottom: [ref('item', 'W-1')], shoes: [ref('item', 'W-S')] };
+    Object.assign(db.looks[0], { slots, versions: [{ version: 1, slots, at }] });
+    db.profile.basePhotoIds = ['P-2'];
+  });
+  const look = store.read().looks[0];
+  const made = await call('POST', `/api/looks/${look.id}/variants`, { rev: look.rev, slot: 'shoes', from: ref('item', 'W-S'), to: ref('item', 'W-S2') });
+  const variantId = made.variant.id as string;
+  const variant = () => store.read().variants!.find((v) => v.id === variantId)!;
+  const tryons = () => store.read().jobs.filter((j) => j.variantId === variantId);
+  assert.equal(tryons()[0].state, 'needs_data', 'the purchase has no picture yet');
+  let db = store.read();
+  assert.ok(alreadySeen(db, variant().slots), 'look memory knows the variant');
+  assert.deepEqual(looksUsing(db, 'item', 'W-S2').map((l) => l.id), [look.id]);
+  assert.equal(itemPlacements(db, 'W-S2').looks.length, 1, 'a piece used only in a variant counts for its look');
+  assert.equal(itemPlacements(db, 'W-1').looks.length, 1, 'a look counts once although both compositions use it');
+  const set = capsuleSet(db, db.capsules[0]);
+  assert.equal(set.pieces.find((p) => p.ref.id === 'W-S2')?.looks, 1);
+  assert.equal(set.pieces.find((p) => p.ref.id === 'W-1')?.looks, 1);
+  assert.throws(() => setCapsulePieces(db, db.capsules[0], [ref('item', 'W-1'), ref('need', 'N-1'), ref('item', 'W-S')], undefined), /Образів поза набором: 1/);
+  // A picture of the purchase wakes the waiting try-ons of the look and the variant.
+  await store.mutate((d) => {
+    d.photos.push({ id: 'P-concept', kind: 'packshot', path: 'media/concept.png', originalName: 'concept.png', source: 'generated', createdAt: at });
+    d.needs[0].conceptPhotoId = 'P-concept';
+    resumeWaitingTryonsForRef(d, 'need', 'N-1');
+  });
+  assert.deepEqual(tryons().map((j) => j.state), ['queued']);
+  // Covering the purchase replaces it in the variant too and queues its new try-on; undo brings it back.
+  db = store.read();
+  const cover = coverNeed(db, 'N-1', 'W-T');
+  assert.deepEqual(cover.looks, [look.id, { lookId: look.id, variantId }]);
+  assert.deepEqual(db.needs[0].coveredLookIds, [look.id]);
+  assert.deepEqual(db.variants![0].slots.top, [ref('item', 'W-T')]);
+  assert.ok(cover.renders.some((j) => j.variantId === variantId && j.lookVersion === 2));
+  assert.equal(validateDb(db), null);
+  uncoverNeed(db, 'N-1', false);
+  assert.deepEqual(db.variants![0].slots.top, [ref('need', 'N-1')]);
+  assert.equal(db.variants![0].version, 3);
+  // A deleted item leaves the variant and its try-on is queued again.
+  await store.mutate((d) => {
+    d.variants![0].slots.top = [ref('item', 'W-T')];
+    d.variants![0].versions.push({ version: 4, slots: d.variants![0].slots, at });
+    d.variants![0].version = 4;
+  });
+  await call('DELETE', '/api/items/W-S2');
+  db = store.read();
+  assert.deepEqual(variant().slots.shoes, []);
+  assert.equal(variant().version, 5);
+  assert.ok(tryons().some((j) => j.lookVersion === 5 && j.state === 'queued'), 'the changed variant gets its new try-on by itself');
+  assert.equal(validateDb(db), null);
+});
+
+test('a purchase taking a set piece\'s place changes the variants that wore it; render targets include variants', () => {
+  const db = fixture();
+  db.items.push({ ...db.items[0], id: 'W-S', title: 'Sneaker', category: 'shoes', status: 'confirmed' });
+  db.items.push({ ...db.items[0], id: 'W-S2', title: 'Loafer', category: 'shoes', status: 'confirmed' });
+  const slots = { ...emptySlots(), bottom: [{ kind: 'item' as const, id: 'W-1' }], shoes: [{ kind: 'item' as const, id: 'W-S' }] };
+  const vslots = { ...slots, shoes: [{ kind: 'item' as const, id: 'W-S2' }] };
+  Object.assign(db.looks[0], { slots, versions: [{ version: 1, slots, at }] });
+  db.variants = [{ id: 'V-1', rev: 1, lookId: 'L-1', name: 'Loafers', slots: vslots, version: 1, versions: [{ version: 1, slots: vslots, at }], origin: 'owner', createdAt: at, updatedAt: at }];
+  db.capsules[0].pieces = [{ kind: 'item', id: 'W-1' }, { kind: 'item', id: 'W-S' }, { kind: 'item', id: 'W-S2' }];
+  assert.deepEqual(targetsNeedingRender(db).map((t) => [t.lookId, t.variantId ?? null, t.name]), [['L-1', null, 'Look'], ['L-1', 'V-1', 'Loafers']]);
+  assert.deepEqual(looksNeedingRender(db).map((l) => l.id), ['L-1']);
+  db.needs.push({ ...db.needs[0], id: 'N-T', title: 'Wool trousers', category: 'trousers' });
+  const changed = placePurchaseInSet(db, db.capsules[0], { kind: 'need', id: 'N-T' }, 'item:W-1');
+  assert.deepEqual(changed, ['L-1', { lookId: 'L-1', variantId: 'V-1' }]);
+  assert.deepEqual(db.variants[0].slots.bottom, [{ kind: 'need', id: 'N-T' }]);
+  assert.equal(db.variants[0].version, 2);
+  assert.equal(validateDb(db), null);
+});
+
+test('advisor: a proposal within one piece of a variant is refused, and its own purchase in a variant is held or withdrawn there', async () => {
+  const { store, call } = setup();
+  const item = (id: string, category: DB['items'][number]['category']) => ({ ...fixture().items[0], id, title: id, category, status: 'confirmed' as const });
+  await store.mutate((db) => {
+    db.items.push(item('W-T', 'tees'), item('W-S', 'shoes'), item('W-S2', 'shoes'), item('W-B', 'trousers'));
+    const slots = { ...emptySlots(), top: [{ kind: 'item' as const, id: 'W-T' }], bottom: [{ kind: 'item' as const, id: 'W-1' }], shoes: [{ kind: 'item' as const, id: 'W-S' }] };
+    Object.assign(db.looks[0], { slots, versions: [{ version: 1, slots, at }] });
+    const vslots = { ...slots, bottom: [{ kind: 'item' as const, id: 'W-B' }], shoes: [{ kind: 'need' as const, id: 'N-R' }] };
+    db.needs.push({ ...db.needs[0], id: 'N-R', title: 'Better shoes', category: 'shoes', origin: 'agent', replaces: 'W-S' });
+    db.variants = [{ id: 'V-1', rev: 1, lookId: 'L-1', name: 'Swap', slots: vslots, version: 1, versions: [{ version: 1, slots: vslots, at }], origin: 'owner', createdAt: at, updatedAt: at }];
+    // Two pieces from the look, one from its variant.
+    const near = { ...vslots, shoes: [{ kind: 'item' as const, id: 'W-S2' }] };
+    db.suggestions = [{ id: 'A-1', kind: 'look', status: 'open', name: 'Near', why: '', capsuleId: 'C-1', looks: [{ name: 'Near', why: '', slots: near }], jobId: 'J-x', createdAt: at }];
+  });
+  let db = store.read();
+  assert.equal(validateDb(db), null);
+  assert.equal(openSuggestions({ ...db, variants: [] }).length, 1, 'control: without the variant the proposal shows');
+  assert.equal(openSuggestions(db).length, 0, 'a proposal a variant already covers is not shown');
+  await assert.rejects(call('POST', '/api/suggestions/A-1/accept'), /схожий образ/);
+  assert.equal(replacementHeld(db, db.needs.find((n) => n.id === 'N-R')!), true, 'a purchase placed in a variant is held');
+  db = store.read();
+  const changed = keepItem(db, db.items.find((i) => i.id === 'W-S')!);
+  assert.deepEqual(changed, [{ lookId: 'L-1', variantId: 'V-1' }]);
+  assert.deepEqual(db.variants![0].slots.shoes, []);
+  assert.equal(db.variants![0].version, 2);
+  assert.equal(validateDb(db), null);
 });

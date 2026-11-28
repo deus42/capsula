@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import type { DB, Item, Job, SnapshotSlot } from './schema.ts';
+import type { DB, Item, Job, Slots, SnapshotSlot } from './schema.ts';
 import type { Store } from './store.ts';
 import { newId, now } from './store.ts';
 import { detectImageType, prewarm, resolveAllowed, thumbnail } from './media.ts';
@@ -11,7 +11,7 @@ import { coverNeed, queueChangedLookRenders, queueMissingItemPackshots, queueMis
 import { isEyewear } from '../src/lib.ts';
 import { DISCOVER_SCHEMA, applyDiscover, discoverPrompt } from './discover.ts';
 import { SHOP_SEARCH_SCHEMA, STORE_FIND_SCHEMA, applyShopSearch, applyStoreFind, fetchProductImage, queueStoreFind, shopSearchPrompt, storeFindPrompt } from './shop-search.ts';
-import { ADVISE_SCHEMA, adviceDue, advisePrompt, applyAdvice, itemsToRate, queueAdvice, seenRevs } from './advisor.ts';
+import { ADVISE_SCHEMA, adviceDue, advisePrompt, applyAdvice, itemsToRate, queueAdvice, seenLookSlots, seenRevs } from './advisor.ts';
 import { sameIdentity, verifyReferenceFiles } from './identity.ts';
 import { FACE_CHECK_PROMPT, FACE_CHECK_SCHEMA, buildContactSheet, fitGarmentCards, GARMENT_BOUNDS_SCHEMA, prepareGarmentCrops, type GarmentCard } from './garment-references.ts';
 import { apiImagePrompt, type OpenAIEngine } from './openai-engine.ts';
@@ -143,7 +143,9 @@ export const slotPhotoPaths = (slots: SnapshotSlot[]) => new Set(slots.flatMap((
  * or shop photo finished meanwhile), else null. It only grows, so an attempt is re-queued at most once per new picture.
  */
 export function fullerSnapshot(db: DB, job: Job, startedWith: Set<string>): SnapshotSlot[] | null {
-  const look = db.looks.find((l) => l.id === job.lookId);
+  const parent = db.looks.find((l) => l.id === job.lookId);
+  // A variant's try-on follows the variant's own composition.
+  const look = parent && job.variantId ? db.variants?.find((v) => v.id === job.variantId && v.lookId === parent.id) : parent;
   if (!look || look.version !== job.lookVersion) return null;
   let fresh: SnapshotSlot[];
   try {
@@ -320,6 +322,8 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
   const active = new Set<string>();
   // Item revisions each advise run saw when its prompt was built (see seenRevs).
   const adviseRevs = new Map<string, Map<string, number>>();
+  // And the pieces of each shown look then: a late score never lands on an outfit promoted meanwhile.
+  const adviseSlots = new Map<string, Map<string, Slots>>();
   const state: RunnerState = { running: false, currentJobId: null, activeJobIds: [], lastError: null, codexBin };
   const sync = () => {
     state.activeJobIds = [...active];
@@ -579,6 +583,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       }
       prompt = advisePrompt(db0, job, images);
       adviseRevs.set(jobId, seenRevs(db0));
+      adviseSlots.set(jobId, seenLookSlots(db0));
       schema = ADVISE_SCHEMA;
     } else {
       const dir = path.join(jobDir, 'items');
@@ -667,8 +672,9 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         return;
       }
       if (j.kind === 'advise') {
-        const out = applyAdvice(db, j, reply as never, adviseRevs.get(jobId));
+        const out = applyAdvice(db, j, reply as never, adviseRevs.get(jobId), adviseSlots.get(jobId));
         adviseRevs.delete(jobId);
+        adviseSlots.delete(jobId);
         // Owned pieces that already are an open purchase close it; changed looks get try-ons, new purchases a picture.
         const changed = [...out.modifiedLookIds];
         let closed = 0;
@@ -1084,6 +1090,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         id: resultId,
         jobId: j.id,
         lookId: j.lookId!,
+        ...(j.variantId ? { variantId: j.variantId } : {}),
         lookVersion: j.lookVersion,
         imagePath: path.relative(projectRoot, target),
         tool: opts.engine ? 'OpenAI Images API' : 'Codex CLI exec · built-in image generation',

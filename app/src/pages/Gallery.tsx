@@ -5,7 +5,7 @@ import { api, media, thumb } from '../api.ts';
 import { useApp, useDb, useRoute } from '../store.tsx';
 import { Badge, ConfirmButton, Empty, Overlay, PageHead, RateButtons } from '../components/ui.tsx';
 import { hiddenLookIds } from '../rating.ts';
-import { activeLocale, fmtDay } from '../lib.ts';
+import { activeLocale, findVariant, fmtDay } from '../lib.ts';
 import './Gallery.css';
 import { t } from '../i18n.ts';
 
@@ -34,6 +34,14 @@ function entries(db: DB): Entry[] {
   return out.sort((a, b) => b.at.localeCompare(a.at));
 }
 
+/** A try-on's name and page: its variant's when it shows one (owner, 28.11). */
+function resultLook(db: DB, r: Pick<Result, 'lookId' | 'variantId'>) {
+  const look = db.looks.find((l) => l.id === r.lookId);
+  if (!look) return undefined;
+  const variant = r.variantId ? findVariant(db, r.variantId) : undefined;
+  return { look, name: variant?.name ?? look.name, href: variant ? `/looks/${look.id}?v=${variant.id}` : `/looks/${look.id}` };
+}
+
 function dayKey(iso: string) {
   return fmtDay(iso);
 }
@@ -46,13 +54,14 @@ function Lightbox({ entry, onClose }: { entry: Entry; onClose: () => void }) {
     // A try-on in the archive: the picture, the look's rating and the way to the look (its check lives on the look page).
     const r = db.results.find((x) => x.id === entry.r.id);
     if (!r) return null;
-    const look = db.looks.find((l) => l.id === r.lookId);
+    const shown = resultLook(db, r);
+    const look = shown?.look;
     return (
       <Overlay onClose={onClose}>
         <div className="lightbox simple" role="dialog" aria-modal="true">
-          <div className="lb-img"><img src={media(r.imagePath)} alt={look?.name} /></div>
+          <div className="lb-img"><img src={media(r.imagePath)} alt={shown?.name} /></div>
           <div className="lb-bar">
-            {look ? <a className="grow lb-name" href={`/looks/${look.id}`} onClick={onClose}>{look.name}</a> : <b className="grow">{t('Примірка')}</b>}
+            {shown ? <a className="grow lb-name" href={shown.href} onClick={onClose}>{shown.name}</a> : <b className="grow">{t('Примірка')}</b>}
             {look && <RateButtons kind="look" target={look} size="sm" />}
             <button className="icon-btn" onClick={onClose} aria-label={t('Закрити')}><X size={16} /></button>
           </div>
@@ -76,7 +85,8 @@ function Lightbox({ entry, onClose }: { entry: Entry; onClose: () => void }) {
   const linkedItems = activeItems.filter((i) => i.photoIds.includes(photo.id));
   const attachableItems = activeItems.filter((i) => !i.photoIds.includes(photo.id)).sort((a, b) => a.title.localeCompare(b.title, activeLocale()));
   const wears = original ? db.wears?.filter((w) => w.photoIds.includes(photo.id)) ?? [] : [];
-  const wornLooks = worn ? db.looks.filter((l) => wears.some((w) => w.lookId === l.id)) : [];
+  // Each worn look or variant once, linked to the composition that was worn.
+  const wornLooks = worn ? [...new Map(wears.map((w) => resultLook(db, w)).filter((x): x is NonNullable<typeof x> => Boolean(x)).map((x) => [x.href, x])).values()] : [];
   const intakeBusy = editable && db.jobs.some((j) => j.kind === 'intake' && j.inputPhotoIds?.includes(photo.id) && (j.state === 'queued' || j.state === 'running'));
   const canArchive = !isProtectedIdentity && wears.length === 0 && linkedItems.length === 0 && !activeItems.some((i) => i.packshotId === photo.id);
   const photoRole = photo.referenceRole === 'face' ? 'face' : photo.kind === 'base' ? 'base' : photo.kind === 'label' ? 'label' : 'item';
@@ -124,7 +134,7 @@ function Lightbox({ entry, onClose }: { entry: Entry; onClose: () => void }) {
               </select>
             </>}
             {wornLooks.length > 0 && <ul className="gallery-photo-links">
-              {wornLooks.map((look) => <li key={look.id}><a className="quiet-toggle" href={`/looks/${look.id}`} onClick={onClose}>{look.name}</a></li>)}
+              {wornLooks.map((shown) => <li key={shown.href}><a className="quiet-toggle" href={shown.href} onClick={onClose}>{shown.name}</a></li>)}
             </ul>}
           </div>
           <div className="drawer-foot">
@@ -236,7 +246,7 @@ export function GalleryPage() {
                   <button key={e.r.id} className="gtile tryon" onClick={() => setOpen(e)}>
                     <img src={thumb(e.r.imagePath, 520)} alt="" loading="lazy" />
                     {db.looks.find((l) => l.id === e.r.lookId)?.favorite && <span className="tr liked-mark" aria-label={t('Подобається')}><ThumbsUp size={12} fill="currentColor" /></span>}
-                    <span className="cap">{db.looks.find((l) => l.id === e.r.lookId)?.name}</span>
+                    <span className="cap">{resultLook(db, e.r)?.name}</span>
                   </button>
                 ) : (
                   <button key={e.p.id} className="gtile contain" onClick={() => setOpen(e)}>

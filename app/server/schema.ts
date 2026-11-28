@@ -193,8 +193,10 @@ export interface Need {
   origin: 'source' | 'agent' | 'owner';
   sourceNote?: string;
   coveredByItem?: string;
-  /** Looks whose stand-in was replaced by the owner's own item (restored if the cover is undone). */
+  /** Looks whose own composition had its stand-in replaced by the owner's own item (restored if the cover is undone). */
   coveredLookIds?: string[];
+  /** Variants whose stand-in was replaced the same way; only these exact compositions are restored on undo. */
+  coveredVariantIds?: string[];
   /** Capsules whose set (pieces or base) took the owner's item in its place (restored if the cover is undone). */
   coveredCapsuleIds?: string[];
   /** Generated concept image of the desired type. */
@@ -260,8 +262,6 @@ export interface Look {
   id: string;
   rev: number;
   capsuleId: string | null;
-  /** An explicitly curated variant of another look in the same capsule. */
-  variantOf?: string;
   name: string;
   note?: string;
   slots: Slots;
@@ -276,6 +276,34 @@ export interface Look {
   keptVersion?: number;
   /** Advisor: harmony 0–10 for this version and, maybe, one better owned piece; rejected swaps never return. */
   advice?: { score: number; why: string; version: number; swap?: { from: string; to: string }; rejected?: string[]; scale?: number };
+  origin: 'source' | 'agent' | 'owner';
+  sourceNote?: string;
+  /** Ids it was known by before (a detached variant, a promoted legacy look): old links open this look. */
+  legacyIds?: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * «Варіант образу» (owner, 28.11): the same look with one piece changed. It lives under its look — never as a look of
+ * its own in a capsule — and shares the look's score, rating and place; its pictures, wears and versions are its own.
+ */
+export interface LookVariant {
+  id: string;
+  rev: number;
+  /** The look in db.looks this is a variant of. */
+  lookId: string;
+  name: string;
+  note?: string;
+  slots: Slots;
+  version: number;
+  versions: LookVersion[];
+  /** «Речі змінено → Ні» for this variant. */
+  keptVersion?: number;
+  /** The id it had as a separate look before the migration (28.11): old links still open it. */
+  legacyLookId?: string;
+  /** Other ids it was known by (a look folded into this variant, a detached-then-refolded look): old links open it. */
+  legacyIds?: string[];
   origin: 'source' | 'agent' | 'owner';
   sourceNote?: string;
   createdAt: string;
@@ -333,6 +361,8 @@ export interface Job {
   /** Missing kind means a try-on (records created before packshots). */
   kind?: 'tryon' | 'packshot' | 'intake' | 'analyze' | 'shopsearch' | 'advise' | 'storefind' | 'discover' | 'wearreview' | 'identity_prep' | 'capsule_plan' | 'capsule_match' | 'fit_analysis';
   lookId?: string;
+  /** tryon: the variant of `lookId` this picture is for; absent for the look itself. */
+  variantId?: string;
   /** wearreview: the worn look whose real photos are read. */
   wearId?: string;
   /** intake: uploaded photos to recognise. */
@@ -381,6 +411,8 @@ export interface Result {
   id: string;
   jobId: string;
   lookId: string;
+  /** The variant of `lookId` it shows; absent for the look itself. */
+  variantId?: string;
   lookVersion: number;
   imagePath: string;
   tool: string;
@@ -435,6 +467,8 @@ export interface WearReview {
 export interface Wear {
   id: string;
   lookId: string;
+  /** The variant of `lookId` that was worn; absent for the look itself. `lookVersion` is then the variant's. */
+  variantId?: string;
   lookVersion: number;
   photoIds: string[];
   /** The current-version render beside it; never changes after the wear is added. */
@@ -585,6 +619,8 @@ export interface DB {
   needs: Need[];
   products: Product[];
   looks: Look[];
+  /** Variants of looks (optional: older databases have none). */
+  variants?: LookVariant[];
   capsules: Capsule[];
   jobs: Job[];
   results: Result[];
@@ -613,6 +649,20 @@ const COLLECTIONS = ['photos', 'items', 'needs', 'products', 'looks', 'capsules'
 
 function isRelativeSafe(p: unknown): boolean {
   return typeof p === 'string' && p.length > 0 && !p.startsWith('/') && !p.split(/[\\/]/).includes('..');
+}
+
+/** A composition's history: unique positive versions with well-formed pieces, the current and kept ones among them. */
+function versionsError(versions: unknown, current: number, kept: number | undefined): string | null {
+  if (!Array.isArray(versions) || !versions.length) return 'немає версій';
+  const seen = new Set<number>();
+  for (const v of versions as LookVersion[]) {
+    if (!v || !Number.isInteger(v.version) || v.version < 1 || seen.has(v.version)) return 'некоректна або повторна версія';
+    seen.add(v.version);
+    if (!v.slots || typeof v.slots !== 'object' || SLOT_KEYS.some((k) => !Array.isArray(v.slots[k]) || v.slots[k].some((r) => !r || typeof r.id !== 'string' || !['item', 'need', 'product'].includes(r.kind)))) return `версія ${v.version}: некоректні речі`;
+  }
+  if (!seen.has(current)) return 'немає поточної версії';
+  if (kept !== undefined && !seen.has(kept)) return 'немає збереженої версії';
+  return null;
 }
 
 /** Returns a human-readable error, or null when the database is valid. */
@@ -644,6 +694,16 @@ export function validateDb(db: unknown): string | null {
     if (p.dhash !== undefined && (typeof p.dhash !== 'string' || !/^[0-9a-f]{16}$/.test(p.dhash))) return `Фото ${p.id}: некоректний перцептивний хеш`;
   }
   const worn = new Set(d.photos.filter((p) => p.kind === 'worn').map((p) => p.id));
+  const variants = new Map<string, LookVariant>();
+  if (d.variants !== undefined) {
+    if (!Array.isArray(d.variants)) return 'Колекція variants пошкоджена';
+    for (const v of d.variants) {
+      if (!v || typeof v.id !== 'string' || !v.id || variants.has(v.id)) return 'variants: запис без id або повторний id';
+      variants.set(v.id, v);
+    }
+  }
+  /** The variant a job, result or wear names must belong to the same look. */
+  const variantOk = (lookId: string | undefined, variantId: unknown) => variantId === undefined || (typeof variantId === 'string' && variants.get(variantId)?.lookId === lookId);
   if (d.wears !== undefined) {
     if (!Array.isArray(d.wears)) return 'Колекція wears пошкоджена';
     const seen = new Set<string>();
@@ -652,9 +712,16 @@ export function validateDb(db: unknown): string | null {
       seen.add(w.id);
       const look = d.looks.find((l) => l.id === w.lookId);
       if (!look) return `Образ у житті ${w.id}: немає образу`;
-      if (!Number.isInteger(w.lookVersion) || !look.versions.some((v) => v.version === w.lookVersion)) return `Образ у житті ${w.id}: немає версії образу`;
+      if (!variantOk(look.id, w.variantId)) return `Образ у житті ${w.id}: немає варіанта образу`;
+      const composition = w.variantId ? variants.get(w.variantId)! : look;
+      if (!Number.isInteger(w.lookVersion) || !composition.versions.some((v) => v.version === w.lookVersion)) return `Образ у житті ${w.id}: немає версії образу`;
       if (!Array.isArray(w.photoIds) || !w.photoIds.length || w.photoIds.some((id) => !worn.has(id))) return `Образ у житті ${w.id}: потрібні власні фото`;
-      if (w.resultId && !has('results', w.resultId)) return `Образ у житті ${w.id}: немає рендера`;
+      if (w.resultId) {
+        // The pinned render is a picture of exactly the worn composition and version.
+        const res = d.results.find((r) => r.id === w.resultId);
+        if (!res) return `Образ у житті ${w.id}: немає рендера`;
+        if (res.lookId !== w.lookId || (res.variantId ?? undefined) !== (w.variantId ?? undefined) || res.lookVersion !== w.lookVersion) return `Образ у житті ${w.id}: рендер іншого образу`;
+      }
       if (w.review?.resultId && w.review.resultId !== w.resultId) return `Образ у житті ${w.id}: розбір іншого рендера`;
       if (w.again !== undefined && typeof w.again !== 'boolean') return `Образ у житті ${w.id}: некоректна відповідь`;
     }
@@ -677,6 +744,7 @@ export function validateDb(db: unknown): string | null {
     if (n.conceptPhotoId && !has('photos', n.conceptPhotoId)) return `Потреба ${n.id}: немає концепт-фото`;
     if (n.coveredByItem && !has('items', n.coveredByItem)) return `Потреба ${n.id}: немає речі, що її закриває`;
     for (const id of n.coveredLookIds ?? []) if (!has('looks', id)) return `Потреба ${n.id}: немає образу ${id}`;
+    if (n.coveredVariantIds !== undefined && (!Array.isArray(n.coveredVariantIds) || n.coveredVariantIds.some((id) => typeof id !== 'string' || !variants.has(id)))) return `Потреба ${n.id}: немає варіанта образу`;
     if (n.coveredCapsuleIds !== undefined && (!Array.isArray(n.coveredCapsuleIds) || n.coveredCapsuleIds.some((id) => typeof id !== 'string' || !has('capsules', id)))) return `Потреба ${n.id}: немає капсули`;
   }
   for (const p of d.products) {
@@ -688,14 +756,28 @@ export function validateDb(db: unknown): string | null {
     (r.kind === 'item' && has('items', r.id)) || (r.kind === 'need' && has('needs', r.id)) || (r.kind === 'product' && has('products', r.id));
   for (const l of d.looks) {
     if (l.capsuleId && !has('capsules', l.capsuleId)) return `Образ ${l.id}: немає капсули`;
-    if (l.variantOf !== undefined && (typeof l.variantOf !== 'string' || l.variantOf === l.id || !has('looks', l.variantOf))) return 'Некоректне посилання на основний образ';
+    // Variants live in db.variants since 28.11; a look never points at another look.
+    if ('variantOf' in l) return `Образ ${l.id}: варіант має бути окремим записом`;
     for (const k of SLOT_KEYS) {
       if (!Array.isArray(l.slots?.[k])) return `Образ ${l.id}: немає слота ${k}`;
       for (const r of l.slots[k]) if (!refOk(r)) return `Образ ${l.id}: битий звʼязок ${r.kind}:${r.id}`;
     }
-    if (!l.versions.some((v) => v.version === l.version)) return `Образ ${l.id}: немає поточної версії`;
+    const lookVersionErr = versionsError(l.versions, l.version, l.keptVersion);
+    if (lookVersionErr) return `Образ ${l.id}: ${lookVersionErr}`;
     if (l.disliked !== undefined && typeof l.disliked !== 'boolean') return `Образ ${l.id}: некоректна оцінка`;
     if (l.disliked && l.favorite) return `Образ ${l.id}: лайк і дизлайк одночасно`;
+    if (l.legacyIds !== undefined && (!Array.isArray(l.legacyIds) || l.legacyIds.some((id) => typeof id !== 'string' || !id))) return `Образ ${l.id}: некоректні попередні id`;
+  }
+  for (const v of variants.values()) {
+    if (!has('looks', v.lookId)) return `Варіант ${v.id}: немає образу`;
+    if (typeof v.name !== 'string' || typeof v.rev !== 'number') return `Варіант ${v.id}: некоректний запис`;
+    for (const k of SLOT_KEYS) {
+      if (!Array.isArray(v.slots?.[k])) return `Варіант ${v.id}: немає слота ${k}`;
+      for (const r of v.slots[k]) if (!refOk(r)) return `Варіант ${v.id}: битий звʼязок ${r.kind}:${r.id}`;
+    }
+    const versionErr = versionsError(v.versions, v.version, v.keptVersion);
+    if (versionErr) return `Варіант ${v.id}: ${versionErr}`;
+    if (v.legacyIds !== undefined && (!Array.isArray(v.legacyIds) || v.legacyIds.some((id) => typeof id !== 'string' || !id))) return `Варіант ${v.id}: некоректні попередні id`;
   }
   for (const c of d.capsules) {
     if (!SEASONS.includes(c.season)) return `Капсула ${c.id}: невідомий сезон`;
@@ -713,6 +795,7 @@ export function validateDb(db: unknown): string | null {
   for (const j of d.jobs) {
     if (!JOB_STATES.includes(j.state)) return `Завдання ${j.id}: невідомий стан`;
     if ((j.kind ?? 'tryon') === 'tryon' && !(j.lookId && has('looks', j.lookId))) return `Завдання ${j.id}: немає образу`;
+    if (!variantOk(j.lookId, j.variantId)) return `Завдання ${j.id}: немає варіанта образу`;
     if (j.kind === 'packshot' && !((j.itemId && has('items', j.itemId)) || (j.needId && has('needs', j.needId)))) return `Завдання ${j.id}: немає речі`;
     if (j.kind === 'shopsearch' && !(j.needId && has('needs', j.needId))) return `Завдання ${j.id}: немає покупки`;
     if (j.photoId && !has('photos', j.photoId)) return `Завдання ${j.id}: немає фото результату`;
@@ -730,6 +813,18 @@ export function validateDb(db: unknown): string | null {
   }
   for (const r of d.results) {
     if (!has('jobs', r.jobId)) return `Результат ${r.id}: немає завдання`;
+    if (!variantOk(r.lookId, r.variantId)) return `Результат ${r.id}: немає варіанта образу`;
+    if (!Number.isInteger(r.lookVersion) || r.lookVersion < 1) return `Результат ${r.id}: некоректна версія образу`;
+    if (r.variantId && !variants.get(r.variantId)!.versions.some((x) => x.version === r.lookVersion)) return `Результат ${r.id}: немає версії варіанта`;
+    if (!r.variantId) {
+      const look = d.looks.find((l) => l.id === r.lookId);
+      if (!look) return `Результат ${r.id}: немає образу`;
+      if (!look.versions.some((x) => x.version === r.lookVersion)) return `Результат ${r.id}: немає версії образу`;
+    }
+    // A picture belongs to the try-on its job was made for: the same composition and version.
+    const job = d.jobs.find((j) => j.id === r.jobId)!;
+    if ((job.kind ?? 'tryon') !== 'tryon') return `Результат ${r.id}: завдання не примірка`;
+    if (job.lookId !== r.lookId || (job.variantId ?? undefined) !== (r.variantId ?? undefined) || job.lookVersion === undefined || job.lookVersion !== r.lookVersion) return `Результат ${r.id}: завдання іншого образу`;
     if (!REVIEW_STATES.includes(r.review)) return `Результат ${r.id}: невідомий стан перевірки`;
     if (!isRelativeSafe(r.imagePath)) return `Результат ${r.id}: недозволений шлях`;
   }

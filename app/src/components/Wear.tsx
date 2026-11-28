@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Camera, Loader2, Trash2 } from 'lucide-react';
-import type { Look, Wear, WearCause, WearText } from '../api.ts';
+import type { Wear, WearCause, WearText } from '../api.ts';
+import type { LookView } from '../lib.ts';
 import { api, media, quotaNote, thumb, uploadFile } from '../api.ts';
 import { useApp, useDb } from '../store.tsx';
 import { wearJob, wearPhotoPaths, wearRenderOf } from '../lib.ts';
@@ -91,13 +92,13 @@ export function WearReview({ wear }: { wear: Wear }) {
   );
 }
 
-/** One or more real reference photos of the same composition. */
-export function AddWear({ look }: { look: Look }) {
+/** One or more real reference photos of the same composition: the look's own, or the variant a view shows. */
+export function AddWear({ look }: { look: LookView }) {
   const ref = useRef<HTMLInputElement>(null);
   const button = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     if (location.hash === '#my-look') button.current?.scrollIntoView({ block: 'center' });
-  }, [look.id]);
+  }, [look.id, look.variantId]);
   const { act, toast } = useApp();
   const [busy, setBusy] = useState(false);
   const run = async (files: FileList | null) => {
@@ -110,11 +111,13 @@ export function AddWear({ look }: { look: Look }) {
     }
     setBusy(true);
     const key = actionKey();
+    // The composition as it was when the photos were picked: a promotion meanwhile makes the server refuse, not misfile them.
+    const pinned = { lookVersion: look.version, compRev: look.rev };
     await act(async () => {
       // One at a time: the same file is stored once, and a retry finds the photos already saved.
       const photoIds: string[] = [];
       for (const f of list) photoIds.push((await uploadFile(f, { kind: 'worn' })).id);
-      const out = await api<{ note?: string }>('POST', `/api/looks/${look.id}/wears`, { photoIds, key, lookVersion: look.version });
+      const out = await api<{ note?: string }>('POST', `/api/looks/${look.id}/wears`, { photoIds, key, ...pinned, ...(look.variantId ? { variantId: look.variantId } : {}) });
       if (out.note) toast(t(out.note), true);
     });
     setBusy(false);

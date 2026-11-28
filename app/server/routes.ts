@@ -1,25 +1,27 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import type { Capsule, DB, FitType, Item, Job, Look, Need, Photo, PhotoKind, ReworkReason, SlotKey, SlotRef, Slots, SnapshotSlot, Language, WardrobeFocus, Wear } from './schema.ts';
+import type { Capsule, DB, FitType, Item, Job, Look, LookVariant, Need, Photo, PhotoKind, ReworkReason, SlotKey, SlotRef, Slots, SnapshotSlot, Language, WardrobeFocus, Wear } from './schema.ts';
 import { CATEGORIES, FIT_TYPES, ITEM_STATUSES, LANGUAGES, MEASURE_KEYS, PERIODS, PHOTO_KINDS, REWORK_REASONS, SEASONS, SLOT_KEYS, WARDROBE_FOCUS } from './schema.ts';
 import type { Store } from './store.ts';
 import { HttpError, bump, findOr404, newId, now } from './store.ts';
 import { computeDhash, dhashDistance, folderBytesAsync, prewarm, resolveAllowed, sameVisualPhoto, saveUpload, type StorageLimits } from './media.ts';
 import { pickTheme } from './analysis.ts';
 import { acceptSuggestion, dropReplacementsFor, keepItem, queueAdvice, rememberDeclined } from './advisor.ts';
-import { looksNeedingRender, rendersPaused } from '../src/render-need.ts';
-import { normalizePiece, pieceKey, pieceSetError } from '../src/capsule-pieces.ts';
+import { rendersPaused, targetsNeedingRender } from '../src/render-need.ts';
+import { hiddenLookIds } from '../src/rating.ts';
+import { normalizePiece, pieceKey, pieceSetError, resolveSuggestionSlots } from '../src/capsule-pieces.ts';
 import { itemCoverOptions, primaryPhotoFirst } from '../src/item-images.ts';
-import { SLOT_CATEGORIES, hasPieces, isBlockedEyewear, isEyewear, lookGroup, lookVariants, resolveRef } from '../src/lib.ts';
+import { SLOT_CATEGORIES, hasPieces, isBlockedEyewear, isEyewear, resolveRef } from '../src/lib.ts';
 import { productKey, queueStoreFind } from './shop-search.ts';
 import { quotaKind, type QuotaKind } from './quota.ts';
 import { STYLE_CATALOGUE, styleBrief } from '../src/style-catalogue.ts';
-import { onePieceApart, sameComposition, tooClose, withBuys } from '../src/look-memory.ts';
-import { sameVariant } from '../src/look-variation.ts';
+import { tooClose } from '../src/look-memory.ts';
+import { allCompositions, compositionSlots, findVariant, rowKey, targetKey, targetLookId, targetOf, uniqueTargets, variantsOf, type TargetIn } from '../src/look-variation.ts';
+import { addVariant, closeLook, exactComposition, lookToVariant, promoteVariant, pruneCovered, reparentVariant, variantToLook } from './variants.ts';
 import { queueDiscover } from './discover.ts';
 import { sameIdentity } from './identity.ts';
-import { addLookPieceToSet, assertLookFits, detachLookVariant, linkNewLookVariant, placeLook, replaceInSets, requireParentCapsule, setCapsulePieces, stripFromSets } from './capsule-membership.ts';
+import { addLookPieceToSet, assertFitsCapsule, assertLookFits, placeLook, replaceInSets, requireParentCapsule, setCapsulePieces, stripFromSets } from './capsule-membership.ts';
 import { MAX_WEAR_PHOTOS, newWearId, queueWearReview, reviewPending, wearRender } from './wear-review.ts';
 import { approveIdentityDraft, queueIdentityPrep } from './identity-prep.ts';
 import { approveCapsules, approveSets, queueCapsuleMatch, queueCapsulePlan, type ApprovedSetInput } from './onboarding.ts';
@@ -71,7 +73,8 @@ function cleanSlots(raw: unknown): Slots {
   return out;
 }
 
-function setLookSlots(look: Look, slots: Slots, note?: string) {
+/** A look's or a variant's composition: a new version when the pieces change. */
+function setLookSlots(look: Pick<Look, 'slots' | 'version' | 'versions'>, slots: Slots, note?: string) {
   if (sameSlots(look.slots, slots)) return false;
   look.version += 1;
   look.slots = slots;
@@ -131,13 +134,15 @@ export function snapshotSlots(db: DB, slots: Slots): SnapshotSlot[] {
   return out;
 }
 
-export function createJob(db: DB, look: Look, basePhotoIds: string[], instructions: string, retryOf?: string, frozen?: Job['snapshot']): Job {
+/** A try-on of a look's own composition, or of `variant` (one of its variants). */
+export function createJob(db: DB, look: Look, basePhotoIds: string[], instructions: string, retryOf?: string, frozen?: Job['snapshot'], variant?: LookVariant): Job {
+  const comp = variant ?? look;
   const identity = db.profile.identity;
   const selectedIds = identity ? [identity.sourcePhotoId] : basePhotoIds.filter((id) => !db.photos.find((p) => p.id === id)?.archivedAt);
   const basePaths = identity ? [identity.face.path, identity.body.path, ...(identity.hair ? [identity.hair.crop.path] : [])] : selectedIds.map((id) => findOr404(db.photos, id, 'Базове фото').path);
-  const snapshot = structuredClone(frozen ?? { lookName: look.name, slots: snapshotSlots(db, look.slots), basePhotoIds: selectedIds, basePhotoPaths: basePaths, identity });
+  const snapshot = structuredClone(frozen ?? { lookName: comp.name, slots: snapshotSlots(db, comp.slots), basePhotoIds: selectedIds, basePhotoPaths: basePaths, identity });
   if (snapshot.identity?.noGlasses) snapshot.slots = snapshot.slots.filter((slot) => !isEyewear(slot.title));
-  const job: Job = { id: newId('J'), lookId: look.id, lookVersion: frozen ? (db.jobs.find((j) => j.id === retryOf)?.lookVersion ?? look.version) : look.version, snapshot, instructions, state: 'queued', origin: 'site', retryOf, createdAt: now() };
+  const job: Job = { id: newId('J'), lookId: look.id, ...(variant ? { variantId: variant.id } : {}), lookVersion: frozen ? (db.jobs.find((j) => j.id === retryOf)?.lookVersion ?? comp.version) : comp.version, snapshot, instructions, state: 'queued', origin: 'site', retryOf, createdAt: now() };
   if (identity?.disabledReason || snapshot.identity?.disabledReason) {
     job.state = 'needs_data';
     job.stateNote = identity?.disabledReason || snapshot.identity?.disabledReason;
@@ -208,40 +213,62 @@ export function queueMissingNeedPackshots(db: DB, needIds: string[]): number {
 }
 
 /**
- * Looks whose pieces changed get a fresh try-on by themselves (unless try-ons start by hand or cannot run at all).
- * A look still missing a garment picture keeps a waiting job that resumes when the picture arrives.
+ * Looks and variants whose pieces changed get a fresh try-on by themselves (unless try-ons start by hand or cannot run
+ * at all). A composition still missing a garment picture keeps a waiting job that resumes when the picture arrives.
  */
-export function queueChangedLookRenders(db: DB, lookIds: string[], autoTryOn?: boolean): Job[] {
-  const ids = [...new Set(lookIds)].filter((id) => db.looks.some((look) => look.id === id));
+export function queueChangedLookRenders(db: DB, targets: TargetIn[], autoTryOn?: boolean): Job[] {
+  const live = new Set(allCompositions(db).map(({ look, variant }) => targetKey(targetOf(look, variant))));
+  const ids = uniqueTargets(targets).filter((t) => live.has(targetKey(t)));
   if (autoTryOn === false || !ids.length || rendersPaused(db)) return [];
   return queueNewLookRenders(db, ids);
 }
 
-/** A piece got its picture (a concept packshot, a real photo): try-ons of the current version waiting for it start again. */
+/**
+ * Compositions whose pieces changed: try-ons still waiting for an older version (queued or missing a picture) are
+ * obsolete — even when try-ons start by hand or the composition was emptied — and the changed ones get fresh ones.
+ */
+export function settleChangedCompositions(db: DB, targets: TargetIn[], autoTryOn?: boolean): Job[] {
+  const changed = new Set(uniqueTargets(targets).map(targetKey));
+  if (!changed.size) return [];
+  const versions = new Map(allCompositions(db).map(({ look, variant, comp }) => [targetKey(targetOf(look, variant)), comp.version]));
+  dropJobs(db, (j) => {
+    if ((j.kind ?? 'tryon') !== 'tryon' || !j.lookId || (j.state !== 'queued' && j.state !== 'needs_data')) return false;
+    const key = targetKey(j.variantId ? { lookId: j.lookId, variantId: j.variantId } : j.lookId);
+    return changed.has(key) && j.lookVersion !== versions.get(key);
+  });
+  return queueChangedLookRenders(db, targets, autoTryOn);
+}
+
+/** A piece got its picture (a concept packshot, a real photo): try-ons of the current version waiting for it start again — looks and variants alike. */
 export function resumeWaitingTryonsForRef(db: DB, kind: SlotRef['kind'], id: string, autoTryOn?: boolean): Job[] {
   if (autoTryOn === false || rendersPaused(db)) return [];
-  const uses = (look: Look) => Object.values(look.slots).some((refs) => refs.some((r) => r.kind === kind && r.id === id));
-  const waiting = (look: Look) => db.jobs.some((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === look.id && j.lookVersion === look.version && j.state === 'needs_data');
-  const busy = (look: Look) => db.jobs.some((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === look.id && j.lookVersion === look.version && (j.state === 'queued' || j.state === 'running'));
-  const looks = db.looks.filter((look) => uses(look) && waiting(look) && !busy(look));
-  if (!looks.length) return [];
-  const created = queueNewLookRenders(db, looks.map((look) => look.id));
-  const started = new Set(created.filter((j) => j.state === 'queued').map((j) => j.lookId));
+  const uses = (slots: Slots) => Object.values(slots).some((refs) => refs.some((r) => r.kind === kind && r.id === id));
+  const tryons = (key: string, version: number) => db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && rowKey(j) === key && j.lookVersion === version);
+  const targets = allCompositions(db).filter(({ look, variant, comp }) => {
+    const key = rowKey({ lookId: look.id, variantId: variant?.id });
+    const jobs = tryons(key, comp.version);
+    return uses(comp.slots) && jobs.some((j) => j.state === 'needs_data') && !jobs.some((j) => j.state === 'queued' || j.state === 'running');
+  });
+  if (!targets.length) return [];
+  const versions = new Map(targets.map(({ look, variant, comp }) => [rowKey({ lookId: look.id, variantId: variant?.id }), comp.version]));
+  const created = queueNewLookRenders(db, targets.map(({ look, variant }) => targetOf(look, variant)));
+  const started = new Set(created.filter((j) => j.state === 'queued').map((j) => rowKey(j)));
   const fresh = new Set(created.map((j) => j.id));
   // The waiting job goes only once a queued replacement exists; a replacement that would still wait is not kept.
-  dropJobs(db, (j) => fresh.has(j.id) ? j.state !== 'queued' : (j.kind ?? 'tryon') === 'tryon' && j.state === 'needs_data' && Boolean(j.lookId && started.has(j.lookId)) && j.lookVersion === db.looks.find((look) => look.id === j.lookId)?.version);
+  dropJobs(db, (j) => fresh.has(j.id) ? j.state !== 'queued' : (j.kind ?? 'tryon') === 'tryon' && j.state === 'needs_data' && started.has(rowKey(j)) && j.lookVersion === versions.get(rowKey(j)));
   return created.filter((j) => j.state === 'queued');
 }
 
 /**
- * Replaces a piece in looks and capsule sets. `onlyLooks` limits the looks; the sets touched are then those of the
- * changed looks plus `alsoCapsules`. Changed capsule ids are added to `capsulesOut`.
+ * Replaces a piece in looks, their variants and capsule sets. `onlyTargets` (target keys) limits it to exactly those
+ * compositions — a look's own or one variant; the sets touched are then those of the changed looks plus
+ * `alsoCapsules`. Changed capsule ids are added to `capsulesOut`. Returns the changed looks (ids) and variants.
  */
-function replaceRefs(db: DB, match: (r: SlotRef) => boolean, replacement: SlotRef, note: string, onlyLooks?: Set<string>, alsoCapsules?: Set<string>, capsulesOut?: string[]) {
-  const changedLooks: string[] = [];
-  for (const look of db.looks) {
-    if (onlyLooks && !onlyLooks.has(look.id)) continue;
-    const next = cleanSlots(look.slots);
+function replaceRefs(db: DB, match: (r: SlotRef) => boolean, replacement: SlotRef, note: string, onlyTargets?: Set<string>, alsoCapsules?: Set<string>, capsulesOut?: string[]): TargetIn[] {
+  const changedLooks: TargetIn[] = [];
+  for (const { look, variant, comp } of allCompositions(db)) {
+    if (onlyTargets && !onlyTargets.has(targetKey(targetOf(look, variant)))) continue;
+    const next = cleanSlots(comp.slots);
     let changed = false;
     for (const k of SLOT_KEYS) {
       next[k] = next[k].map((r) => {
@@ -252,40 +279,45 @@ function replaceRefs(db: DB, match: (r: SlotRef) => boolean, replacement: SlotRe
       const seen = new Set<string>();
       next[k] = next[k].filter((r) => (seen.has(`${r.kind}:${r.id}`) ? false : (seen.add(`${r.kind}:${r.id}`), true)));
     }
-    if (changed && setLookSlots(look, next, note)) {
-      look.rev += 1;
-      look.updatedAt = now();
-      changedLooks.push(look.id);
+    if (changed && setLookSlots(comp, next, note)) {
+      comp.rev += 1;
+      comp.updatedAt = now();
+      changedLooks.push(targetOf(look, variant));
     }
   }
   // Capsule sets follow the same replacement; a limited replacement touches only the capsules of the changed looks.
-  const capsules = replaceInSets(db, match, replacement, onlyLooks ? new Set([...db.capsules.filter((c) => c.lookIds.some((id) => changedLooks.includes(id))).map((c) => c.id), ...(alsoCapsules ?? [])]) : undefined);
+  const changedIds = new Set(changedLooks.map(targetLookId));
+  // A partial undo keeps a piece another composition of the capsule still wears (the set stays closed).
+  const capsules = replaceInSets(db, match, replacement, onlyTargets ? new Set([...db.capsules.filter((c) => c.lookIds.some((id) => changedIds.has(id))).map((c) => c.id), ...(alsoCapsules ?? [])]) : undefined, onlyTargets ? { keepIfUsed: true, restore: alsoCapsules } : {});
   capsulesOut?.push(...capsules);
   return changedLooks;
 }
 
 /**
- * Try-ons for looks whose current composition has none and none on the way
+ * Try-ons for looks and variants whose current composition has none and none on the way
  * (hidden looks excepted). While generation is paused a job waits with the
- * reason instead of running; once the pause is lifted the look counts as
- * missing again, so "Оновити примірки" picks it up.
+ * reason instead of running; once the pause is lifted the composition counts as
+ * missing again, so "Оновити примірки" picks it up. A plain id means the look's own composition.
  */
-function renderLooks(db: DB, lookIds?: string[], includeWaiting = false) {
+function renderLooks(db: DB, targets?: TargetIn[], includeWaiting = false) {
   if (!includeWaiting && !db.profile.basePhotoIds.length) return [] as Job[];
-  const versions = new Map(db.looks.filter((look) => !lookIds || lookIds.includes(look.id)).map((look) => [look.id, look.version]));
-  // Older attempts that never started are obsolete, even when the look was emptied.
+  const wanted = targets && new Set(targets.map(targetKey));
+  const versions = new Map(allCompositions(db)
+    .map(({ look, variant, comp }) => [rowKey({ lookId: look.id, variantId: variant?.id }), comp.version] as const)
+    .filter(([key]) => !wanted || wanted.has(key)));
+  // Older attempts that never started are obsolete, even when the composition was emptied.
   dropJobs(db, (job) => {
-    const current = job.lookId && versions.get(job.lookId);
+    const current = job.lookId && versions.get(rowKey(job));
     return Boolean(current && (job.kind ?? 'tryon') === 'tryon' && job.state === 'queued' && job.lookVersion !== current);
   });
-  return looksNeedingRender(db)
-    .filter((look) => versions.has(look.id))
-    .map((look) => createJob(db, look, db.profile.basePhotoIds, ''));
+  return targetsNeedingRender(db)
+    .filter((t) => versions.has(rowKey(t)))
+    .map((t) => createJob(db, t.look, db.profile.basePhotoIds, '', undefined, undefined, t.variant));
 }
 
-/** New looks retain a waiting job when their personal or garment references are still missing. */
-export function queueNewLookRenders(db: DB, ids: string[]) {
-  return renderLooks(db, ids, true).map((job) => {
+/** New looks and variants retain a waiting job when their personal or garment references are still missing. */
+export function queueNewLookRenders(db: DB, targets: TargetIn[]) {
+  return renderLooks(db, targets, true).map((job) => {
     const missing = job.snapshot.slots.filter((slot) => !slot.photoPaths.length && !slot.originalPhotoPaths?.length);
     if (job.state === 'queued' && missing.length) {
       job.state = 'needs_data';
@@ -308,7 +340,25 @@ function awaitingFirstAssembly(db: DB, look: Look) {
 }
 
 /** A changed composition gets a fresh try-on; returns waiting jobs too. */
-export const queueRerenders = (db: DB, lookIds: string[]) => renderLooks(db, lookIds);
+export const queueRerenders = (db: DB, targets: TargetIn[]) => renderLooks(db, targets);
+
+/** Marks exactly the compositions a cover or purchase changed, so its undo restores those and no others. */
+function markCovered(need: Need, changed: TargetIn[]) {
+  need.coveredLookIds = [...new Set(changed.filter((t): t is string => typeof t === 'string'))];
+  const variants = [...new Set(changed.flatMap((t) => (typeof t === 'string' || !t.variantId ? [] : [t.variantId])))];
+  if (variants.length) need.coveredVariantIds = variants;
+  else delete need.coveredVariantIds;
+}
+
+/** The compositions a cover changed, as target keys: a look's own, or a variant wherever it lives now. */
+function coveredTargets(db: DB, need: Need) {
+  const keys = (need.coveredLookIds ?? []).map((id) => targetKey(id));
+  for (const id of need.coveredVariantIds ?? []) {
+    const variant = findVariant(db, id);
+    if (variant) keys.push(targetKey({ lookId: variant.lookId, variantId: variant.id }));
+  }
+  return new Set(keys);
+}
 
 /**
  * The owner already has what a recommendation asked for: the need leaves the
@@ -327,7 +377,7 @@ export function coverNeed(db: DB, needId: string, itemId: string, autoTryOn?: bo
   const looks = replaceRefs(db, (r) => (r.kind === 'need' && r.id === need.id) || (r.kind === 'product' && options.has(r.id)) || (r.kind === 'item' && r.id === need.replaces), { kind: 'item', id: item.id }, `Своя річ замість «${need.title}»`, undefined, undefined, capsules);
   need.status = 'covered';
   need.coveredByItem = item.id;
-  need.coveredLookIds = looks;
+  markCovered(need, looks);
   // Capsule sets that took the item in its place are restored on undo too, even with no look changed.
   if (capsules.length) need.coveredCapsuleIds = [...new Set(capsules)];
   else delete need.coveredCapsuleIds;
@@ -346,10 +396,11 @@ export function uncoverNeed(db: DB, needId: string, autoTryOn?: boolean) {
   restoreRetired(db, need);
   // A replacement purchase gives its looks the old item back; any other gets its stand-in back.
   const old = need.replaces ? db.items.find((i) => i.id === need.replaces && i.status !== 'inactive' && !i.mergedInto) : undefined;
-  const looks = itemId ? replaceRefs(db, (r) => r.kind === 'item' && r.id === itemId, old ? { kind: 'item', id: old.id } : { kind: 'need', id: need.id }, `Повернуто в покупки: «${need.title}»`, new Set(need.coveredLookIds ?? []), new Set(need.coveredCapsuleIds ?? [])) : [];
+  const looks = itemId ? replaceRefs(db, (r) => r.kind === 'item' && r.id === itemId, old ? { kind: 'item', id: old.id } : { kind: 'need', id: need.id }, `Повернуто в покупки: «${need.title}»`, coveredTargets(db, need), new Set(need.coveredCapsuleIds ?? [])) : [];
   need.status = 'open';
   delete need.coveredByItem;
   delete need.coveredLookIds;
+  delete need.coveredVariantIds;
   delete need.coveredCapsuleIds;
   bump(need, undefined);
   const item = itemId ? db.items.find((i) => i.id === itemId) : undefined;
@@ -598,29 +649,54 @@ function unpinRenders(db: DB) {
   }
 }
 
-export function deleteLook(db: DB, id: string) {
-  const look = findOr404(db.looks, id, 'Образ');
-  // The look memory keeps what it was, every version, so it is never proposed again (owner, 19.11).
+/** The look memory keeps what a deleted look or variant was, every version, so it is never proposed again (owner, 19.11). */
+function rememberDeleted(db: DB, comp: Look | LookVariant) {
   const at = now();
   const seen = new Set<string>();
-  for (const slots of [look.slots, ...look.versions.map((v) => v.slots)]) {
+  for (const slots of [comp.slots, ...comp.versions.map((v) => v.slots)]) {
     const key = JSON.stringify(slots);
     if (seen.has(key) || !Object.values(slots).some((r) => r.length)) continue;
     seen.add(key);
-    db.lookMemory = [...(db.lookMemory ?? []), { slots, outcome: 'deleted' as const, ref: look.id, name: look.name, at }];
+    db.lookMemory = [...(db.lookMemory ?? []), { slots, outcome: 'deleted' as const, ref: comp.id, name: comp.name, at }];
   }
+}
+
+/** Deletes a look with its variants: their pictures, jobs and wear entries go; the real photos stay in «Мої фото». */
+export function deleteLook(db: DB, id: string) {
+  const look = findOr404(db.looks, id, 'Образ');
+  const variants = variantsOf(db, id);
   const wears = new Set((db.wears ?? []).filter((w) => w.lookId === id).map((w) => w.id));
   busyJob(db, (j) => j.lookId === id || (j.kind === 'wearreview' && wears.has(j.wearId ?? '')));
   dropJobs(db, (j) => j.lookId === id || (j.kind === 'wearreview' && wears.has(j.wearId ?? '')));
+  rememberDeleted(db, look);
+  for (const v of variants) rememberDeleted(db, v);
   // The real photos stay in «Мої фото»; only their link to the deleted look goes.
   if (db.wears) db.wears = db.wears.filter((w) => !wears.has(w.id));
   db.results = db.results.filter((r) => r.lookId !== id);
   unpinRenders(db);
   db.comparisons = db.comparisons.filter((c) => db.results.some((r) => r.id === c.resultA) && db.results.some((r) => r.id === c.resultB));
   for (const c of db.capsules) c.lookIds = c.lookIds.filter((l) => l !== id);
-  for (const n of db.needs) if (n.coveredLookIds?.includes(id)) n.coveredLookIds = n.coveredLookIds.filter((l) => l !== id);
-  detachLookVariant(db, look);
+  pruneCovered(db, { lookIds: [id], variantIds: variants.map((v) => v.id) });
+  if (variants.length) db.variants = (db.variants ?? []).filter((v) => v.lookId !== id);
   db.looks = db.looks.filter((l) => l.id !== id);
+}
+
+/** Deletes one variant: its pictures, jobs and wear entries go (the real photos stay in «Мої фото»); the look stays. */
+export function deleteVariant(db: DB, id: string) {
+  const variant = findOr404(db.variants ?? [], id, 'Варіант');
+  const mine = (row: { lookId?: string; variantId?: string }) => row.lookId === variant.lookId && row.variantId === variant.id;
+  const wears = new Set((db.wears ?? []).filter(mine).map((w) => w.id));
+  const ofVariant = (j: Job) => mine(j) || (j.kind === 'wearreview' && wears.has(j.wearId ?? ''));
+  busyJob(db, ofVariant);
+  dropJobs(db, ofVariant);
+  rememberDeleted(db, variant);
+  if (db.wears) db.wears = db.wears.filter((w) => !wears.has(w.id));
+  db.results = db.results.filter((r) => !mine(r));
+  unpinRenders(db);
+  db.comparisons = db.comparisons.filter((c) => db.results.some((r) => r.id === c.resultA) && db.results.some((r) => r.id === c.resultB));
+  pruneCovered(db, { variantIds: [id] });
+  db.variants = (db.variants ?? []).filter((v) => v.id !== id);
+  return { lookId: variant.lookId };
 }
 
 export function deleteCapsule(db: DB, id: string) {
@@ -641,25 +717,25 @@ export function deleteCapsule(db: DB, id: string) {
 
 function stripRefs(db: DB, kind: SlotRef['kind'], id: string) {
   stripFromSets(db, kind, id);
-  const changed: string[] = [];
-  for (const look of db.looks) {
-    const next = cleanSlots(look.slots);
+  const changed: TargetIn[] = [];
+  for (const { look, variant, comp } of allCompositions(db)) {
+    const next = cleanSlots(comp.slots);
     for (const k of SLOT_KEYS) next[k] = next[k].filter((r) => !(r.kind === kind && r.id === id));
-    if (setLookSlots(look, next, 'Видалено річ зі складу')) {
-      look.rev += 1;
-      look.updatedAt = now();
-      changed.push(look.id);
+    if (setLookSlots(comp, next, 'Видалено річ зі складу')) {
+      comp.rev += 1;
+      comp.updatedAt = now();
+      changed.push(targetOf(look, variant));
     }
   }
   return changed;
 }
 
-/** Removes an item everywhere; returns the looks whose pieces changed (the caller queues their try-ons). */
-export function deleteItem(db: DB, id: string): string[] {
+/** Removes an item everywhere; returns the looks and variants whose pieces changed (the caller queues their try-ons). */
+export function deleteItem(db: DB, id: string): TargetIn[] {
   const item = findOr404(db.items, id, 'Річ');
   if (db.products.some((p) => p.purchasedItemId === id)) throw new HttpError(409, 'Річ створена покупкою — скасуй покупку в «Покупках» (✎ → «Скасувати покупку»)');
   busyJob(db, (j) => j.itemId === id);
-  const changed: string[] = [];
+  const changed: TargetIn[] = [];
   // A deleted item no longer covers a recommendation: its looks get the stand-in back.
   for (const n of db.needs) if (n.coveredByItem === id && n.status === 'covered') changed.push(...uncoverNeed(db, n.id, false).looks);
   changed.push(...stripRefs(db, 'item', id));
@@ -688,7 +764,7 @@ export function deleteItem(db: DB, id: string): string[] {
   if (db.onboarding?.unmatchedItemIds) db.onboarding.unmatchedItemIds = db.onboarding.unmatchedItemIds.filter((x) => x !== id);
   for (const other of db.items) if (other.possibleDuplicateOf === id) delete other.possibleDuplicateOf;
   db.items = db.items.filter((i) => i.id !== id);
-  return [...new Set(changed)];
+  return uniqueTargets(changed);
 }
 
 const MEASURE_UK: Record<(typeof MEASURE_KEYS)[number], string> = { height: 'зріст', chest: 'груди', waist: 'талія', hips: 'стегна', shoulders: 'плечі', sleeve: 'довжина рукава', inseam: 'внутрішній шов', foot: 'довжина стопи' };
@@ -783,14 +859,15 @@ on('PATCH', '/api/items/:id', async (ctx, [id], b) => {
 const MERGE_FIELDS = ['brand', 'model', 'color', 'size', 'fit', 'composition'] as const;
 
 function repointMergedItems(db: DB, ids: string[], target: Item) {
-  const changed = new Set(replaceRefs(db, (r) => r.kind === 'item' && ids.includes(r.id), { kind: 'item', id: target.id }, `Обʼєднання речей → ${target.id}`));
+  const changed = new Set(replaceRefs(db, (r) => r.kind === 'item' && ids.includes(r.id), { kind: 'item', id: target.id }, `Обʼєднання речей → ${target.id}`).map(targetKey));
   // A duplicate changes the catalogue link. Its approved picture still shows the same outfit.
-  for (const look of db.looks) {
-    if (!changed.has(look.id)) continue;
-    const previousVersion = look.version - 1;
-    if (look.keptVersion === previousVersion || db.results.some((result) =>
-      result.lookId === look.id && result.lookVersion === previousVersion && result.review === 'accepted' && !result.hiddenAt)) {
-      look.keptVersion = look.version;
+  for (const { look, variant, comp } of allCompositions(db)) {
+    const key = rowKey({ lookId: look.id, variantId: variant?.id });
+    if (!changed.has(key)) continue;
+    const previousVersion = comp.version - 1;
+    if (comp.keptVersion === previousVersion || db.results.some((result) =>
+      rowKey(result) === key && result.lookVersion === previousVersion && result.review === 'accepted' && !result.hiddenAt)) {
+      comp.keptVersion = comp.version;
     }
   }
   for (const n of db.needs) {
@@ -961,7 +1038,7 @@ on('POST', '/api/items/batch-status', async (ctx, _p, b) => {
     const ids = [...new Set((Array.isArray(b.ids) ? b.ids : []).filter((x): x is string => typeof x === 'string'))];
     if (!ids.length) return { updated: 0 };
     let updated = 0;
-    const changed: string[] = [];
+    const changed: TargetIn[] = [];
     for (const id of ids) {
       const item = db.items.find((i) => i.id === id && !i.mergedInto);
       if (!item || item.status === status) continue;
@@ -1079,11 +1156,13 @@ on('POST', '/api/suggestions/:id/accept', async (ctx, [id]) => {
   const out = await ctx.store.mutate((db) => {
     const s = findOr404(db.suggestions ?? [], id, 'Пропозиція');
     if (s.status !== 'open') throw new HttpError(409, 'Пропозицію вже розглянуто');
-    // A look made meanwhile may already be this one (look memory, owner 19.11).
-    if (s.looks.some((l) => db.looks.some((x) => tooClose(db, withBuys(l.slots, l.buy), x.slots)))) throw new HttpError(409, 'Вже є схожий образ');
+    // A look made meanwhile may already be this one (look memory, owner 19.11). Pieces to buy that an open purchase
+    // already plans are compared as that purchase, the way accepting would reuse it.
+    const capsule = s.kind === 'look' && s.capsuleId ? db.capsules.find((c) => c.id === s.capsuleId) : undefined;
+    if (s.looks.some((l) => db.looks.some((x) => compositionSlots(db, x).some((slots) => tooClose(db, resolveSuggestionSlots(db, l.slots, l.buy, capsule), slots))))) throw new HttpError(409, 'Вже є схожий образ');
     const accepted = acceptSuggestion(db, s);
-    // New looks and the capsule's looks a purchase took a place in get their try-ons; new purchases get their picture.
-    if (ctx.autoTryOn !== false) queueNewLookRenders(db, accepted.lookIds);
+    // New looks and variants and the capsule's looks a purchase took a place in get their try-ons; new purchases get their picture.
+    if (ctx.autoTryOn !== false) queueNewLookRenders(db, [...accepted.lookIds, ...accepted.variants]);
     queueChangedLookRenders(db, accepted.modifiedLookIds, ctx.autoTryOn);
     queueMissingNeedPackshots(db, accepted.needIds);
     queueAdvice(db, `Додано пропозицію: ${s.name}`);
@@ -1129,101 +1208,214 @@ on('POST', '/api/looks/:id/advice', async (ctx, [id], b) => {
   return out;
 });
 
-on('POST', '/api/looks', async (ctx, _p, b) => {
-  const out = await ctx.store.mutate((db) => {
-    const variant = b.variant as Body | undefined;
-    const source = variant ? findOr404(db.looks, str(variant.lookId) ?? '', 'Образ') : undefined;
-    const capsule = requireParentCapsule(db, source ? source.capsuleId ?? undefined : str(b.capsuleId));
-    let variantOf: string | undefined;
-    let name = str(b.name, 120) || 'Мій образ';
-    let slots = cleanSlots(b.slots);
-    if (source && variant) {
-      if (typeof variant.rev !== 'number') throw new HttpError(400, 'Онови сторінку образу');
-      if (variant.rev !== source.rev) throw new HttpError(409, 'Запис уже змінено в іншому місці — оновіть сторінку', source);
-      const slot = SLOT_KEYS.find((key) => key === variant.slot);
-      const refs = slot ? cleanSlots({ [slot]: [variant.from, variant.to] })[slot] : [];
-      if (!slot || refs.length !== 2) throw new HttpError(400, 'Вибери одну річ для заміни');
-      const [from, to] = refs;
-      const key = (ref: SlotRef) => pieceKey(normalizePiece(db, ref));
-      const replacement = resolveRef(db, to);
-      const oldIndex = source.slots[slot].findIndex((ref) => ref.kind === from.kind && ref.id === from.id);
-      if (oldIndex < 0 || !replacement.category || !SLOT_CATEGORIES[slot].includes(replacement.category) || replacement.inactive
-        || Object.values(source.slots).flat().some((ref) => key(ref) === key(to))) {
-        throw new HttpError(400, 'Вибери одну річ для заміни');
-      }
-      if (isBlockedEyewear(db, replacement.title)) throw new HttpError(400, 'Окуляри в образи не беру');
-      variantOf = lookGroup(db, source)?.primary.id ?? source.id;
-      slots = { ...source.slots, [slot]: source.slots[slot].map((ref, index) => index === oldIndex ? to : ref) };
-      name = replacement.title.slice(0, 120);
+/** What a composition stored as a variant answers: the look it belongs to and, when there is one, the variant. */
+type VariantReply = { lookId: string; look: Look; variant?: LookVariant; movedToLookId?: string; promotedToLookId?: string; id?: string };
+const variantReply = (look: Look, variant?: LookVariant): VariantReply => ({ lookId: look.id, look, ...(variant ? { variant } : {}) });
+const queuedIds = (jobs: Job[]) => jobs.filter((job) => job.state === 'queued').map((job) => job.id);
+
+/**
+ * «Створити варіант»: one piece of the look (or of one of its variants, `fromVariantId`) swapped, or a whole
+ * composition within one piece of the look. The same composition again returns what already exists.
+ */
+function createVariant(db: DB, ctx: Ctx, look: Look, b: Body): { reply: VariantReply; queuedIds: string[] } {
+  const capsule = requireParentCapsule(db, look.capsuleId ?? undefined);
+  const source: Look | LookVariant = b.fromVariantId !== undefined ? findOr404(variantsOf(db, look.id), str(b.fromVariantId) ?? '', 'Варіант') : look;
+  let slots: Slots;
+  let name: string;
+  if (b.slot !== undefined || b.from !== undefined || b.to !== undefined) {
+    if (typeof b.rev !== 'number') throw new HttpError(400, 'Онови сторінку образу');
+    if (b.rev !== source.rev) throw new HttpError(409, 'Запис уже змінено в іншому місці — оновіть сторінку', source);
+    const slot = SLOT_KEYS.find((key) => key === b.slot);
+    const refs = slot ? cleanSlots({ [slot]: [b.from, b.to] })[slot] : [];
+    if (!slot || refs.length !== 2) throw new HttpError(400, 'Вибери одну річ для заміни');
+    const [from, to] = refs;
+    const key = (ref: SlotRef) => pieceKey(normalizePiece(db, ref));
+    const replacement = resolveRef(db, to);
+    const oldIndex = source.slots[slot].findIndex((ref) => ref.kind === from.kind && ref.id === from.id);
+    if (oldIndex < 0 || !replacement.category || !SLOT_CATEGORIES[slot].includes(replacement.category) || replacement.inactive
+      || Object.values(source.slots).flat().some((ref) => key(ref) === key(to))) {
+      throw new HttpError(400, 'Вибери одну річ для заміни');
     }
-    const duplicate = hasPieces({ slots }) && db.looks.find((look) => look.capsuleId === capsule.id && sameComposition(db, look.slots, slots));
-    if (duplicate) return { look: duplicate, queuedIds: [] };
+    if (isBlockedEyewear(db, replacement.title)) throw new HttpError(400, 'Окуляри в образи не беру');
+    slots = { ...source.slots, [slot]: source.slots[slot].map((ref, index) => index === oldIndex ? to : ref) };
+    name = str(b.name, 120) || replacement.title.slice(0, 120);
+  } else {
+    if (typeof b.rev === 'number' && b.rev !== look.rev) throw new HttpError(409, 'Запис уже змінено в іншому місці — оновіть сторінку', look);
+    slots = cleanSlots(b.slots);
+    if (!hasPieces({ slots })) throw new HttpError(400, 'Вибери речі варіанта');
+    if (!compositionSlots(db, look).some((other) => tooClose(db, other, slots))) throw new HttpError(409, 'Варіант відрізняється від образу більш ніж однією річчю');
+    name = str(b.name, 120) || look.name;
+  }
+  const duplicate = exactComposition(db, capsule.id, slots);
+  if (duplicate) return { reply: variantReply(duplicate.look, duplicate.variant), queuedIds: [] };
+  if (typeof b.capsuleRev === 'number') addLookPieceToSet(db, { ...look, slots }, b.capsuleRev, str(b.replaceCapsulePiece));
+  assertFitsCapsule(db, slots, capsule);
+  const variant = addVariant(db, look, { name, note: str(b.note), slots });
+  const jobs = ctx.autoTryOn !== false ? queueNewLookRenders(db, [targetOf(look, variant)]) : [];
+  return { reply: variantReply(look, variant), queuedIds: queuedIds(jobs) };
+}
+
+/**
+ * A new look in a capsule. The same composition returns the look or variant that has it; within one piece of a
+ * visible look of the capsule it becomes that look's variant (owner, 28.11), never a second look.
+ * `variant` (older clients) makes a one-piece variant of `variant.lookId`.
+ */
+on('POST', '/api/looks', async (ctx, _p, b) => {
+  const out = await ctx.store.mutate((db): { reply: Look | VariantReply; queuedIds: string[] } => {
+    const legacy = b.variant;
+    if (legacy && typeof legacy === 'object') {
+      const v = legacy as Body;
+      const look = findOr404(db.looks, str(v.lookId) ?? '', 'Образ');
+      const out = createVariant(db, ctx, look, { ...v, capsuleRev: b.capsuleRev, replaceCapsulePiece: b.replaceCapsulePiece });
+      // Tabs opened before 28.11 navigate to `saved.id`: the variant's id redirects to its look.
+      return { ...out, reply: { ...out.reply, id: out.reply.variant?.id ?? out.reply.look.id } };
+    }
+    const capsule = requireParentCapsule(db, str(b.capsuleId));
+    const name = str(b.name, 120) || 'Мій образ';
+    const slots = cleanSlots(b.slots);
+    const duplicate = exactComposition(db, capsule.id, slots);
+    if (duplicate) return { reply: duplicate.variant ? variantReply(duplicate.look, duplicate.variant) : duplicate.look, queuedIds: [] };
+    const parent = closeLook(db, capsule, slots);
+    if (parent) {
+      assertFitsCapsule(db, slots, capsule);
+      const variant = addVariant(db, parent, { name, note: str(b.note), slots });
+      const jobs = ctx.autoTryOn !== false ? queueNewLookRenders(db, [targetOf(parent, variant)]) : [];
+      return { reply: variantReply(parent, variant), queuedIds: queuedIds(jobs) };
+    }
     const at = now();
-    const look: Look = { id: newId('L'), rev: 1, capsuleId: capsule.id, variantOf, name, note: str(b.note), slots, version: 1, versions: [{ version: 1, slots, at }], favorite: false, origin: 'owner', createdAt: at, updatedAt: at };
-    if (variantOf && typeof b.capsuleRev === 'number') addLookPieceToSet(db, look, b.capsuleRev, str(b.replaceCapsulePiece));
+    const look: Look = { id: newId('L'), rev: 1, capsuleId: capsule.id, name, note: str(b.note), slots, version: 1, versions: [{ version: 1, slots, at }], favorite: false, origin: 'owner', createdAt: at, updatedAt: at };
     db.looks.push(look);
     placeLook(db, look, capsule);
     const jobs = ctx.autoTryOn !== false ? queueNewLookRenders(db, [look.id]) : [];
-    return { look, queuedIds: jobs.filter((job) => job.state === 'queued').map((job) => job.id) };
+    return { reply: look, queuedIds: queuedIds(jobs) };
   });
   if (out.queuedIds.length && (!ctx.admit || kept(ctx, out.queuedIds).length)) ctx.drain();
-  return out.look;
+  return out.reply;
 });
 
-on('POST', '/api/looks/:id/primary', (ctx, [id], b) => ctx.store.mutate((db) => {
-  const look = findOr404(db.looks, id, 'Образ');
-  const variants = lookVariants(db, look);
-  if (!variants.length) throw new HttpError(409, 'У цього образу немає варіантів');
-  bump(look, b.rev);
-  const family = new Set([id, ...variants.map((other) => other.id)]);
-  for (const other of db.looks) {
-    if (other.id === id || other.capsuleId !== look.capsuleId) continue;
-    if (!family.has(other.id) && !(other.variantOf && family.has(other.variantOf))) continue;
-    if (other.variantOf !== id) {
-      other.variantOf = id;
-      bump(other, undefined);
+on('POST', '/api/looks/:id/variants', async (ctx, [id], b) => {
+  const out = await ctx.store.mutate((db) => createVariant(db, ctx, findOr404(db.looks, id, 'Образ'), b));
+  if (out.queuedIds.length && (!ctx.admit || kept(ctx, out.queuedIds).length)) ctx.drain();
+  return out.reply;
+});
+
+/**
+ * A variant's name, note, «Речі змінено → Ні» or pieces. Pieces more than one piece from its look and every sibling
+ * variant make it another look's variant (within one piece of it) or a look of its own; its pictures and wears follow.
+ */
+on('PATCH', '/api/variants/:id', async (ctx, [id], b) => {
+  const out = await ctx.store.mutate((db): { reply: VariantReply; run: boolean } => {
+    const variant = findOr404(db.variants ?? [], id, 'Варіант');
+    const look = findOr404(db.looks, variant.lookId, 'Образ');
+    bump(variant, b.rev);
+    if ('name' in b) {
+      const name = str(b.name, 120);
+      if (!name) throw new HttpError(400, 'Назва не може бути порожньою');
+      variant.name = name;
     }
-  }
-  delete look.variantOf;
-  return look;
+    if ('note' in b) {
+      const note = str(b.note);
+      if (note) variant.note = note;
+      else delete variant.note;
+    }
+    if (b.keptVersion === variant.version) variant.keptVersion = variant.version;
+    const slots = b.slots ? cleanSlots(b.slots) : undefined;
+    if (!slots || sameSlots(slots, variant.slots)) return { reply: variantReply(look, variant), run: false };
+    if (!hasPieces({ slots })) throw new HttpError(400, 'Варіант не може бути порожнім');
+    const capsule = look.capsuleId ? db.capsules.find((c) => c.id === look.capsuleId) : undefined;
+    if (capsule) {
+      if (exactComposition(db, capsule.id, slots, { lookId: look.id, variantId: variant.id })) throw new HttpError(409, 'Такий образ уже є в цій капсулі');
+      // The set is checked with this variant's new pieces: the piece it gives up may leave the set.
+      if (typeof b.capsuleRev === 'number') addLookPieceToSet(db, { ...look, slots }, b.capsuleRev, str(b.replaceCapsulePiece), { lookId: look.id, variantId: variant.id, nextSlots: slots });
+      assertFitsCapsule(db, slots, capsule);
+    }
+    setLookSlots(variant, slots, str(b.versionNote));
+    const near = (other: Slots) => tooClose(db, other, slots);
+    let reply = variantReply(look, variant);
+    let target = targetOf(look, variant);
+    if (!near(look.slots) && !variantsOf(db, look.id).some((v) => v.id !== variant.id && near(v.slots))) {
+      // A variant of a hidden look never moves under a visible one: it detaches and stays hidden (disliked parent or
+      // hidden capsule).
+      const other = capsule && !hiddenLookIds(db).has(look.id) ? closeLook(db, capsule, slots, { lookId: look.id, variantId: variant.id }) : undefined;
+      if (other && other.id !== look.id) {
+        reparentVariant(db, variant, other);
+        reply = { ...variantReply(other, variant), movedToLookId: other.id };
+        target = targetOf(other, variant);
+      } else {
+        const standalone = variantToLook(db, variant);
+        reply = { ...variantReply(standalone), promotedToLookId: standalone.id };
+        target = standalone.id;
+      }
+    }
+    if (ctx.autoTryOn !== false) queueNewLookRenders(db, [target]);
+    queueAdvice(db, `Змінено варіант: ${variant.name}`);
+    return { reply, run: true };
+  });
+  if (out.run) ctx.drain();
+  return out.reply;
+});
+
+/** «Зробити головним»: the variant's composition becomes the look's own, the look's becomes the variant. */
+on('POST', '/api/variants/:id/primary', (ctx, [id], b) => ctx.store.mutate((db) => {
+  const variant = findOr404(db.variants ?? [], id, 'Варіант');
+  const look = findOr404(db.looks, variant.lookId, 'Образ');
+  if (typeof b.rev === 'number' && b.rev !== variant.rev) throw new HttpError(409, 'Запис уже змінено в іншому місці — оновіть сторінку', variant);
+  promoteVariant(db, look, variant);
+  return variantReply(look, variant);
 }));
 
+on('DELETE', '/api/variants/:id', (ctx, [id]) => ctx.store.mutate((db) => deleteVariant(db, id)));
+
 on('PATCH', '/api/looks/:id', async (ctx, [id], b) => {
-  const out = await ctx.store.mutate((db) => {
+  const out = await ctx.store.mutate((db): { reply: Look | VariantReply; run: boolean } => {
     const look = findOr404(db.looks, id, 'Образ');
     bump(look, b.rev);
     pick(look, b, ['name', 'note']);
     const changed = b.slots ? setLookSlots(look, cleanSlots(b.slots), str(b.versionNote)) : false;
-    if ('capsuleId' in b) placeLook(db, look, requireParentCapsule(db, str(b.capsuleId)));
-    else if (changed) {
+    const prevCapsuleId = look.capsuleId;
+    if ('capsuleId' in b) {
+      const dest = requireParentCapsule(db, str(b.capsuleId));
+      // placeLook checks the look and each of its variants against the destination's closed set.
+      placeLook(db, look, dest);
+      // A move never brings a second copy of a composition into the destination capsule.
+      if (look.capsuleId !== prevCapsuleId && variantsOf(db, id).some((v) => exactComposition(db, dest.id, v.slots, { lookId: id, variantId: v.id }))) {
+        throw new HttpError(409, 'Такий образ уже є в цій капсулі');
+      }
+    } else if (changed) {
       if (typeof b.capsuleRev === 'number') addLookPieceToSet(db, look, b.capsuleRev, str(b.replaceCapsulePiece));
       assertLookFits(db, look);
     }
     if (b.keptVersion === look.version) look.keptVersion = look.version;
     if (typeof b.favorite === 'boolean') rate(look, b.favorite ? 'like' : null);
     if (!look.name) throw new HttpError(400, 'Назва не може бути порожньою');
-    if (changed) {
-      const parentId = look.variantOf;
-      if (parentId && !db.looks.some((other) => other.id !== id && other.capsuleId === look.capsuleId
-        && (other.id === parentId || other.variantOf === parentId)
-        && (onePieceApart(db, other.slots, look.slots) || sameVariant(db, other, look)))) {
-        delete look.variantOf;
-      }
+    const movedCapsule = 'capsuleId' in b && look.capsuleId !== prevCapsuleId;
+    if (changed || movedCapsule) {
       const draft = awaitingFirstAssembly(db, look);
       const ready = !draft || assembledDraft(db, look);
-      if (draft && ready) {
-        const duplicate = db.looks.some((other) => other.id !== id && other.capsuleId === look.capsuleId && sameComposition(db, other.slots, look.slots));
-        if (duplicate) throw new HttpError(409, 'Такий образ уже є в цій капсулі');
+      // No edit makes a second copy of a look or variant of the capsule (owner, 28.11).
+      if (ready && exactComposition(db, look.capsuleId ?? '', look.slots, { lookId: id })) throw new HttpError(409, 'Такий образ уже є в цій капсулі');
+      // A finished draft — or a look without variants edited — within one piece of another look of its capsule
+      // becomes that look's variant. A look with variants of its own stays a look.
+      const foldable = draft || (!variantsOf(db, id).length && !hiddenLookIds(db).has(id));
+      if (ready && foldable) {
         const capsule = db.capsules.find((other) => other.id === look.capsuleId);
-        if (capsule) linkNewLookVariant(db, capsule, look);
+        const parent = capsule && closeLook(db, capsule, look.slots, { lookId: id });
+        if (parent) {
+          const variant = lookToVariant(db, look, parent);
+          if (ctx.autoTryOn !== false) queueNewLookRenders(db, [targetOf(parent, variant)]);
+          queueAdvice(db, `Змінено образ: ${parent.name}`);
+          return { reply: variantReply(parent, variant), run: true };
+        }
       }
-      if (ready && ctx.autoTryOn !== false) queueNewLookRenders(db, [id]);
-      queueAdvice(db, `Змінено образ: ${look.name}`);
+      if (changed) {
+        if (ready && ctx.autoTryOn !== false) queueNewLookRenders(db, [id]);
+        queueAdvice(db, `Змінено образ: ${look.name}`);
+      }
     }
-    return { look, run: changed };
+    return { reply: look, run: changed };
   });
   if (out.run) ctx.drain();
-  return out.look;
+  return out.reply;
 });
 
 // ── «Додати реальне фото»: references for a saved look ───────────────────────
@@ -1252,15 +1444,22 @@ on('POST', '/api/looks/:id/wears', async (ctx, [id], b) => {
   const refused = mayReview(ctx);
   const out = await ctx.store.mutate((db) => {
     const look = findOr404(db.looks, id, 'Образ');
+    // A variant's wear is pinned to the variant's own version and picture.
+    const variantId = str(b.variantId, 80) || undefined;
+    const variant = variantId ? findOr404(variantsOf(db, look.id), variantId, 'Варіант') : undefined;
+    const comp = variant ?? look;
+    const mine = (w: Wear) => w.lookId === look.id && rowKey(w) === rowKey({ lookId: look.id, variantId });
     if (!ids.every((pid) => db.photos.some((p) => p.id === pid && p.kind === 'worn' && p.source === 'upload'))) throw new HttpError(400, 'Додай власні фото образу');
     db.wears ??= [];
     let wear = db.wears.find((w) => w.key === key);
-    if (wear && wear.lookId !== look.id) throw new HttpError(409, 'Цей запит уже належить іншому образу');
-    if (!wear && b.lookVersion !== undefined && b.lookVersion !== look.version) throw new HttpError(409, 'Склад образу змінився. Переглянь його й додай фото ще раз.');
-    wear ??= db.wears.find((w) => w.lookId === look.id && w.lookVersion === look.version && sameSet(w.photoIds, ids));
+    if (wear && !mine(wear)) throw new HttpError(409, 'Цей запит уже належить іншому образу');
+    if (!wear && b.lookVersion !== undefined && b.lookVersion !== comp.version) throw new HttpError(409, 'Склад образу змінився. Переглянь його й додай фото ще раз.');
+    // «Зробити головним» swaps compositions that can share a version number; the revision tells them apart.
+    if (!wear && b.compRev !== undefined && Number(b.compRev) !== comp.rev) throw new HttpError(409, 'Образ щойно оновився — спробуй ще раз');
+    wear ??= db.wears.find((w) => mine(w) && w.lookVersion === comp.version && sameSet(w.photoIds, ids));
     if (!wear) {
-      const render = wearRender(db, look);
-      wear = { id: newWearId(), lookId: look.id, lookVersion: look.version, photoIds: ids, ...(render ? { resultId: render.id } : {}), key, createdAt: now() } satisfies Wear;
+      const render = wearRender(db, look, variant);
+      wear = { id: newWearId(), lookId: look.id, ...(variant ? { variantId: variant.id } : {}), lookVersion: comp.version, photoIds: ids, ...(render ? { resultId: render.id } : {}), key, createdAt: now() } satisfies Wear;
       db.wears.push(wear);
     }
     const alreadyRequested = db.jobs.some((j) => j.kind === 'wearreview' && j.wearId === wear.id);
@@ -1312,11 +1511,15 @@ on('DELETE', '/api/wears/:id', (ctx, [id]) =>
 on('POST', '/api/jobs', async (ctx, _p, b) => {
   const job = await ctx.store.mutate((db) => {
     const look = findOr404(db.looks, str(b.lookId) ?? '', 'Образ');
-    const pending = db.jobs.find((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === look.id && j.lookVersion === look.version && (j.state === 'queued' || j.state === 'running'));
+    const variantId = str(b.variantId, 80) || undefined;
+    const variant = variantId ? findOr404(variantsOf(db, look.id), variantId, 'Варіант') : undefined;
+    const comp = variant ?? look;
+    const key = rowKey({ lookId: look.id, variantId });
+    const pending = db.jobs.find((j) => (j.kind ?? 'tryon') === 'tryon' && rowKey(j) === key && j.lookVersion === comp.version && (j.state === 'queued' || j.state === 'running'));
     if (pending) return pending;
     ctx.admit?.('tryon');
     const base = Array.isArray(b.basePhotoIds) ? (b.basePhotoIds as string[]) : db.profile.basePhotoIds;
-    return createJob(db, look, base, str(b.instructions) ?? '');
+    return createJob(db, look, base, str(b.instructions) ?? '', undefined, undefined, variant);
   });
   if (b.run) ctx.drain();
   return job;
@@ -1340,9 +1543,10 @@ on('POST', '/api/jobs/:id/retry', async (ctx, [id], b) => {
     }
     if (prev.kind === 'packshot') return packshotJob(db, { itemId: prev.itemId, needId: prev.needId }, [prev.instructions, str(b.instructions)].filter(Boolean).join('\n'), prev.id, prev.snapshot);
     const look = findOr404(db.looks, prev.lookId ?? '', 'Образ');
+    const variant = prev.variantId ? findOr404(variantsOf(db, look.id), prev.variantId, 'Варіант') : undefined;
     const extra = str(b.instructions);
     const instructions = [prev.instructions, extra].filter(Boolean).join('\n');
-    return createJob(db, look, prev.snapshot.basePhotoIds, instructions, prev.id, prev.origin === 'import' ? undefined : prev.snapshot);
+    return createJob(db, look, prev.snapshot.basePhotoIds, instructions, prev.id, prev.origin === 'import' ? undefined : prev.snapshot, variant);
   });
   if (b.run) ctx.drain();
   return job;
@@ -1426,9 +1630,10 @@ on('POST', '/api/results/:id/review', async (ctx, [id], b) => {
     if (r.review === 'rework' && r.reviewReason !== 'face') {
       const prev = findOr404(db.jobs, r.jobId, 'Завдання');
       const look = findOr404(db.looks, prev.lookId ?? '', 'Образ');
+      const variant = prev.variantId ? findOr404(variantsOf(db, look.id), prev.variantId, 'Варіант') : undefined;
       const fix = `Переробити: ${REASON_TEXT[r.reviewReason!]}${r.reviewNote ? ` — ${r.reviewNote}` : ''}.`;
       const base = prev.origin === 'import' || !prev.snapshot.basePhotoIds.length ? db.profile.basePhotoIds : prev.snapshot.basePhotoIds;
-      retry = createJob(db, look, base, [prev.origin === 'import' ? '' : prev.instructions, fix].filter(Boolean).join('\n'), prev.id, prev.origin === 'import' || !prev.snapshot.slots.length ? undefined : prev.snapshot);
+      retry = createJob(db, look, base, [prev.origin === 'import' ? '' : prev.instructions, fix].filter(Boolean).join('\n'), prev.id, prev.origin === 'import' || !prev.snapshot.slots.length ? undefined : prev.snapshot, variant);
     }
     return { result: r, retry };
   });
@@ -1624,7 +1829,7 @@ on('POST', '/api/products/:id/purchase', async (ctx, [id], b) => {
     const options = new Set(db.products.filter((x) => x.needId === need.id && (x.status !== 'purchased' || x.id === p.id)).map((x) => x.id));
     const capsules: string[] = [];
     const looks = replaceRefs(db, (r) => (r.kind === 'need' && r.id === need.id) || (r.kind === 'product' && options.has(r.id)) || (r.kind === 'item' && r.id === need.replaces), { kind: 'item', id: item.id }, `Куплено: ${item.title}`, undefined, undefined, capsules);
-    need.coveredLookIds = looks;
+    markCovered(need, looks);
     if (capsules.length) need.coveredCapsuleIds = [...new Set(capsules)];
     else delete need.coveredCapsuleIds;
     bump(need, undefined);
@@ -1910,7 +2115,7 @@ on('POST', '/api/products/:id/unpurchase', async (ctx, [id]) => {
     p.status = 'option';
     delete p.purchasedItemId;
     bump(p, undefined);
-    const changed: string[] = [];
+    const changed: TargetIn[] = [];
     if (item?.mergedFrom?.length) {
       // A merged item can also represent an independently owned piece or another purchase.
       const need = db.needs.find((n) => n.id === p.needId && n.coveredByItem === item.id && n.status === 'covered');
@@ -2012,34 +2217,41 @@ on('POST', '/api/stores/find', async (ctx) => {
   return { queued: Boolean(job && kept(ctx, [job.id]).length) };
 });
 
-on('DELETE', '/api/products/:id', (ctx, [id]) =>
-  ctx.store.mutate((db) => {
+on('DELETE', '/api/products/:id', async (ctx, [id]) => {
+  await ctx.store.mutate((db) => {
     const p = findOr404(db.products, id, 'Товар');
     if (p.status === 'purchased') throw new HttpError(409, 'Куплений товар уже в гардеробі — скасуй покупку (✎ → «Скасувати покупку»)');
     const need = db.needs.find((n) => n.id === p.needId);
     if (need && p.url) need.droppedUrls = [...new Set([...(need.droppedUrls ?? []), p.url])].slice(-30);
     if (need) need.droppedModels = [...new Set([...(need.droppedModels ?? []), productKey(p.store, `${p.brand ?? ''} ${p.model}`)])].slice(-30);
-    stripRefs(db, 'product', id);
+    // Looks and variants that wore the shop option get a new version and a fresh try-on.
+    const changed = stripRefs(db, 'product', id);
     db.products = db.products.filter((x) => x.id !== id);
-  }),
-);
+    settleChangedCompositions(db, changed, ctx.autoTryOn);
+  });
+  ctx.drain();
+});
 
-on('DELETE', '/api/needs/:id', (ctx, [id]) =>
-  ctx.store.mutate((db) => {
+on('DELETE', '/api/needs/:id', async (ctx, [id]) => {
+  await ctx.store.mutate((db) => {
     const need = findOr404(db.needs, id, 'Потреба');
     if (db.products.some((p) => p.needId === id && p.status === 'purchased')) throw new HttpError(409, 'За цією потребою вже є покупка');
     // Declining a replacement keeps the item: the advisor does not suggest replacing it again.
     const kept = need.replaces ? db.items.find((i) => i.id === need.replaces) : undefined;
     if (kept?.rating) kept.rating.kept = true;
     rememberDeclined(db, need);
-    for (const p of db.products.filter((x) => x.needId === id)) stripRefs(db, 'product', p.id);
-    db.products = db.products.filter((p) => p.needId !== id);
-    stripRefs(db, 'need', id);
     busyJob(db, (j) => j.needId === id);
+    const changed: TargetIn[] = [];
+    for (const p of db.products.filter((x) => x.needId === id)) changed.push(...stripRefs(db, 'product', p.id));
+    db.products = db.products.filter((p) => p.needId !== id);
+    changed.push(...stripRefs(db, 'need', id));
     dropJobs(db, (j) => j.needId === id);
     db.needs = db.needs.filter((n) => n.id !== id);
-  }),
-);
+    // The looks and variants that planned the purchase get a new version and a fresh try-on.
+    settleChangedCompositions(db, changed, ctx.autoTryOn);
+  });
+  ctx.drain();
+});
 
 on('DELETE', '/api/jobs/:id', (ctx, [id]) =>
   ctx.store.mutate((db) => {

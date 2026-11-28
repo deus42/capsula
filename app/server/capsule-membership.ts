@@ -2,7 +2,7 @@ import type { Capsule, DB, Look, SlotRef, Slots } from './schema.ts';
 import { SLOT_KEYS } from './schema.ts';
 import { bump, findOr404, HttpError, now } from './store.ts';
 import { freePlaces, inSavedSet, normalizePiece, pieceCategory, pieceGroup, pieceKey, pieceSetError, piecesOutsideSet, visibleCapsuleLooks } from '../src/capsule-pieces.ts';
-import { onePieceApart } from '../src/look-memory.ts';
+import { targetOf, variantsOf, type TargetIn } from '../src/look-variation.ts';
 
 export function requireParentCapsule(db: DB, id: string | undefined): Capsule {
   if (!id) throw new HttpError(400, 'Вибери капсулу для образу');
@@ -26,8 +26,11 @@ export function assertLookFits(db: DB, look: Look) {
   if (capsule) assertFitsCapsule(db, look.slots, capsule);
 }
 
+/** The composition being edited, with the pieces it is about to have: the set is checked against those. */
+export interface Replacing { lookId: string; variantId?: string; nextSlots: Slots }
+
 /** Saves the explicitly chosen outside piece in the same mutation as the look. */
-export function addLookPieceToSet(db: DB, look: Look, revision: number, replaceKey?: string) {
+export function addLookPieceToSet(db: DB, look: Look, revision: number, replaceKey?: string, replacing?: Replacing) {
   const capsule = requireParentCapsule(db, look.capsuleId ?? undefined);
   const outside = piecesOutsideSet(db, capsule, look.slots);
   if (!capsule.pieces || outside.length !== 1) throw new HttpError(409, 'Вибери одну річ поза набором капсули');
@@ -40,41 +43,19 @@ export function addLookPieceToSet(db: DB, look: Look, revision: number, replaceK
     throw new HttpError(409, 'Вибери заміну з тієї самої групи речей');
   }
   bump(capsule, revision);
-  setCapsulePieces(db, capsule, [...capsule.pieces.filter((ref) => ref !== replacement), piece], undefined);
+  setCapsulePieces(db, capsule, [...capsule.pieces.filter((ref) => ref !== replacement), piece], undefined, replacing);
 }
 
-export function linkNewLookVariant(db: DB, capsule: Capsule, look: Look) {
-  if (look.variantOf) return;
-  const visible = visibleCapsuleLooks(db, capsule);
-  const main = visible.find((other) => other.id !== look.id
-    && !visible.some((candidate) => candidate.id === other.variantOf)
-    && onePieceApart(db, other.slots, look.slots));
-  if (main) look.variantOf = main.id;
-}
-
-/** Moving or deleting a family member keeps the remaining family together. */
-export function detachLookVariant(db: DB, look: Look) {
-  const children = db.looks.filter((other) => other.variantOf === look.id);
-  const next = children.find((other) => other.capsuleId === look.capsuleId && !other.disliked);
-  for (const child of children) {
-    if (next && child !== next && child.capsuleId === next.capsuleId) child.variantOf = next.id;
-    else delete child.variantOf;
-    bump(child, undefined);
-  }
-  delete look.variantOf;
-}
-
-/** Update membership in both directions without changing the look's composition. */
+/** Update membership in both directions without changing the look's composition; its variants move with it. */
 export function placeLook(db: DB, look: Look, capsule: Capsule) {
   assertFitsCapsule(db, look.slots, capsule);
-  if (look.capsuleId !== capsule.id) detachLookVariant(db, look);
+  for (const v of variantsOf(db, look.id)) assertFitsCapsule(db, v.slots, capsule);
   for (const other of db.capsules) {
     if (other.id === capsule.id || !other.lookIds.includes(look.id)) continue;
     other.lookIds = other.lookIds.filter((id) => id !== look.id);
     bump(other, undefined);
   }
   if (!capsule.lookIds.includes(look.id)) {
-    linkNewLookVariant(db, capsule, look);
     capsule.lookIds.push(look.id);
     bump(capsule, undefined);
   }
@@ -100,7 +81,7 @@ function unique(db: DB, refs: SlotRef[]): SlotRef[] {
  * Saves (or clears with null) a capsule's set and base. Every visible look of the
  * capsule must already be made of the new set; nothing is changed if one is not.
  */
-export function setCapsulePieces(db: DB, capsule: Capsule, rawPieces: unknown, rawBase: unknown) {
+export function setCapsulePieces(db: DB, capsule: Capsule, rawPieces: unknown, rawBase: unknown, replacing?: Replacing) {
   if (rawPieces === null) {
     delete capsule.pieces;
     delete capsule.base;
@@ -115,9 +96,15 @@ export function setCapsulePieces(db: DB, capsule: Capsule, rawPieces: unknown, r
   const err = pieceSetError(db, pieces, base, capsule);
   if (err) throw new HttpError(422, err);
   const candidate = { ...capsule, pieces };
-  const misfits = visibleCapsuleLooks(db, capsule).filter((l) => piecesOutsideSet(db, candidate, l.slots).length);
+  // A look's variants are made of the set too (owner, 28.11). The composition being edited counts with its new pieces.
+  const edited = (lookId: string, variantId?: string) => Boolean(replacing && replacing.lookId === lookId && (replacing.variantId ?? undefined) === variantId);
+  const compositions = visibleCapsuleLooks(db, capsule).flatMap((l) => [
+    edited(l.id) ? replacing!.nextSlots : l.slots,
+    ...variantsOf(db, l.id).map((v) => (edited(l.id, v.id) ? replacing!.nextSlots : v.slots)),
+  ]);
+  const misfits = compositions.filter((slots) => piecesOutsideSet(db, candidate, slots).length);
   if (misfits.length) {
-    const outside = unique(db, misfits.flatMap((l) => piecesOutsideSet(db, candidate, l.slots)));
+    const outside = unique(db, misfits.flatMap((slots) => piecesOutsideSet(db, candidate, slots)));
     throw new HttpError(409, `Образів поза набором: ${misfits.length} (${outside.map((r) => pieceTitle(db, r)).join(', ')}). Спершу зміни ці образи`);
   }
   capsule.pieces = pieces;
@@ -125,13 +112,40 @@ export function setCapsulePieces(db: DB, capsule: Capsule, rawPieces: unknown, r
   else delete capsule.base;
 }
 
+/** Options of a limited (undo) replacement in capsule sets. */
+export interface SetReplaceOptions {
+  /**
+   * A partial undo: a set keeps the replaced piece while a visible look or variant of the capsule still wears it, and
+   * takes the returning piece alongside it when a composition wears that (or the cover had changed this set).
+   */
+  keepIfUsed?: boolean;
+  /** Capsules whose sets the cover changed: they get the returning piece back even when no composition wears it. */
+  restore?: Set<string>;
+}
+
 /** A piece replaced across looks (merge, purchase, undo) is replaced in capsule sets too. Returns the changed capsules. */
-export function replaceInSets(db: DB, match: (r: SlotRef) => boolean, replacement: SlotRef, capsuleIds?: Set<string>): string[] {
+export function replaceInSets(db: DB, match: (r: SlotRef) => boolean, replacement: SlotRef, capsuleIds?: Set<string>, options: SetReplaceOptions = {}): string[] {
   const next = normalizePiece(db, replacement);
+  const nextKey = pieceKey(next);
   const changed: string[] = [];
   for (const c of db.capsules) {
     if (!c.pieces || (capsuleIds && !capsuleIds.has(c.id))) continue;
     if (!c.pieces.some(match) && !(c.base ?? []).some(match)) continue;
+    if (options.keepIfUsed) {
+      const compositions = visibleCapsuleLooks(db, c).flatMap((l) => [l.slots, ...variantsOf(db, l.id).map((v) => v.slots)]);
+      const wears = (test: (r: SlotRef) => boolean) => compositions.some((slots) => SLOT_KEYS.some((k) => slots[k].some((r) => test(r) || test(normalizePiece(db, r)))));
+      if (wears(match)) {
+        // Another composition still wears the replaced piece: it stays in the set (closed set stays valid).
+        const needed = wears((r) => pieceKey(r) === nextKey) || Boolean(options.restore?.has(c.id));
+        if (!needed || inSavedSet(db, c, next)) continue;
+        const nextPieces = unique(db, [...c.pieces, next]);
+        if (pieceSetError(db, nextPieces, c.base ?? [], c)) throw new HttpError(409, `У капсулі «${c.name}» немає вільного місця, щоб повернути «${pieceTitle(db, next)}» у набір`);
+        c.pieces = nextPieces;
+        bump(c, undefined);
+        changed.push(c.id);
+        continue;
+      }
+    }
     c.pieces = unique(db, c.pieces.map((r) => (match(r) ? next : r)));
     if (c.base) c.base = unique(db, c.base.map((r) => (match(r) ? next : r)));
     bump(c, undefined);
@@ -156,11 +170,11 @@ export function stripFromSets(db: DB, kind: SlotRef['kind'], id: string) {
 
 /**
  * A purchase accepted with a proposed look (owner, 20.11): it fills a free place of the capsule's set, or takes the
- * place of the set piece it replaces — in the set, its base and the capsule's visible looks (each gets a new version).
- * Returns the looks whose pieces changed.
+ * place of the set piece it replaces — in the set, its base and the capsule's visible looks and their variants (each
+ * gets a new version). Returns the looks (ids) and variants whose pieces changed.
  */
-export function placePurchaseInSet(db: DB, capsule: Capsule, purchase: SlotRef, replaces?: string): string[] {
-  const changed: string[] = [];
+export function placePurchaseInSet(db: DB, capsule: Capsule, purchase: SlotRef, replaces?: string): TargetIn[] {
+  const changed: TargetIn[] = [];
   if (!capsule.pieces || inSavedSet(db, capsule, purchase)) return changed;
   if (replaces) {
     const from = capsule.pieces.find((r) => pieceKey(r) === replaces);
@@ -171,14 +185,16 @@ export function placePurchaseInSet(db: DB, capsule: Capsule, purchase: SlotRef, 
     const at = now();
     const title = pieceTitle(db, from);
     for (const look of visibleCapsuleLooks(db, capsule)) {
-      if (!SLOT_KEYS.some((k) => look.slots[k].some((r) => pieceKey(normalizePiece(db, r)) === replaces))) continue;
-      const slots = Object.fromEntries(SLOT_KEYS.map((k) => [k, unique(db, look.slots[k].map(swap))])) as Slots;
-      look.version += 1;
-      look.slots = slots;
-      look.versions.push({ version: look.version, slots, at, note: `Набір капсули: покупка замість «${title}»` });
-      look.rev += 1;
-      look.updatedAt = at;
-      changed.push(look.id);
+      for (const comp of [look, ...variantsOf(db, look.id)]) {
+        if (!SLOT_KEYS.some((k) => comp.slots[k].some((r) => pieceKey(normalizePiece(db, r)) === replaces))) continue;
+        const slots = Object.fromEntries(SLOT_KEYS.map((k) => [k, unique(db, comp.slots[k].map(swap))])) as Slots;
+        comp.version += 1;
+        comp.slots = slots;
+        comp.versions.push({ version: comp.version, slots, at, note: `Набір капсули: покупка замість «${title}»` });
+        comp.rev += 1;
+        comp.updatedAt = at;
+        changed.push(targetOf(look, comp === look ? undefined : comp));
+      }
     }
   } else {
     const category = pieceCategory(db, purchase);

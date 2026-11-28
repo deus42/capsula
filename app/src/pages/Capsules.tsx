@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { EyeOff, ImageOff, Pencil, Plus, Sparkles, Trash2 } from 'lucide-react';
-import type { Capsule, Look, Season, SlotRef, SlotKey } from '../api.ts';
+import type { Capsule, Look, LookVariant, Season, SlotRef, SlotKey } from '../api.ts';
 import { api } from '../api.ts';
 import { go, useApp, useDb, useRoute } from '../store.tsx';
 import { Badge, ConfirmButton, Empty, LookArt, Missing, Modal, PieceBlocks, RateButtons } from '../components/ui.tsx';
@@ -100,7 +100,7 @@ function LookGrid({ looks, heading = true, filter, mark = true }: { looks: Look[
   </>;
 }
 
-export function EditLook({ look, onClose, onMakePrimary }: { look: Look; onClose: () => void; onMakePrimary?: () => void }) {
+export function EditLook({ look, onClose }: { look: Look; onClose: () => void }) {
   const db = useDb();
   const { act } = useApp();
   const [name, setName] = useState(look.name);
@@ -151,9 +151,6 @@ export function EditLook({ look, onClose, onMakePrimary }: { look: Look; onClose
         </select></label>
         <label className="field full"><span>{t('Нотатка')}</span><textarea className="textarea" value={note} onChange={(e) => setNote(e.target.value)} /></label>
       </div>
-      {onMakePrimary && <div className="row wrap" style={{ marginTop: 12 }}>
-        <button className="btn ghost" onClick={onMakePrimary}>{t('Зробити головним')}</button>
-      </div>}
     </Modal>
   );
 }
@@ -172,13 +169,16 @@ function CreateLook({ capsule, onClose }: { capsule: Capsule; onClose: () => voi
   const picked = new Set(Object.values(slots).flat().map(pieceKey));
   const save = async () => {
     setSaving(true);
-    // The server answers an existing composition in this capsule with that look instead of a copy.
-    const known = new Set(db.looks.map((l) => l.id));
-    const look = await act(() => api<Look>('POST', '/api/looks', { capsuleId: capsule.id, name, slots }));
+    // The server answers an existing composition in this capsule with that look or variant instead of a copy,
+    // and one within a piece of a look with a new variant of it (owner, 28.11).
+    const known = new Set([...db.looks.map((l) => l.id), ...(db.variants ?? []).map((v) => v.id)]);
+    const saved = await act(() => api<Look | { lookId: string; variant?: LookVariant }>('POST', '/api/looks', { capsuleId: capsule.id, name, slots }));
     setSaving(false);
-    if (!look) return;
-    toast(known.has(look.id) ? t('Такий образ уже є в цій капсулі') : t('Образ додано'));
-    go(`/looks/${look.id}`);
+    if (!saved) return;
+    const lookId = 'lookId' in saved ? saved.lookId : saved.id;
+    const variant = 'lookId' in saved ? saved.variant : undefined;
+    toast(known.has(variant?.id ?? lookId) ? t('Такий образ уже є в цій капсулі') : variant ? t('Додано як варіант образу') : t('Образ додано'));
+    go(variant ? `/looks/${lookId}?v=${variant.id}` : `/looks/${lookId}`);
   };
   return <Modal title={t('Новий образ')} onClose={onClose} footer={<>
     <button className="btn" onClick={onClose}>{t('Скасувати')}</button>

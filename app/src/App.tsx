@@ -89,7 +89,7 @@ export default function App() {
   else if (section === 'capsules' && parts[1] === 'my-wardrobe') page = <Redirect to="/capsules?tab=looks&owned=1" />;
   else if (section === 'capsules' && parts[1]) page = <CapsuleDetail id={parts[1]} />;
   else if (section === 'capsules') page = <CapsulesPage />;
-  else if (section === 'looks' && parts[1]) page = <LookPage id={parts[1]} />;
+  else if (section === 'looks' && parts[1]) page = <LookPage id={parts[1]} variantId={query.get('v')} />;
   else if (section === 'wardrobe') page = <WardrobePage openId={parts[1]} />;
   else if (section === 'studio') page = <Redirect to={query.get('look') ? `/looks/${query.get('look')}` : '/capsules'} />;
   else if (section === 'gallery') page = <Suspense fallback={null}><GalleryPage /></Suspense>;

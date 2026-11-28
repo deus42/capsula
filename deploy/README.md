@@ -47,6 +47,59 @@ It installs `compose.yaml` and the backup and monitor scripts, pulls that exact 
 `/health`; an unhealthy start goes back to the previous tag. To build on the Mac instead (logged in to GHCR with a
 token that can write packages): `CAPSULA_BUILD=local DOCKER_CONTEXT=colima scripts/deploy.sh user@server`.
 
+### Look variants (once, release of 28 November 2026)
+
+This release stores a look's one-piece variants as their own records. Migrate every wardrobe while nothing can write
+to it: a request or a try-on finishing under the new image would save its on-load conversion first, and the migration
+would then find nothing to back up. Do not use `scripts/deploy.sh` for this release, since it starts the new image
+right after pulling it. On the server, with `<tag>` the release's `sha-<commit>`:
+
+1. Pull the new image without starting it, after a fresh snapshot:
+
+   ```sh
+   cd /srv/capsula
+   sudo systemctl start capsula-backup.service
+   sudo env CAPSULA_TAG=<tag> docker compose pull capsula
+   ```
+
+2. Stop the running container, so no request or runner writes during the migration:
+
+   ```sh
+   sudo docker compose stop capsula
+   ```
+
+3. Dry run with the new image. `/health` does not read any wardrobe, so this is the step that checks each one
+   against the new `validateDb` before it serves traffic. Every line must be `would-migrate` or `unchanged`, with no
+   `invalid` and no `refused`:
+
+   ```sh
+   sudo env CAPSULA_TAG=<tag> docker compose run --rm --no-deps capsula node /srv/capsula/scripts/migrate-variants.ts --data-dir /data --dry-run
+   ```
+
+   An `invalid` wardrobe would not load under the new image: start the previous image again
+   (`sudo docker compose up -d capsula`, `.env` still names it) and fix the data first. A `refused` wardrobe still
+   has a job the stop interrupted; nothing runs while the container is stopped, and the server queues such jobs
+   again on start, so add `--force` to this and the next command.
+
+4. Migrate, still stopped. Each changed `db.json` gets a `db.json.pre-variants-<time>` backup beside it and is
+   replaced atomically. A second run changes nothing:
+
+   ```sh
+   sudo env CAPSULA_TAG=<tag> docker compose run --rm --no-deps capsula node /srv/capsula/scripts/migrate-variants.ts --data-dir /data
+   ```
+
+5. Start the new image and check it:
+
+   ```sh
+   echo "CAPSULA_TAG=<tag>" | sudo tee .env > /dev/null
+   sudo docker compose up -d capsula
+   curl -fsS http://127.0.0.1:4317/health
+   ```
+
+Rolling back past this release takes more than the previous image: stop the container, put each
+`db.json.pre-variants-*` (or the snapshot from step 1) back as its `db.json`, then start the previous tag. Changes
+made since are lost.
+
 ## AI without an API key
 
 Without `OPENAI_API_KEY` the container runs Codex on the owner's ChatGPT subscription. By default only

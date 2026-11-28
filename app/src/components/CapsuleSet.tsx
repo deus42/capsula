@@ -4,7 +4,7 @@ import type { Capsule, Category, SlotRef } from '../api.ts';
 import { api, thumb } from '../api.ts';
 import { useApp, useDb } from '../store.tsx';
 import { CATEGORY_LABEL, resolveRef } from '../lib.ts';
-import { MAX_BASE_PIECES, capsuleLimits, capsuleSet, normalizePiece, pieceCategory, pieceGroup, pieceKey, visibleCapsuleLooks, type CapsulePiece, type PieceGroup } from '../capsule-pieces.ts';
+import { MAX_BASE_PIECES, capsuleLimits, capsuleSet, lookSlotsWithVariants, normalizePiece, pieceCategory, pieceGroup, pieceKey, visibleCapsuleLooks, type CapsulePiece, type PieceGroup } from '../capsule-pieces.ts';
 import { Badge, CategoryIcon, Modal } from './ui.tsx';
 import { LOOKS, t, plural as pluralize } from '../i18n.ts';
 
@@ -151,8 +151,9 @@ export function CapsuleSetEditor({ capsule, draft, onChange, bare }: { capsule: 
   };
   const byWear = (a: SlotRef, b: SlotRef) => ROLE_ORDER.indexOf(roleOf(a)) - ROLE_ORDER.indexOf(roleOf(b));
   const own = [...opened].sort(byWear);
+  // A piece worn only in a variant still holds its look's place in the set.
   const usedIn = (key: string) => visibleCapsuleLooks(db, capsule).filter((look) =>
-    Object.values(look.slots).some((refs) => refs.some((ref) => pieceKey(normalizePiece(db, ref)) === key)));
+    lookSlotsWithVariants(db, look).some((slots) => Object.values(slots).some((refs) => refs.some((ref) => pieceKey(normalizePiece(db, ref)) === key))));
   const blockedKey = blocked ? pieceKey(blocked) : null;
   const blockedLooks = blocked ? usedIn(pieceKey(blocked)) : [];
 

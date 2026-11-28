@@ -1,10 +1,11 @@
 // «Додати мій образ»: one appearance in a saved look, read once by the existing engine (Codex locally, the
 // OpenAI API in accounts mode). The review compares the person's real photos with the render that was current
 // when the photos were added, or reads the real clothing alone when there was none. No scores, no new pictures.
-import type { DB, Job, Look, Photo, Result, SlotRef, Wear, WearText } from './schema.ts';
+import type { DB, Job, Look, LookVariant, Photo, Result, SlotRef, Wear, WearText } from './schema.ts';
 import { SLOT_KEYS, WEAR_CAUSES } from './schema.ts';
 import { HttpError, findOr404, newId, now } from './store.ts';
 import { coverForLook } from '../src/lib.ts';
+import { sameVariantId, variantView } from '../src/look-variation.ts';
 
 /** At most this many photos of one appearance. */
 export const MAX_WEAR_PHOTOS = 6;
@@ -32,17 +33,24 @@ export const WEAR_REVIEW_SCHEMA = {
 };
 
 /**
- * The render a new wear is compared with: the look's picture for its current version only, never a hidden or
- * rejected attempt and never a picture of an older composition.
+ * The render a new wear is compared with: the picture of the look (or of the worn variant) for its current version
+ * only, never a hidden or rejected attempt and never a picture of an older composition or another variant.
  */
-export function wearRender(db: DB, look: Look): Result | undefined {
-  const results = db.results.filter((r) => r.lookId === look.id && r.lookVersion === look.version && !r.hiddenAt && r.review !== 'rework');
-  return coverForLook({ ...db, results }, look);
+export function wearRender(db: DB, look: Look, variant?: LookVariant): Result | undefined {
+  const view = variant ? variantView(look, variant) : look;
+  const results = db.results.filter((r) => r.lookId === look.id && sameVariantId(r.variantId, variant?.id) && r.lookVersion === view.version && !r.hiddenAt && r.review !== 'rework');
+  return coverForLook({ ...db, results }, view, variant?.id);
+}
+
+/** The worn composition: the variant when the wear names one, else the look. */
+function wornComposition(db: DB, wear: Wear): Look | LookVariant {
+  const look = findOr404(db.looks, wear.lookId, 'Образ');
+  return (wear.variantId && db.variants?.find((v) => v.id === wear.variantId && v.lookId === look.id)) || look;
 }
 
 /** The pinned render, while it still exists and is visible; a hidden or deleted one is never read again. */
 export function pinnedRender(db: DB, wear: Wear): Result | undefined {
-  return wear.resultId ? db.results.find((r) => r.id === wear.resultId && !r.hiddenAt && r.review !== 'rework' && r.lookId === wear.lookId && r.lookVersion === wear.lookVersion) : undefined;
+  return wear.resultId ? db.results.find((r) => r.id === wear.resultId && !r.hiddenAt && r.review !== 'rework' && r.lookId === wear.lookId && sameVariantId(r.variantId, wear.variantId) && r.lookVersion === wear.lookVersion) : undefined;
 }
 
 export function wearPhotos(db: DB, wear: Wear): Photo[] {
@@ -53,15 +61,15 @@ export const reviewPending = (db: DB, wearId: string) => db.jobs.some((j) => j.k
 
 export function queueWearReview(db: DB, wear: Wear): Job {
   if (wear.review) throw new HttpError(409, 'Розбір уже є');
-  const look = findOr404(db.looks, wear.lookId, 'Образ');
+  const look = wornComposition(db, wear);
   const earlier = db.jobs.filter((j) => j.kind === 'wearreview' && j.wearId === wear.id).at(-1);
   const job: Job = { id: newId('J'), kind: 'wearreview', wearId: wear.id, lookVersion: wear.lookVersion, snapshot: { lookName: look.name, slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'queued', origin: 'site', retryOf: earlier?.id, createdAt: now() };
   db.jobs.push(job);
   return job;
 }
 
-/** The pieces of the pinned look version, as the stylist should read them. */
-function pieceLines(db: DB, wear: Wear, look: Look): string {
+/** The pieces of the pinned look (or variant) version, as the stylist should read them. */
+function pieceLines(db: DB, wear: Wear, look: Look | LookVariant): string {
   const slots = look.versions.find((v) => v.version === wear.lookVersion)?.slots ?? look.slots;
   const line = (r: SlotRef) => {
     if (r.kind === 'item') {
@@ -83,8 +91,9 @@ function pieceLines(db: DB, wear: Wear, look: Look): string {
 
 export function wearReviewPrompt(db: DB, job: Job, input: { photos: number; render: boolean }): string {
   const wear = findOr404(db.wears ?? [], job.wearId ?? '', 'Образ у житті');
-  const look = findOr404(db.looks, wear.lookId, 'Образ');
-  const capsule = db.capsules.find((c) => c.id === look.capsuleId);
+  const look = wornComposition(db, wear);
+  const parent = findOr404(db.looks, wear.lookId, 'Образ');
+  const capsule = db.capsules.find((c) => c.id === parent.capsuleId);
   return [
     'You are the Capsula stylist worker running unattended. Do exactly one task and finish.',
     `Task: read the attached photos once and give short, honest feedback on how the saved look "${look.name}"${capsule ? ` from the capsule "${capsule.name}"` : ''} actually looks when worn.`,

@@ -11,8 +11,8 @@ import { HttpError, createStore } from './store.ts';
 import { dispatch, upload, type Ctx } from './routes.ts';
 import { createRunner } from './runner.ts';
 import { stateView } from './state-view.ts';
-import { wearRender } from './wear-review.ts';
-import { currentWear, wearRenderOf } from '../src/lib.ts';
+import { wearRender, wearReviewPrompt } from './wear-review.ts';
+import { currentWear, variantView, wearRenderOf } from '../src/lib.ts';
 
 const at = '2026-11-21T00:00:00.000Z';
 
@@ -63,7 +63,7 @@ async function addRender(dir: string, store: ReturnType<typeof createStore>, id:
   fs.mkdirSync(path.join(dir, 'media', 'renders'), { recursive: true });
   fs.writeFileSync(path.join(dir, rel), await png('#ffffff'));
   await store.mutate((db) => {
-    db.jobs.push({ id: `J-${id}`, lookId: 'L-1', lookVersion, snapshot: { lookName: 'City day', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'done', origin: 'site', resultId: id, createdAt: at });
+    db.jobs.push({ id: `J-${id}`, lookId: 'L-1', ...(extra.variantId ? { variantId: extra.variantId } : {}), lookVersion, snapshot: { lookName: 'City day', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'done', origin: 'site', resultId: id, createdAt: at });
     db.results.push({ id, jobId: `J-${id}`, lookId: 'L-1', lookVersion, imagePath: rel, tool: 'test', model: 'test', prompt: 'p', sources: [], usedItemPhotos: true, review: 'accepted', favorite: false, createdAt: `2026-11-21T00:00:0${lookVersion}.000Z`, ...extra });
   });
 }
@@ -320,4 +320,35 @@ test('each account reaches only its own wears and photos', async () => {
   assert.equal(a.store.read().wears?.length ?? 0, 0);
   assert.equal(a.store.read().jobs.some((j) => j.wearId === wear.id), false);
   assert.equal(a.store.read().photos.length, 1, 'uploaded original stays in the archive');
+});
+
+test('a variant\'s wear is pinned to the variant\'s own version and render, and its review reads the variant', async () => {
+  const { dir, store, ctx, call } = setup();
+  await store.mutate((db) => {
+    const slots = { ...db.looks[0].slots, bottom: [{ kind: 'item' as const, id: 'W-jeans' }] };
+    db.variants = [{ id: 'V-jeans', rev: 1, lookId: 'L-1', name: 'With jeans', slots, version: 2, versions: [{ version: 1, slots: db.looks[0].slots, at }, { version: 2, slots, at }], origin: 'owner', createdAt: at, updatedAt: at }];
+  });
+  await addRender(dir, store, 'R-main', 1);
+  await addRender(dir, store, 'R-variant', 2, { variantId: 'V-jeans' });
+  const photo = await upload(ctx, new URLSearchParams({ kind: 'worn' }), await png('#aa2222'), 'jeans.jpg');
+  await assert.rejects(call('POST', '/api/looks/L-1/wears', { key: 'k-v', photoIds: [photo.id], variantId: 'V-missing' }), { status: 404 });
+  await assert.rejects(call('POST', '/api/looks/L-1/wears', { key: 'k-v', photoIds: [photo.id], variantId: 'V-jeans', lookVersion: 1 }), { status: 409 });
+  const out = await call('POST', '/api/looks/L-1/wears', { key: 'k-v', photoIds: [photo.id], variantId: 'V-jeans', lookVersion: 2 });
+  assert.equal(out.wear.variantId, 'V-jeans');
+  assert.equal(out.wear.lookVersion, 2);
+  assert.equal(out.wear.resultId, 'R-variant', 'the variant\'s own render, never the look\'s');
+  await assert.rejects(call('POST', '/api/looks/L-1/wears', { key: 'k-v', photoIds: [photo.id] }), { status: 409 }, 'the same request key belongs to the variant');
+  const db = store.read();
+  assert.equal(validateDb(db), null);
+  const look = db.looks[0];
+  assert.equal(currentWear(db, look), undefined, 'the look\'s own composition has no wear');
+  assert.equal(currentWear(db, variantView(look, db.variants![0]))?.id, out.wear.id);
+  assert.equal(wearRenderOf(db, out.wear)?.id, 'R-variant');
+  assert.equal(wearRender(db, look)?.id, 'R-main');
+  const job = db.jobs.find((j) => j.kind === 'wearreview' && j.wearId === out.wear.id)!;
+  assert.equal(job.snapshot.lookName, 'With jeans');
+  const prompt = wearReviewPrompt(db, job, { photos: 1, render: true });
+  assert.match(prompt, /"With jeans" from the capsule "Smart Casual"/);
+  assert.match(prompt, /Grey jeans/);
+  assert.doesNotMatch(prompt, /Navy chinos/);
 });
