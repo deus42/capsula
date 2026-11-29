@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import type { Capsule, DB, FitType, Item, Job, Look, LookVariant, Need, Photo, PhotoKind, ReworkReason, SlotKey, SlotRef, Slots, SnapshotSlot, Language, WardrobeFocus, Wear } from './schema.ts';
+import type { Capsule, DB, FitType, Item, Job, JobState, Look, LookVariant, Need, Photo, PhotoKind, Suggestion, ReworkReason, SlotKey, SlotRef, Slots, SnapshotSlot, Language, WardrobeFocus, Wear } from './schema.ts';
 import { CATEGORIES, FIT_TYPES, ITEM_STATUSES, LANGUAGES, MEASURE_KEYS, PERIODS, PHOTO_KINDS, REWORK_REASONS, SEASONS, SLOT_KEYS, WARDROBE_FOCUS } from './schema.ts';
 import type { Store } from './store.ts';
 import { HttpError, bump, findOr404, newId, now } from './store.ts';
@@ -12,11 +12,14 @@ import { rendersPaused, targetsNeedingRender } from '../src/render-need.ts';
 import { hiddenLookIds } from '../src/rating.ts';
 import { normalizePiece, pieceKey, pieceSetError, resolveSuggestionSlots } from '../src/capsule-pieces.ts';
 import { itemCoverOptions, primaryPhotoFirst } from '../src/item-images.ts';
-import { SLOT_CATEGORIES, hasPieces, isBlockedEyewear, isEyewear, resolveRef } from '../src/lib.ts';
+import { SLOT_CATEGORIES, eyewearBlocked, hasPieces, isBlockedEyewear, isEyewear, needGarmentPhotos, openSuggestions, resolveRef, suggestionCover, suggestionJob, suggestionRender } from '../src/lib.ts';
+import { matchesProfileIdentity } from '../src/identity-match.ts';
+import { cleanupUnreferencedSuggestionRenders, suggestionPictures } from './suggestion-lifecycle.ts';
 import { productKey, queueStoreFind } from './shop-search.ts';
-import { quotaKind, type QuotaKind } from './quota.ts';
+import { QUEUE_FULL_PREFIX, quotaKind, type QuotaKind, type StarterBucket } from './quota.ts';
 import { STYLE_CATALOGUE, styleBrief } from '../src/style-catalogue.ts';
 import { tooClose } from '../src/look-memory.ts';
+import { starterActivationPending } from '../src/starter-activation.ts';
 import { allCompositions, compositionSlots, findVariant, rowKey, targetKey, targetLookId, targetOf, uniqueTargets, variantsOf, type TargetIn } from '../src/look-variation.ts';
 import { addVariant, closeLook, exactComposition, lookToVariant, promoteVariant, pruneCovered, reparentVariant, variantToLook } from './variants.ts';
 import { queueDiscover } from './discover.ts';
@@ -24,7 +27,7 @@ import { sameIdentity } from './identity.ts';
 import { addLookPieceToSet, assertFitsCapsule, assertLookFits, placeLook, replaceInSets, requireParentCapsule, setCapsulePieces, stripFromSets } from './capsule-membership.ts';
 import { MAX_WEAR_PHOTOS, newWearId, queueWearReview, reviewPending, wearRender } from './wear-review.ts';
 import { approveIdentityDraft, queueIdentityPrep } from './identity-prep.ts';
-import { approveCapsules, approveSets, queueCapsuleMatch, queueCapsulePlan, type ApprovedSetInput } from './onboarding.ts';
+import { approveBootstrapCapsules, approveCapsules, approveSets, queueCapsuleBootstrap, queueCapsuleMatch, queueCapsulePlan, type ApprovedSetInput, type BootstrapApproval } from './onboarding.ts';
 import { cleanFit, fitPhotoPath, queueFitAnalysis, suggestFitFromMeasurements } from './fit.ts';
 
 type Body = Record<string, unknown>;
@@ -38,7 +41,38 @@ export interface Ctx {
   admit?: (kind: QuotaKind, n?: number) => void;
   /** Accounts mode, the owner excepted: photo size, photo count and folder size (413). */
   limits?: StorageLimits;
+  /** Accounts mode: starter work beyond its free-setup bucket, or after the setup on `free`, asks for Capsula Pro (402). */
+  admitStarter?: (bucket: StarterBucket, n?: number) => void;
+  /** Records starter work once it is queued (only while the free setup runs). */
+  spendStarter?: (bucket: StarterBucket, n?: number) => void;
+  /** A photo upload: 402 after the free setup; `starter` (a wardrobe photo) uses one of the setup's photos. */
+  admitUpload?: (starter: boolean, n?: number) => void;
+  /** «Перерендер» of a piece that already has a picture (402 / 429). */
+  admitRerender?: () => void;
+  /** The person finished the setup: a `free` account moves to the paywall. */
+  completeOnboarding?: () => void;
+  /** Accounts mode: 402 for a `free` account whose free setup is over (no other check). */
+  paywall?: () => void;
+  /** Try-ons waiting for a garment picture start again when it arrives, even where try-ons start by hand. */
+  resumeTryOns?: () => boolean;
 }
+
+/** Waiting try-ons resume when their picture arrives: where try-ons start by themselves, or while the account may generate. */
+const resumeOk = (ctx: Ctx) => ctx.autoTryOn !== false || Boolean(ctx.resumeTryOns?.());
+
+/**
+ * Inside a write, under the tenant's lock: the try-ons it has queued since `before` (less the waiting ones it
+ * replaced) fit the free setup's bucket, else the whole write is refused with 402. The account's write counts them.
+ */
+function admitNewTryons(ctx: Ctx, db: DB, before: Map<string, JobState>) {
+  if (!ctx.admitStarter) return;
+  const tryon = (j: Pick<Job, 'kind'>) => (j.kind ?? 'tryon') === 'tryon';
+  const live = new Set(db.jobs.map((j) => j.id));
+  const fresh = db.jobs.filter((j) => tryon(j) && !before.has(j.id) && (j.state === 'queued' || j.state === 'needs_data')).length;
+  const replaced = [...before].filter(([id, state]) => !live.has(id) && (state === 'queued' || state === 'needs_data')).length;
+  if (fresh - replaced > 0) ctx.admitStarter('starterTryon', fresh - replaced);
+}
+const jobStates = (db: DB) => new Map(db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon').map((j) => [j.id, j.state] as const));
 
 /** Jobs a write returned that the allowances let through (accounts drop the rest inside the write). */
 const kept = (ctx: Ctx, ids: string[]) => {
@@ -82,24 +116,7 @@ function setLookSlots(look: Pick<Look, 'slots' | 'version' | 'versions'>, slots:
   return true;
 }
 
-/**
- * The pictures a planned purchase can be rendered from, best first: its concept packshot, the chosen shop photo,
- * then the best-scored shop photos (at most 4, each once). An unreadable first picture falls back to the next.
- */
-export function needGarmentPhotos(db: DB, need: Need): Photo[] {
-  const usable = (id?: string) => {
-    const p = id ? db.photos.find((x) => x.id === id) : undefined;
-    return p && !p.archivedAt && !p.inspiration && !p.referenceRole && p.kind !== 'worn' && p.kind !== 'label' && p.kind !== 'base' ? p : undefined;
-  };
-  const shopPhoto = (p?: Photo) => (p && (p.kind === 'product' || (p.source === 'upload' && (p.kind === 'item' || p.kind === 'detail'))) ? p : undefined);
-  const shop = db.products
-    .filter((p) => p.needId === need.id && p.photoId)
-    .sort((a, b) => Number(b.status === 'chosen') - Number(a.status === 'chosen') || (b.matchScore ?? -1) - (a.matchScore ?? -1))
-    .map((p) => shopPhoto(usable(p.photoId)));
-  const out: Photo[] = [];
-  for (const p of [usable(need.conceptPhotoId), ...shop]) if (p && !out.some((x) => x.path === p.path)) out.push(p);
-  return out.slice(0, 4);
-}
+export { needGarmentPhotos };
 
 /** Freezes the exact selection, photos and texts at queue time. */
 export function snapshotSlots(db: DB, slots: Slots): SnapshotSlot[] {
@@ -134,12 +151,18 @@ export function snapshotSlots(db: DB, slots: Slots): SnapshotSlot[] {
   return out;
 }
 
-/** A try-on of a look's own composition, or of `variant` (one of its variants). */
-export function createJob(db: DB, look: Look, basePhotoIds: string[], instructions: string, retryOf?: string, frozen?: Job['snapshot'], variant?: LookVariant): Job {
-  const comp = variant ?? look;
+/** The person a try-on shows: the pinned identity, else the chosen base photos that are not archived. */
+function personRefs(db: DB, basePhotoIds: string[]) {
   const identity = db.profile.identity;
   const selectedIds = identity ? [identity.sourcePhotoId] : basePhotoIds.filter((id) => !db.photos.find((p) => p.id === id)?.archivedAt);
   const basePaths = identity ? [identity.face.path, identity.body.path, ...(identity.hair ? [identity.hair.crop.path] : [])] : selectedIds.map((id) => findOr404(db.photos, id, 'Базове фото').path);
+  return { identity, selectedIds, basePaths };
+}
+
+/** A try-on of a look's own composition, or of `variant` (one of its variants). */
+export function createJob(db: DB, look: Look, basePhotoIds: string[], instructions: string, retryOf?: string, frozen?: Job['snapshot'], variant?: LookVariant): Job {
+  const comp = variant ?? look;
+  const { identity, selectedIds, basePaths } = personRefs(db, basePhotoIds);
   const snapshot = structuredClone(frozen ?? { lookName: comp.name, slots: snapshotSlots(db, comp.slots), basePhotoIds: selectedIds, basePhotoPaths: basePaths, identity });
   if (snapshot.identity?.noGlasses) snapshot.slots = snapshot.slots.filter((slot) => !isEyewear(slot.title));
   const job: Job = { id: newId('J'), lookId: look.id, ...(variant ? { variantId: variant.id } : {}), lookVersion: frozen ? (db.jobs.find((j) => j.id === retryOf)?.lookVersion ?? comp.version) : comp.version, snapshot, instructions, state: 'queued', origin: 'site', retryOf, createdAt: now() };
@@ -158,6 +181,99 @@ export function createJob(db: DB, look: Look, basePhotoIds: string[], instructio
   }
   db.jobs.push(job);
   return job;
+}
+
+/**
+ * The frozen selection of a proposal's first look (one cover per card), or why it cannot be tried on yet:
+ * every piece needs a garment picture, and a piece to buy needs an open purchase that has one.
+ */
+export function suggestionSlots(db: DB, s: Suggestion): SnapshotSlot[] | string {
+  const cover = suggestionCover(db, s);
+  if (cover.missing.length) return `Потрібні окремі фото речей: ${cover.missing.join(', ')}.`;
+  if (cover.empty) return 'В образі немає жодної речі — додай верх, низ чи взуття.';
+  let slots: SnapshotSlot[];
+  try {
+    slots = snapshotSlots(db, cover.slots);
+  } catch {
+    return 'В образі немає жодної речі — додай верх, низ чи взуття.';
+  }
+  if (db.profile.identity?.noGlasses) slots = slots.filter((slot) => !isEyewear(slot.title));
+  const bare = slots.filter((slot) => !slot.photoPaths.length && !slot.originalPhotoPaths?.length);
+  if (bare.length) return `Потрібні окремі фото речей: ${[...new Set(bare.map((slot) => slot.title))].join(', ')}.`;
+  return slots.length ? slots : 'В образі немає жодної речі — додай верх, низ чи взуття.';
+}
+
+/** A try-on of a proposal's first look, frozen like any try-on; it never names a look until the proposal is added. */
+export function createSuggestionTryonJob(db: DB, s: Suggestion, frozen?: SnapshotSlot[]): Job {
+  const slots = frozen ?? suggestionSlots(db, s);
+  if (typeof slots === 'string') throw new HttpError(409, slots);
+  const { identity, selectedIds, basePaths } = personRefs(db, db.profile.basePhotoIds);
+  const job: Job = { id: newId('J'), suggestionId: s.id, lookVersion: 0, snapshot: structuredClone({ lookName: s.looks[0]?.name ?? s.name, slots, basePhotoIds: selectedIds, basePhotoPaths: basePaths, identity }), instructions: '', state: 'queued', origin: 'site', createdAt: now() };
+  if (identity?.disabledReason) {
+    job.state = 'needs_data';
+    job.stateNote = identity.disabledReason;
+  } else if (!selectedIds.length) {
+    job.state = 'needs_data';
+    job.stateNote = 'Немає базового фото. Додай 2–3 фото спереду в «Мій профіль» або вибери фото в Примірці.';
+  }
+  db.jobs.push(job);
+  return job;
+}
+
+const suggestionTryons = (db: DB, id: string) => db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && j.suggestionId === id);
+
+/** What may be tried again: `retryErrors` a failed or waiting attempt, `retryWaiting` only one that waited (e.g. for a picture). */
+type RetryOpts = { retryErrors?: boolean; retryWaiting?: boolean };
+
+/**
+ * Open proposals whose first look has no try-on and none on the way, with their frozen selection. Proposals that
+ * cannot be tried on yet are skipped quietly; a failed or waiting attempt is retried only when asked.
+ */
+export function suggestionsToRender(db: DB, ids?: string[], opts: RetryOpts = {}): { s: Suggestion; slots: SnapshotSlot[] }[] {
+  if (rendersPaused(db)) return [];
+  const wanted = ids && new Set(ids);
+  const out: { s: Suggestion; slots: SnapshotSlot[] }[] = [];
+  for (const s of openSuggestions(db)) {
+    if ((wanted && !wanted.has(s.id)) || suggestionRender(db, s)) continue;
+    const jobs = suggestionTryons(db, s.id);
+    if (jobs.some((j) => j.state === 'queued' || j.state === 'running')) continue;
+    const latest = jobs.at(-1);
+    if (latest && ((latest.state === 'error' && !opts.retryErrors) || (latest.state === 'needs_data' && !opts.retryErrors && !opts.retryWaiting))) continue;
+    const slots = suggestionSlots(db, s);
+    if (typeof slots !== 'string') out.push({ s, slots });
+  }
+  return out;
+}
+
+/** Queues the cover try-on of every open proposal that can be tried on (unless try-ons start by hand or cannot run). */
+export function queueSuggestionRenders(db: DB, autoTryOn?: boolean, ids?: string[], opts: RetryOpts = {}): Job[] {
+  if (autoTryOn === false) return [];
+  return suggestionsToRender(db, ids, opts).map(({ s, slots }) => createSuggestionTryonJob(db, s, slots));
+}
+
+/**
+ * A garment picture arrived (a packshot, a shop photo, a real photo): open proposals that can now be tried on get
+ * their cover, and those that use `ref` and waited for a picture try again. Returns the queued try-ons.
+ */
+export function wakeSuggestionRenders(db: DB, autoTryOn: boolean | undefined, ...refs: SlotRef[]): Job[] {
+  if (autoTryOn === false) return [];
+  const fresh = queueSuggestionRenders(db, autoTryOn);
+  const uses = (slots: Slots) => Object.values(slots).some((list) => list.some((r) => refs.some((x) => x.kind === r.kind && x.id === r.id)));
+  const waiting = refs.length ? openSuggestions(db).filter((s) => uses(suggestionCover(db, s).slots)).map((s) => s.id) : [];
+  const again = waiting.length ? queueSuggestionRenders(db, autoTryOn, waiting, { retryWaiting: true }) : [];
+  return [...fresh, ...again].filter((j) => j.state === 'queued');
+}
+
+/** Try-ons of these proposals go (`onlyPending`: only those not started or waiting); a running one finishes on its own. */
+export function dropSuggestionJobs(db: DB, ids: Iterable<string>, onlyPending = false) {
+  const gone = new Set(ids);
+  return dropJobs(db, (j) => Boolean(j.suggestionId && gone.has(j.suggestionId)) && (!onlyPending || j.state === 'queued' || j.state === 'needs_data'));
+}
+
+/** Try-ons of proposals a new advisor answer or search replaced: no job may name a proposal that is gone. */
+export function dropOrphanSuggestionJobs(db: DB) {
+  const live = new Set((db.suggestions ?? []).map((s) => s.id));
+  return dropJobs(db, (j) => Boolean(j.suggestionId && !live.has(j.suggestionId)));
 }
 
 const ITEM_SLOT: Record<Item['category'], SlotKey> = { outerwear: 'layer', knitwear: 'top', shirts: 'top', tees: 'top', dresses: 'top', trousers: 'bottom', shorts: 'bottom', skirts: 'bottom', shoes: 'shoes', accessories: 'accessories' };
@@ -241,13 +357,21 @@ export function settleChangedCompositions(db: DB, targets: TargetIn[], autoTryOn
 
 /** A piece got its picture (a concept packshot, a real photo): try-ons of the current version waiting for it start again — looks and variants alike. */
 export function resumeWaitingTryonsForRef(db: DB, kind: SlotRef['kind'], id: string, autoTryOn?: boolean): Job[] {
+  return resumeWaitingTryons(db, autoTryOn, (slots) => Object.values(slots).some((refs) => refs.some((r) => r.kind === kind && r.id === id)));
+}
+
+/** Capacity opened in the try-on queue: wake any try-on that stayed in `needs_data` only because the queue was full. */
+export function resumeQueueDeferredTryons(db: DB, autoTryOn?: boolean): Job[] {
+  return resumeWaitingTryons(db, autoTryOn, undefined, (j) => Boolean(j.stateNote?.startsWith(QUEUE_FULL_PREFIX)));
+}
+
+function resumeWaitingTryons(db: DB, autoTryOn?: boolean, match?: (slots: Slots) => boolean, jobFilter?: (j: Job) => boolean): Job[] {
   if (autoTryOn === false || rendersPaused(db)) return [];
-  const uses = (slots: Slots) => Object.values(slots).some((refs) => refs.some((r) => r.kind === kind && r.id === id));
   const tryons = (key: string, version: number) => db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && rowKey(j) === key && j.lookVersion === version);
   const targets = allCompositions(db).filter(({ look, variant, comp }) => {
     const key = rowKey({ lookId: look.id, variantId: variant?.id });
     const jobs = tryons(key, comp.version);
-    return uses(comp.slots) && jobs.some((j) => j.state === 'needs_data') && !jobs.some((j) => j.state === 'queued' || j.state === 'running');
+    return (!match || match(comp.slots)) && jobs.some((j) => j.state === 'needs_data' && (!jobFilter || jobFilter(j))) && !jobs.some((j) => j.state === 'queued' || j.state === 'running');
   });
   if (!targets.length) return [];
   const versions = new Map(targets.map(({ look, variant, comp }) => [rowKey({ lookId: look.id, variantId: variant?.id }), comp.version]));
@@ -255,7 +379,7 @@ export function resumeWaitingTryonsForRef(db: DB, kind: SlotRef['kind'], id: str
   const started = new Set(created.filter((j) => j.state === 'queued').map((j) => rowKey(j)));
   const fresh = new Set(created.map((j) => j.id));
   // The waiting job goes only once a queued replacement exists; a replacement that would still wait is not kept.
-  dropJobs(db, (j) => fresh.has(j.id) ? j.state !== 'queued' : (j.kind ?? 'tryon') === 'tryon' && j.state === 'needs_data' && started.has(rowKey(j)) && j.lookVersion === versions.get(rowKey(j)));
+  dropJobs(db, (j) => fresh.has(j.id) ? j.state !== 'queued' : (j.kind ?? 'tryon') === 'tryon' && j.state === 'needs_data' && (!jobFilter || jobFilter(j)) && started.has(rowKey(j)) && j.lookVersion === versions.get(rowKey(j)));
   return created.filter((j) => j.state === 'queued');
 }
 
@@ -532,6 +656,9 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
   const kind = (intake ? 'item' : (query.get('kind') ?? 'item')) as PhotoKind;
   if (!PHOTO_KINDS.includes(kind) || kind === 'source' || kind === 'packshot') throw new HttpError(400, 'Невідомий тип фото');
   const intent = intake ? parseIntakeIntent(query.get('intent')) : 'auto';
+  // After the free setup a `free` account uploads with Capsula Pro. During it a new wardrobe photo is a starter
+  // photo, counted inside the write after the duplicate check (a repeat never uses one).
+  ctx.paywall?.();
   const sha256 = createHash('sha256').update(buf).digest('hex');
   const key = `${ctx.store.dataDir}:${kind === 'worn'}`;
   const previous = pendingUploads.get(key);
@@ -549,6 +676,7 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
     const known = (db: DB) => bySha(db) ?? (visualId ? visualPool(db, worn).find((p) => p.id === visualId) : undefined);
     const id = newId('P');
     let queued = false;
+    let intakeJobId: string | undefined;
     const apply = (db: DB, saved?: Awaited<ReturnType<typeof saveUpload>>) => {
       let photo = known(db);
       if (!photo) {
@@ -569,7 +697,8 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
         if (attachItemPhoto(item, photo) && !intake && kind === 'item') {
           clearStaleCrop(item, photo);
           queued = queueMissingItemPackshots(db, [itemId]) > 0;
-          queued = resumeWaitingTryonsForRef(db, 'item', itemId, ctx.autoTryOn).length > 0 || queued;
+          queued = resumeWaitingTryonsForRef(db, 'item', itemId, resumeOk(ctx)).length > 0 || queued;
+          queued = wakeSuggestionRenders(db, ctx.autoTryOn, { kind: 'item', id: itemId }).length > 0 || queued;
         }
       }
       const productId = query.get('product');
@@ -579,14 +708,16 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
           product.photoId = photo.id;
           bump(product, undefined);
           // Try-ons waiting for this purchase's picture can start now.
-          queued = resumeWaitingTryonsForRef(db, 'need', product.needId, ctx.autoTryOn).length > 0 || queued;
-          queued = resumeWaitingTryonsForRef(db, 'product', product.id, ctx.autoTryOn).length > 0 || queued;
+          queued = resumeWaitingTryonsForRef(db, 'need', product.needId, resumeOk(ctx)).length > 0 || queued;
+          queued = resumeWaitingTryonsForRef(db, 'product', product.id, resumeOk(ctx)).length > 0 || queued;
+          queued = wakeSuggestionRenders(db, ctx.autoTryOn, { kind: 'need', id: product.needId }, { kind: 'product', id: product.id }).length > 0 || queued;
         }
       }
       if (intake && (query.get('reanalyze') === '1' || !db.jobs.some((j) =>
         j.kind === 'intake' && j.inputPhotoIds?.includes(photo.id) && ['queued', 'running', 'done'].includes(j.state)))) {
         ctx.admit?.('intake');
-        intakeJob(db, photo, intent, str(query.get('note')) ?? '', query.get('batch') === '1');
+        ctx.admitStarter?.('starterPhotos');
+        intakeJobId = intakeJob(db, photo, intent, str(query.get('note')) ?? '', query.get('batch') === '1').id;
         queued = true;
       }
       return photo;
@@ -612,7 +743,9 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
       }
       if (photo.id === id) prewarm(ctx.projectRoot, ctx.store.dataDir, [saved.path]);
     }
-    if (queued && query.get('run') !== '0') ctx.drain();
+    // The last photo of a burst starts the runner even when it queued nothing itself (a repeat of a photo already
+    // recognised): the photos sent before it with run=0 are waiting in the queue.
+    if (query.get('run') !== '0' && (queued || ctx.store.read().jobs.some((j) => j.state === 'queued'))) ctx.drain();
     return photo;
   })();
   pendingUploads.set(key, run);
@@ -637,6 +770,8 @@ function dropJobs(db: DB, pred: (j: Job) => boolean) {
   unpinRenders(db);
   db.jobs = db.jobs.filter((j) => !gone.has(j.id));
   for (const j of db.jobs) if (j.retryOf && gone.has(j.retryOf)) delete j.retryOf;
+  // A proposal's picture goes with its try-on.
+  for (const sg of db.suggestions ?? []) if (sg.render && gone.has(sg.render.jobId)) delete sg.render;
   return gone;
 }
 
@@ -1153,6 +1288,7 @@ on('POST', '/api/looks/:id/rating', async (ctx, [id], b) => {
 
 // ── Advisor (spec 2026-11-18): proposals only — the owner adds or declines ──
 on('POST', '/api/suggestions/:id/accept', async (ctx, [id]) => {
+  let discarded: string[] = [];
   const out = await ctx.store.mutate((db) => {
     const s = findOr404(db.suggestions ?? [], id, 'Пропозиція');
     if (s.status !== 'open') throw new HttpError(409, 'Пропозицію вже розглянуто');
@@ -1161,6 +1297,7 @@ on('POST', '/api/suggestions/:id/accept', async (ctx, [id]) => {
     const capsule = s.kind === 'look' && s.capsuleId ? db.capsules.find((c) => c.id === s.capsuleId) : undefined;
     if (s.looks.some((l) => db.looks.some((x) => compositionSlots(db, x).some((slots) => tooClose(db, resolveSuggestionSlots(db, l.slots, l.buy, capsule), slots))))) throw new HttpError(409, 'Вже є схожий образ');
     const accepted = acceptSuggestion(db, s);
+    discarded = carrySuggestionRender(db, s, accepted.leadTarget);
     // New looks and variants and the capsule's looks a purchase took a place in get their try-ons; new purchases get their picture.
     if (ctx.autoTryOn !== false) queueNewLookRenders(db, [...accepted.lookIds, ...accepted.variants]);
     queueChangedLookRenders(db, accepted.modifiedLookIds, ctx.autoTryOn);
@@ -1168,19 +1305,116 @@ on('POST', '/api/suggestions/:id/accept', async (ctx, [id]) => {
     queueAdvice(db, `Додано пропозицію: ${s.name}`);
     return { href: accepted.href };
   });
+  cleanupUnreferencedSuggestionRenders(ctx.projectRoot, ctx.store.dataDir, ctx.store.read(), discarded);
   ctx.drain();
   return out;
 });
 
-on('POST', '/api/suggestions/:id/reject', (ctx, [id]) =>
-  ctx.store.mutate((db) => {
+on('POST', '/api/suggestions/:id/reject', async (ctx, [id]) => {
+  const pictures: string[] = [];
+  const out = await ctx.store.mutate((db) => {
     const s = findOr404(db.suggestions ?? [], id, 'Пропозиція');
     if (s.status !== 'open') throw new HttpError(409, 'Пропозицію вже розглянуто');
     s.status = 'rejected';
     s.decidedAt = now();
-    return s;
-  }),
-);
+    // A refused proposal keeps no picture; its try-on that has not started goes.
+    if (s.render) pictures.push(s.render.imagePath);
+    delete s.render;
+    dropSuggestionJobs(db, [s.id], true);
+    return { id: s.id, status: s.status };
+  });
+  cleanupUnreferencedSuggestionRenders(ctx.projectRoot, ctx.store.dataDir, ctx.store.read(), pictures);
+  return out;
+});
+
+// ⟳ on a proposal's card: try on its first look before deciding.
+on('POST', '/api/suggestions/:id/render', async (ctx, [id]) => {
+  const job = await ctx.store.mutate((db) => {
+    const s = findOr404(db.suggestions ?? [], id, 'Пропозиція');
+    if (s.status !== 'open') throw new HttpError(409, 'Пропозицію вже розглянуто');
+    // A card that is no longer shown (a piece gone, a look made meanwhile, a hidden capsule) is not tried on.
+    if (!openSuggestions(db).includes(s)) throw new HttpError(409, 'Пропозиція вже неактуальна');
+    // The try-on on the way, or the picture already made, is returned without spending another one.
+    const pending = suggestionJob(db, s.id);
+    if (pending) return pending;
+    const ready = suggestionRender(db, s);
+    const readyJob = ready && db.jobs.find((j) => j.id === ready.jobId);
+    if (readyJob) return readyJob;
+    if (db.profile.identity?.disabledReason) throw new HttpError(409, db.profile.identity.disabledReason);
+    if (rendersPaused(db)) throw new HttpError(409, 'Немає базового фото. Додай 2–3 фото спереду в «Мій профіль» або вибери фото в Примірці.');
+    const slots = suggestionSlots(db, s);
+    if (typeof slots === 'string') throw new HttpError(409, slots);
+    ctx.admit?.('tryon');
+    ctx.admitStarter?.('starterTryon');
+    return createSuggestionTryonJob(db, s, slots);
+  });
+  ctx.drain();
+  return { job: kept(ctx, [job.id]).length ? job : undefined };
+});
+
+/** A frozen selection as `slot:kind:id`; `allowed` strips eyewear the profile currently keeps out. */
+const renderedKeys = (slots: SnapshotSlot[]) => slots.map((x) => `${x.slot}:${x.kind}:${x.id}`).sort();
+function compositionKeys(db: DB, slots: SnapshotSlot[]) {
+  const noEyewear = eyewearBlocked(db) || Boolean(db.profile.identity?.noGlasses);
+  return renderedKeys(slots.filter((x) => !(noEyewear && isEyewear(x.title))));
+}
+
+/**
+ * «Додати» keeps the proposal's try-on: a finished picture becomes the new look's first result (waiting for «Це я?»),
+ * and one still on the way is moved to the new look, so the same picture is not made twice. Either only when it shows
+ * the person the profile shows now and exactly the pieces the new look has (a purchase covered or replaced meanwhile,
+ * or eyewear turned off after rendering with glasses, makes it another look). Anything else of the proposal that has
+ * not started goes. `lead`: where the proposal's first look now lives (absent when it was already there).
+ * Returns the cover pictures nothing kept.
+ */
+function carrySuggestionRender(db: DB, s: Suggestion, lead?: TargetIn): string[] {
+  const target = lead && compositionOf(db, lead);
+  let expected: string[] = [];
+  if (target) {
+    try {
+      expected = compositionKeys(db, snapshotSlots(db, target.comp.slots));
+    } catch {
+      expected = [];
+    }
+  }
+  const fits = (j: Job) => (j.kind ?? 'tryon') === 'tryon' && j.suggestionId === s.id && matchesProfileIdentity(db, j.snapshot)
+    && expected.length > 0 && JSON.stringify(renderedKeys(j.snapshot.slots)) === JSON.stringify(expected);
+  let promoted = false;
+  if (target && expected.length) {
+    const renderJob = s.render && db.jobs.find((j) => j.id === s.render!.jobId && j.state === 'done' && fits(j));
+    const moving = renderJob || suggestionTryons(db, s.id).filter((j) => (j.state === 'running' || j.state === 'queued') && fits(j)).sort((a, b) => Number(b.state === 'running') - Number(a.state === 'running') || b.createdAt.localeCompare(a.createdAt))[0];
+    if (moving) {
+      moving.lookId = target.look.id;
+      if (target.variant) moving.variantId = target.variant.id;
+      else delete moving.variantId;
+      moving.lookVersion = target.comp.version;
+      moving.snapshot.lookName = target.comp.name;
+      delete moving.suggestionId;
+    }
+    if (renderJob && s.render) {
+      const { render } = s;
+      const resultId = newId('R');
+      db.results.push({ id: resultId, jobId: renderJob.id, lookId: target.look.id, ...(target.variant ? { variantId: target.variant.id } : {}), lookVersion: target.comp.version, imagePath: render.imagePath, tool: render.tool, model: render.model, prompt: render.prompt, sources: render.sources, usedItemPhotos: render.usedItemPhotos, notes: render.notes, review: 'pending', favorite: false, createdAt: render.createdAt });
+      renderJob.resultId = resultId;
+      renderJob.stateNote = 'Готово — чекає твоєї перевірки';
+      promoted = true;
+    }
+  }
+  const discarded = s.render && !promoted ? [s.render.imagePath] : [];
+  delete s.render;
+  dropSuggestionJobs(db, [s.id], true);
+  return discarded;
+}
+
+/** The look or variant a target names, with the composition its try-on shows. */
+function compositionOf(db: DB, t: TargetIn) {
+  const look = db.looks.find((l) => l.id === targetLookId(t));
+  if (!look) return undefined;
+  const variantId = typeof t === 'string' ? undefined : t.variantId;
+  const variant = variantId ? variantsOf(db, look.id).find((v) => v.id === variantId) : undefined;
+  if (variantId && !variant) return undefined;
+  return { look, variant, comp: variant ?? look };
+}
 
 // «Порада: X → Y» on a look: «Так» swaps the piece, «Ні» never offers that swap again.
 on('POST', '/api/looks/:id/advice', async (ctx, [id], b) => {
@@ -1509,6 +1743,7 @@ on('DELETE', '/api/wears/:id', (ctx, [id]) =>
 
 // ── Try-on queue ───────────────────────────────────────────────────────────
 on('POST', '/api/jobs', async (ctx, _p, b) => {
+  let created: Job | undefined;
   const job = await ctx.store.mutate((db) => {
     const look = findOr404(db.looks, str(b.lookId) ?? '', 'Образ');
     const variantId = str(b.variantId, 80) || undefined;
@@ -1518,20 +1753,22 @@ on('POST', '/api/jobs', async (ctx, _p, b) => {
     const pending = db.jobs.find((j) => (j.kind ?? 'tryon') === 'tryon' && rowKey(j) === key && j.lookVersion === comp.version && (j.state === 'queued' || j.state === 'running'));
     if (pending) return pending;
     ctx.admit?.('tryon');
+    ctx.admitStarter?.('starterTryon');
     const base = Array.isArray(b.basePhotoIds) ? (b.basePhotoIds as string[]) : db.profile.basePhotoIds;
-    return createJob(db, look, base, str(b.instructions) ?? '', undefined, undefined, variant);
+    created = createJob(db, look, base, str(b.instructions) ?? '', undefined, undefined, variant);
+    return created;
   });
   if (b.run) ctx.drain();
   return job;
 });
 
 on('POST', '/api/jobs/:id/retry', async (ctx, [id], b) => {
-  const earlier = ctx.store.read().jobs.find((j) => j.id === id);
-  if (earlier) ctx.admit?.(quotaKind(earlier));
   const job = await ctx.store.mutate((db) => {
     const prev = findOr404(db.jobs, id, 'Завдання');
     if (prev.state === 'queued' || prev.state === 'running') throw new HttpError(409, 'Завдання ще виконується');
     if (prev.kind === 'intake' || prev.kind === 'analyze') {
+      ctx.admit?.(quotaKind(prev));
+      if (prev.kind === 'intake') ctx.admitStarter?.('starterPhotos');
       const j: Job = { id: newId('J'), kind: prev.kind, inputPhotoIds: prev.inputPhotoIds, lookVersion: 0, snapshot: prev.snapshot, instructions: [prev.instructions, str(b.instructions)].filter(Boolean).join('\n'), state: 'queued', origin: 'site', retryOf: prev.id, createdAt: now() };
       db.jobs.push(j);
       return j;
@@ -1539,36 +1776,95 @@ on('POST', '/api/jobs/:id/retry', async (ctx, [id], b) => {
     if (prev.kind === 'wearreview') {
       const wear = findOr404(db.wears ?? [], prev.wearId ?? '', 'Образ у житті');
       if (reviewPending(db, wear.id)) throw new HttpError(409, 'Завдання ще виконується');
+      ctx.admit?.(quotaKind(prev));
       return queueWearReview(db, wear);
     }
-    if (prev.kind === 'packshot') return packshotJob(db, { itemId: prev.itemId, needId: prev.needId }, [prev.instructions, str(b.instructions)].filter(Boolean).join('\n'), prev.id, prev.snapshot);
+    if (prev.kind === 'packshot') {
+      ctx.admit?.(quotaKind(prev));
+      // A piece that already has a picture: another one is a picture redo of the free setup.
+      if (prev.itemId && db.items.find((i) => i.id === prev.itemId)?.packshotId) ctx.admitStarter?.('triageRerender');
+      return packshotJob(db, { itemId: prev.itemId, needId: prev.needId }, [prev.instructions, str(b.instructions)].filter(Boolean).join('\n'), prev.id, prev.snapshot);
+    }
+    if (prev.suggestionId) {
+      // A proposal's cover is tried again from its current pieces, while the card is still shown.
+      const s = (db.suggestions ?? []).find((x) => x.id === prev.suggestionId);
+      if (!s || s.status !== 'open' || !openSuggestions(db).includes(s)) throw new HttpError(409, 'Пропозицію вже закрито');
+      const pending = suggestionJob(db, s.id);
+      if (pending) return pending;
+      if (db.profile.identity?.disabledReason) throw new HttpError(409, db.profile.identity.disabledReason);
+      if (rendersPaused(db)) throw new HttpError(409, 'Немає базового фото. Додай 2–3 фото спереду в «Мій профіль» або вибери фото в Примірці.');
+      const slots = suggestionSlots(db, s);
+      if (typeof slots === 'string') throw new HttpError(409, slots);
+      ctx.admit?.('tryon');
+      ctx.admitStarter?.('starterTryon');
+      const job = createSuggestionTryonJob(db, s, slots);
+      job.retryOf = prev.id;
+      job.instructions = str(b.instructions) ?? '';
+      return job;
+    }
     const look = findOr404(db.looks, prev.lookId ?? '', 'Образ');
     const variant = prev.variantId ? findOr404(variantsOf(db, look.id), prev.variantId, 'Варіант') : undefined;
     const extra = str(b.instructions);
     const instructions = [prev.instructions, extra].filter(Boolean).join('\n');
+    ctx.admit?.(quotaKind(prev));
+    ctx.admitStarter?.('starterTryon');
     return createJob(db, look, prev.snapshot.basePhotoIds, instructions, prev.id, prev.origin === 'import' ? undefined : prev.snapshot, variant);
   });
   if (b.run) ctx.drain();
   return job;
 });
 
+/**
+ * Catalogue pictures of pieces and purchases. `force` («Перерендер» in setup and on the item) makes a new picture of
+ * a piece that already has one, with the person's note; the new picture replaces the old one when it is ready and
+ * the real photos stay as they are.
+ */
 on('POST', '/api/packshots', async (ctx, _p, b) => {
-  ctx.admit?.('packshot');
+  const force = b.force === true;
+  const requested = Array.isArray(b.itemIds) ? (b.itemIds as unknown[]).filter((x): x is string => typeof x === 'string') : [];
+  if (force && requested.length !== 1) throw new HttpError(400, 'Перерендер — по одній речі');
+  // Completed free accounts stay gated on any packshot request.
+  ctx.paywall?.();
   const out = await ctx.store.mutate((db) => {
     const pending = new Set(db.jobs.filter((j) => j.kind === 'packshot' && (j.state === 'queued' || j.state === 'running')).map((j) => j.itemId ?? j.needId));
-    const itemIds = b.all ? db.items.filter((i) => i.status !== 'inactive' && !i.packshotId).map((i) => i.id) : Array.isArray(b.itemIds) ? (b.itemIds as string[]) : [];
+    const itemIds = b.all ? db.items.filter((i) => i.status !== 'inactive' && !i.packshotId).map((i) => i.id) : requested;
     const needIds = b.allNeeds ? db.needs.filter((n) => n.status === 'open' && !n.conceptPhotoId).map((n) => n.id) : Array.isArray(b.needIds) ? (b.needIds as string[]) : [];
+    const newItemIds = itemIds.filter((id) => !pending.has(id));
+    const newNeedIds = needIds.filter((id) => !pending.has(id));
+    const hasQueued = itemIds.some((id) => db.jobs.some((j) => j.kind === 'packshot' && j.itemId === id && j.state === 'queued'))
+      || needIds.some((id) => db.jobs.some((j) => j.kind === 'packshot' && j.needId === id && j.state === 'queued'));
+    // Admit under the lock BEFORE source validation when creating new work (or when nothing is already queued);
+    // a repeat of an already-held redraw skips admission so it drains the job that was already paid for.
+    const toCreate = newItemIds.length + newNeedIds.length;
+    if (toCreate) {
+      const redos = newItemIds.filter((id) => Boolean(db.items.find((i) => i.id === id)?.packshotId)).length;
+      if (redos) {
+        ctx.admitRerender?.();
+        ctx.admitStarter?.('triageRerender', redos);
+      }
+      ctx.admit?.('packshot', toCreate);
+    } else if (!hasQueued) {
+      ctx.admit?.('packshot');
+    }
     const jobs: Job[] = [];
-    for (const id of itemIds) if (!pending.has(id)) jobs.push(packshotJob(db, { itemId: id }, str(b.instructions)));
-    for (const id of needIds) if (!pending.has(id)) jobs.push(packshotJob(db, { needId: id }, str(b.instructions)));
-    return { created: jobs.length, jobIds: jobs.map((j) => j.id) };
+    for (const id of newItemIds) {
+      if (force) {
+        const item = findOr404(db.items, id, 'Річ');
+        if (item.status === 'inactive' || item.mergedInto) throw new HttpError(409, 'Неактуальну річ не перерендерюю');
+        if (!packshotSources(db, item).length) throw new HttpError(409, 'Немає власного фото цієї речі для нового фото');
+      }
+      jobs.push(packshotJob(db, { itemId: id }, str(b.instructions, 400)));
+    }
+    for (const id of newNeedIds) jobs.push(packshotJob(db, { needId: id }, str(b.instructions)));
+    return { created: jobs.length, jobIds: jobs.map((j) => j.id), hasQueued };
   });
   if (ctx.admit) {
     out.jobIds = kept(ctx, out.jobIds);
     out.created = out.jobIds.length;
   }
-  if (b.run) ctx.drain();
-  return out;
+  // A queued picture (new or already held) starts at once unless the caller holds the queue (`run: false`).
+  if (b.run !== false && (out.jobIds.length || out.hasQueued)) ctx.drain();
+  return { created: out.created, jobIds: out.jobIds };
 });
 
 on('POST', '/api/analyze', async (ctx, _p, b) => {
@@ -1594,7 +1890,13 @@ export const queueMissingRenders = (db: DB, lookIds?: string[]) => renderLooks(d
 
 on('POST', '/api/renders/missing', async (ctx) => {
   ctx.admit?.('tryon');
-  const jobs = await ctx.store.mutate((db) => queueMissingRenders(db));
+  // Asked by hand: open proposals get their cover too (where try-ons start by themselves), and a failed one is tried again.
+  const jobs = await ctx.store.mutate((db) => {
+    const before = jobStates(db);
+    const out = [...queueMissingRenders(db), ...queueSuggestionRenders(db, ctx.autoTryOn, undefined, { retryErrors: true }).filter((j) => j.state === 'queued')];
+    admitNewTryons(ctx, db, before);
+    return out;
+  });
   ctx.drain();
   return { queued: kept(ctx, jobs.map((j) => j.id)).length };
 });
@@ -1628,6 +1930,9 @@ on('POST', '/api/results/:id/review', async (ctx, [id], b) => {
     let retry: Job | undefined;
     // A rejected face is not re-run with the same references (owner rule); a new picture is the owner's call.
     if (r.review === 'rework' && r.reviewReason !== 'face') {
+      // A new attempt is AI work: Capsula Pro after the free setup, one of its six try-ons during it.
+      ctx.paywall?.();
+      ctx.admitStarter?.('starterTryon');
       const prev = findOr404(db.jobs, r.jobId, 'Завдання');
       const look = findOr404(db.looks, prev.lookId ?? '', 'Образ');
       const variant = prev.variantId ? findOr404(variantsOf(db, look.id), prev.variantId, 'Варіант') : undefined;
@@ -1991,7 +2296,10 @@ on('PATCH', '/api/photos/:id', async (ctx, [id], b) => {
       const attached = attachItemPhoto(item, p);
       if (attached) clearStaleCrop(item, p);
       queued = queueMissingItemPackshots(db, [item.id]) > 0;
-      if (attached && p.source !== 'generated') queued = resumeWaitingTryonsForRef(db, 'item', item.id, ctx.autoTryOn).length > 0 || queued;
+      if (attached && p.source !== 'generated') {
+        queued = resumeWaitingTryonsForRef(db, 'item', item.id, resumeOk(ctx)).length > 0 || queued;
+        queued = wakeSuggestionRenders(db, ctx.autoTryOn, { kind: 'item', id: item.id }).length > 0 || queued;
+      }
     }
     if (b.archived === true) {
       if (isProtectedIdentityPhoto(db, p)) throw new HttpError(409, 'Фото використовується як опора зовнішності');
@@ -2138,6 +2446,7 @@ on('POST', '/api/products/:id/unpurchase', async (ctx, [id]) => {
 // ── Identity setup & step-by-step onboarding (human-in-the-loop) ───────────
 on('POST', '/api/identity/prepare', async (ctx, _p, b) => {
   ctx.admit?.('tryon');
+  ctx.admitStarter?.('identity');
   const job = await ctx.store.mutate((db) =>
     queueIdentityPrep(db, {
       facePhotoId: str(b.facePhotoId) ?? '',
@@ -2147,6 +2456,7 @@ on('POST', '/api/identity/prepare', async (ctx, _p, b) => {
       instructions: str(b.instructions, 400),
     }),
   );
+  if (kept(ctx, [job.id]).length) ctx.spendStarter?.('identity');
   ctx.drain();
   return job;
 });
@@ -2182,6 +2492,8 @@ on('POST', '/api/onboarding/match-capsules', async (ctx, _p, b) => {
 });
 
 on('POST', '/api/onboarding/approve-sets', async (ctx, _p, b) => {
+  // The purchases get pictures (AI work): after the free setup a `free` account needs Capsula Pro.
+  ctx.paywall?.();
   const out = await ctx.store.mutate((db) => {
     const res = approveSets(db, Array.isArray(b.sets) ? (b.sets as ApprovedSetInput[]) : []);
     queueMissingNeedPackshots(db, res.needIds);
@@ -2191,13 +2503,44 @@ on('POST', '/api/onboarding/approve-sets', async (ctx, _p, b) => {
   return out;
 });
 
+// Step 4 (29.11): 2–3 capsules proposed from the person's own confirmed pieces, with an optional short style note.
+on('POST', '/api/onboarding/bootstrap-capsules', async (ctx, _p, b) => {
+  ctx.admit?.('styling');
+  ctx.admitStarter?.('capsuleBootstrap');
+  const job = await ctx.store.mutate((db) => queueCapsuleBootstrap(db, str(b.note, 300)));
+  if (kept(ctx, [job.id]).length) ctx.spendStarter?.('capsuleBootstrap');
+  ctx.drain();
+  return job;
+});
+
+// «Затвердити капсули»: capsules, closed sets and purchases at once; the purchases get pictures and the starter
+// activation (first looks, their try-ons and ratings) starts by itself.
+on('POST', '/api/onboarding/approve-bootstrap', async (ctx, _p, b) => {
+  // The starter activation is AI work: after the free setup a `free` account needs Capsula Pro for it too.
+  ctx.admit?.('styling');
+  const out = await ctx.store.mutate((db) => {
+    const res = approveBootstrapCapsules(db, Array.isArray(b.capsules) ? (b.capsules as BootstrapApproval[]) : []);
+    queueMissingNeedPackshots(db, res.needIds);
+    return { capsuleIds: res.capsuleIds, needIds: res.needIds, needsCreated: res.needsCreated, jobId: res.job.id };
+  });
+  ctx.drain();
+  return out;
+});
+
 on('PATCH', '/api/onboarding', (ctx, _p, b) =>
   ctx.store.mutate((db) => {
     db.onboarding ??= {};
-    if (typeof b.step === 'number' && [1, 2, 3, 4, 5].includes(b.step)) db.onboarding.step = b.step as 1 | 2 | 3 | 4 | 5;
-    if (b.complete === true) db.onboarding.completedAt = now();
+    // Four steps since 29.11; a step 5 from the older five-step setup is its last step.
+    if (typeof b.step === 'number' && [1, 2, 3, 4, 5].includes(b.step)) db.onboarding.step = Math.min(b.step, 4) as 1 | 2 | 3 | 4;
+    // The starter activation finishes first: its try-ons belong to the free setup.
+    if (b.complete === true && !db.onboarding.completedAt && starterActivationPending(db)) throw new HttpError(409, 'Перші образи ще готуються — зачекай');
+    if (b.complete === true) db.onboarding.completedAt ??= now();
     if (b.complete === false) delete db.onboarding.completedAt;
     return db.onboarding;
+  }).then((out) => {
+    // A `free` account's free setup ends here: new uploads and AI work ask for Capsula Pro from now on.
+    if (b.complete === true) ctx.completeOnboarding?.();
+    return out;
   }),
 );
 
@@ -2253,13 +2596,17 @@ on('DELETE', '/api/needs/:id', async (ctx, [id]) => {
   ctx.drain();
 });
 
-on('DELETE', '/api/jobs/:id', (ctx, [id]) =>
-  ctx.store.mutate((db) => {
+on('DELETE', '/api/jobs/:id', async (ctx, [id]) => {
+  let pictures: string[] = [];
+  await ctx.store.mutate((db) => {
     const j = findOr404(db.jobs, id, 'Завдання');
     if (j.state === 'running') throw new HttpError(409, 'Завдання виконується');
+    pictures = suggestionPictures(db);
     dropJobs(db, (x) => x.id === id);
-  }),
-);
+  });
+  // A proposal's picture goes with its try-on, unless a look's result still shows it.
+  cleanupUnreferencedSuggestionRenders(ctx.projectRoot, ctx.store.dataDir, ctx.store.read(), pictures);
+});
 
 export function decodeParam(raw: string): string {
   try {

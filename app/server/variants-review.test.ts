@@ -812,3 +812,30 @@ test('P3 hidden: a variant of a disliked look detaches as a disliked look, even 
   const detachedVisible = variantToLook(visible, visible.variants[0]);
   assert.equal(detachedVisible.disliked, undefined);
 });
+
+// ── Review 7 (29.11): a dress look's shoe and bag swap is one core piece apart ──
+test('review 7: a dress look with other shoes and another bag is a variant, not a new look', async (t) => {
+  const { tooClose } = await import('../src/look-memory.ts');
+  const seed = () => {
+    const db = fixture();
+    const base = db.items[0];
+    db.items.push({ ...base, id: 'D1', category: 'dresses', title: 'D1' }, { ...base, id: 'A2', category: 'accessories', title: 'A2' });
+    const dress = slotsOf({ top: [ref('D1')], shoes: [ref('S1')], accessories: [ref('A1')] });
+    db.looks.push(look('L-D', dress));
+    db.capsules[0].lookIds.push('L-D');
+    return db;
+  };
+  const { dir, store, call } = setup(seed);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const swapped = slotsOf({ top: [ref('D1')], shoes: [ref('S2')], accessories: [ref('A2')] });
+  const db = store.read();
+  assert.equal(tooClose(db, db.looks.find((l) => l.id === 'L-D')!.slots, swapped), true, 'accessories never count; only the shoes differ among the core pieces');
+  // Before the fix the variant was refused as «more than one piece» from its dress look.
+  const reply = await call('POST', '/api/looks/L-D/variants', { name: 'Evening', slots: swapped });
+  assert.equal(reply.lookId, 'L-D');
+  assert.ok(reply.variant, 'saved as the dress look\'s variant');
+  const after = store.read();
+  assert.deepEqual(variantsOf(after, 'L-D').map((v) => v.name), ['Evening']);
+  assert.equal(after.looks.length, db.looks.length, 'no new look');
+  assert.equal(validateDb(after), null);
+});

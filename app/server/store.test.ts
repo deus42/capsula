@@ -35,7 +35,7 @@ import { SHOP_SEARCH_SCHEMA, pageImage } from './shop-search.ts';
 import { Readable } from 'node:stream';
 import { fetchProductImage, normalizeProductImage, pinnedLookup, privateAddress, publicAddress, publicGet, type PublicResponse } from './shop-search.ts';
 import { sameVisualPhoto, saveUpload } from './media.ts';
-import { finishIntakeBurst, fullerSnapshot, slotPhotoPaths } from './runner.ts';
+import { finishIntakeBurst, fullerSnapshot } from './runner.ts';
 import { keepItem, replacementHeld } from './advisor.ts';
 import { coverNeed, deleteCapsule, needGarmentPhotos, uncoverNeed } from './routes.ts';
 import { applyFitAnalysis, fitPhotoPath, queueFitAnalysis } from './fit.ts';
@@ -626,6 +626,8 @@ test('runner processes packshot and try-on jobs in parallel without chat (A13)',
   const crop = sourceCropFixture(dir);
   await store.mutate((db) => {
     db.items[0].tryonReference = crop;
+    // The site always tries on with the profile's base photos.
+    db.profile.basePhotoIds = ['P-1'];
     const look = db.looks[0];
     look.slots.top = [];
     look.versions[0].slots = look.slots;
@@ -1844,12 +1846,16 @@ test('the runner applies a recommendation match from intake and names it in the 
 
 test('a try-on waiting on a pause blocks duplicates only while the pause holds', () => {
   const db = fixture();
-  db.jobs.push({ id: 'J-wait', lookId: 'L-1', lookVersion: 1, snapshot: { lookName: 'Look', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'needs_data', origin: 'site', createdAt: at });
+  db.jobs.push({ id: 'J-wait', lookId: 'L-1', lookVersion: 1, snapshot: { lookName: 'Look', slots: [], basePhotoIds: ['P-1'], basePhotoPaths: [] }, instructions: '', state: 'needs_data', origin: 'site', createdAt: at });
   assert.deepEqual(looksNeedingRender(db).map((l) => l.id), [], 'still paused (no base photo): the waiting job stands');
   db.profile.basePhotoIds = ['P-1'];
   assert.deepEqual(looksNeedingRender(db).map((l) => l.id), ['L-1'], 'pause lifted: the look needs a fresh try-on');
   db.results.push({ id: 'R-1', jobId: 'J-wait', lookId: 'L-1', lookVersion: 1, imagePath: 'renders/r.png', tool: '', model: '', prompt: '', sources: [], usedItemPhotos: false, review: 'pending', favorite: false, createdAt: at });
   assert.deepEqual(looksNeedingRender(db).map((l) => l.id), [], 'a render of the current composition is enough');
+  db.profile.basePhotoIds = ['P-2'];
+  assert.deepEqual(looksNeedingRender(db).map((l) => l.id), ['L-1'], 'a picture of base photos the profile no longer uses does not count');
+  db.results[0].review = 'accepted';
+  assert.deepEqual(looksNeedingRender(db).map((l) => l.id), [], 'one the person accepted stays theirs');
 });
 
 test('piece edits automatically request a try-on of the latest composition', async () => {
@@ -2871,6 +2877,8 @@ test('creating a look wakes the queue only when its try-on survives quota trimmi
   const usage = createUsage(path.join(dir, 'usage.sqlite'));
   try {
     const quota = accountQuota(quotaConfigFromEnv({ QUOTA_TRYON_QUEUE: '1' }), usage, 'test-account', false);
+    // Monthly allowances (a `pro` account): a new account's free setup holds up to six try-ons in the queue.
+    usage.setPlan('test-account', 'pro');
     let drains = 0;
     const ctx = { store: meteredStore(store, quota), projectRoot: dir, admit: () => {}, drain: () => void drains++ };
     await store.mutate((db) => {
@@ -3333,6 +3341,7 @@ test('garment cards create missing sheet folder, crops cap resolution, and try-o
   const crop = sourceCropFixture(dir);
   await store.mutate((db) => {
     db.items[0].tryonReference = crop;
+    db.profile.basePhotoIds = ['P-1'];
     db.looks[0].slots.top = [];
     db.looks[0].versions[0].slots = db.looks[0].slots;
   });
@@ -4225,7 +4234,7 @@ test('try-ons: a shop photo upload wakes a waiting look; a need offers fallback 
   await store.mutate((d) => void assert.equal(resumeWaitingTryonsForRef(d, 'need', 'N-1').length, 0));
   assert.deepEqual(store.read().jobs.filter((j) => j.lookId === 'L-1').map((j) => j.id), [waiting.id]);
   // The fresh-snapshot check of a running attempt sees only growth.
-  const started = slotPhotoPaths(waiting.snapshot.slots);
+  const started = waiting.snapshot.slots;
   assert.equal(fullerSnapshot(store.read(), waiting, started), null);
 
   let drained = 0;
@@ -4238,7 +4247,7 @@ test('try-ons: a shop photo upload wakes a waiting look; a need offers fallback 
   assert.ok(drained > 0);
   const fuller = fullerSnapshot(db, { ...waiting, lookVersion: db.looks[0].version }, started);
   assert.deepEqual(fuller?.find((s) => s.kind === 'need')?.originalPhotoPaths, [shopPhoto.path], 'a running attempt would start again with the new picture');
-  assert.equal(fullerSnapshot(db, { ...waiting, lookVersion: db.looks[0].version }, slotPhotoPaths(fuller!)), null, 'and only once');
+  assert.equal(fullerSnapshot(db, { ...waiting, lookVersion: db.looks[0].version }, fuller!), null, 'and only once');
   assert.equal(validateDb(db), null);
   void call;
 });

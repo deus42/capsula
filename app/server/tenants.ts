@@ -9,7 +9,7 @@ import { HttpError, createStore, now, type Store } from './store.ts';
 import { createRunner, type Limiter } from './runner.ts';
 import type { OpenAIEngine } from './openai-engine.ts';
 import { ACCOUNT_LIMITS } from './media.ts';
-import { accountQuota, meteredStore, type AccountQuota, type QuotaConfig, type QuotaKind, type Usage } from './quota.ts';
+import { accountQuota, grandfatherExistingAccounts, meteredStore, paywallError, type AccountQuota, type QuotaConfig, type QuotaKind, type StarterBucket, type Usage } from './quota.ts';
 import type { Ctx } from './routes.ts';
 
 export type Runner = ReturnType<typeof createRunner>;
@@ -66,6 +66,8 @@ const SAFE_ID = /^[A-Za-z0-9_-]{6,64}$/;
 /** `aiOwnerOnly`: AI runs on the owner's own subscription, so only the owner and their test accounts may queue or start AI work. */
 export function createTenants(opts: { projectRoot: string; dataDir: string; seed: () => DB; limiter?: Limiter; codexBin?: string; engine?: OpenAIEngine; quota?: { cfg: QuotaConfig; usage: Usage }; aiOwnerOnly?: boolean }) {
   const cache = new Map<string, Tenant>();
+  // Once, before any request: wardrobes in use before plans existed keep their monthly allowances.
+  if (opts.quota) grandfatherExistingAccounts(opts.dataDir, opts.quota.usage);
 
   function open(id: string, root: string, dataDir: string, seed: () => DB, account?: { owner: boolean; test?: boolean }): Tenant {
     const raw = createStore(dataDir, seed);
@@ -75,12 +77,27 @@ export function createTenants(opts: { projectRoot: string; dataDir: string; seed
     const noAI = Boolean(opts.aiOwnerOnly && account && !account.owner && !account.test);
     // Invited and test accounts start try-ons explicitly, preserving their monthly allowance.
     const autoTryOn = !account || account.owner;
-    const runner = createRunner(store, root, opts.codexBin, { limiter: opts.limiter, engine, canStart: noAI ? () => false : quota?.canStart, autoTryOn });
+    // The free setup's starter try-ons (accounts mode), read inside the write that queues them; the write counts
+    // them. Without plans the setup queues up to six.
+    const starter = quota ? { tryonsLeft: () => quota.starterTryonsLeft() } : undefined;
+    // Try-ons waiting for a garment picture start again once it arrives: always where try-ons start by themselves,
+    // and for an account while its free setup runs or it is on `pro` (never behind the paywall or without AI).
+    const resumeTryOns = autoTryOn ? () => true : () => Boolean(quota && !noAI && !quota.paywallRequired());
+    const runner = createRunner(store, root, opts.codexBin, { limiter: opts.limiter, engine, canStart: noAI ? () => false : quota?.canStart, autoTryOn, resumeTryOns, starter });
     const admit = noAI
       ? () => { throw new HttpError(403, AI_OWNER_ONLY); }
       : quota ? (kind: QuotaKind, n?: number) => quota.admit(store.read(), kind, n) : undefined;
+    // The free setup and the Capsula Pro paywall (402): only where plans exist and AI may run at all.
+    const plans = quota && !noAI ? {
+      admitStarter: (bucket: StarterBucket, n?: number) => quota.admitOnboarding(undefined, bucket, n),
+      spendStarter: (bucket: StarterBucket, n?: number) => quota.spendOnboarding(bucket, n),
+      admitUpload: (starter: boolean, n?: number) => quota.admitUpload(store.read(), starter, n),
+      admitRerender: () => quota.admitRerender(store.read()),
+      completeOnboarding: () => void quota.completeOnboarding(),
+      paywall: () => { if (quota.paywallRequired()) throw paywallError(); },
+    } : {};
     const limits = account && !account.owner ? ACCOUNT_LIMITS : undefined;
-    const tenant: Tenant = { id, root, store, runner, quota, ctx: { store, projectRoot: root, drain: () => void runner.drain(), admit, limits, autoTryOn } };
+    const tenant: Tenant = { id, root, store, runner, quota, ctx: { store, projectRoot: root, drain: () => void runner.drain(), admit, ...plans, limits, autoTryOn, resumeTryOns } };
     // A run stopped by a restart continues when its account is opened again; an account's queue resumes too
     // (it may have waited for the budget). The owner's local site keeps its queue as it was left.
     void runner.recover().then((n) => (n > 0 || account ? runner.drain() : undefined)).catch(() => undefined);
@@ -102,8 +119,15 @@ export function createTenants(opts: { projectRoot: string; dataDir: string; seed
   /** `test`: one of the owner's test accounts, with an ordinary account's allowances. */
   function forUser(userId: string, owner = false, test = false): Tenant {
     let t = cache.get(userId);
+    if (t && !fs.existsSync(t.root)) {
+      t.runner.stop();
+      cache.delete(userId);
+      t = undefined;
+    }
     if (!t) {
       const root = userRoot(userId);
+      // A new folder is a new account: `free`, in its free setup, recorded before anything is written.
+      if (opts.quota && !owner && !fs.existsSync(path.join(root, 'db.json'))) opts.quota.usage.ensurePlan(userId, 'free', null);
       cache.set(userId, (t = open(userId, root, root, emptyDb, { owner, test })));
     }
     return t;

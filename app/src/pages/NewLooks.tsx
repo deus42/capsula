@@ -3,7 +3,7 @@ import { Sparkles } from 'lucide-react';
 import type { Suggestion } from '../api.ts';
 import { api } from '../api.ts';
 import { go, useApp, useDb } from '../store.tsx';
-import { Composer, Empty, LookCollage } from '../components/ui.tsx';
+import { Composer, Empty, SuggestionArt, TryOnSuggestion } from '../components/ui.tsx';
 import { openSuggestions } from '../lib.ts';
 import { isCapsuleHidden } from '../rating.ts';
 import { LOOKS, plural, t } from '../i18n.ts';
@@ -55,7 +55,6 @@ export function NewLooks() {
 function NewCard({ s }: { s: Suggestion }) {
   const db = useDb();
   const { act } = useApp();
-  const look = s.looks[0];
   const capsule = db.capsules.find((c) => c.id === s.capsuleId);
   const buy = s.looks.flatMap((l) => l.buy ?? []);
   // A purchase that replaces a piece of the capsule's set (owner, 20.11) says which one.
@@ -69,7 +68,7 @@ function NewCard({ s }: { s: Suggestion }) {
   };
   return (
     <div className="look-card new-card">
-      <div className="cover" style={{ aspectRatio: '3 / 4' }}><LookCollage slots={look.slots} max={5} /></div>
+      <div className="cover" style={{ aspectRatio: '3 / 4' }}><SuggestionArt s={s} /><TryOnSuggestion s={s} /></div>
       <div>
         <span className="eyebrow-sm best-mark">{s.kind === 'capsule' ? `${t('Нова капсула')} · ${plural(s.looks.length, LOOKS)}` : capsule?.name ?? t('Новий образ')}</span>
         <h4>{s.name}</h4>

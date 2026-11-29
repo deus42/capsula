@@ -1,8 +1,9 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { AppState, Session } from './api.ts';
-import { ApiError, getSession, getState, setUploadConversion } from './api.ts';
+import { ApiError, getSession, getState, setUploadConversion, type StarterBucket } from './api.ts';
 import { t } from './i18n.ts';
+import { PaywallModal } from './components/Paywall.tsx';
 
 interface Ctx {
   state: AppState | null;
@@ -15,6 +16,8 @@ interface Ctx {
   /** Runs a mutation, refreshes state and reports errors as a toast. */
   act: <T>(fn: () => Promise<T>, okMessage?: string) => Promise<T | undefined>;
   toast: (msg: string, bad?: boolean, href?: string) => void;
+  /** Opens the Capsula Pro prompt (any 402 with `paywall` from `act` opens it too). */
+  showPaywall: (bucket?: StarterBucket) => void;
 }
 
 const AppCtx = createContext<Ctx | null>(null);
@@ -25,6 +28,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session | null>(null);
   const [signedOut, setSignedOut] = useState(false);
   const [toastMsg, setToast] = useState<{ msg: string; bad: boolean; href?: string } | null>(null);
+  // The Capsula Pro prompt: open, and which bucket of the free setup ran out (none once the setup is over).
+  const [paywall, setPaywall] = useState<{ bucket?: StarterBucket } | null>(null);
+  const showPaywall = useCallback((bucket?: StarterBucket) => setPaywall({ bucket }), []);
   const timer = useRef<number | undefined>(undefined);
   // Accounts mode: the allowances in the session change as work is queued and finishes.
   const accounts = useRef(false);
@@ -59,6 +65,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
         if (okMessage) toast(okMessage);
         return out;
       } catch (e) {
+        // A gated request of a `free` account: the calm Capsula Pro prompt instead of an error.
+        if (e instanceof ApiError && e.status === 402 && e.paywall) {
+          setPaywall({ bucket: e.bucket });
+          await refresh();
+          return undefined;
+        }
         if (e instanceof ApiError && (e.status === 409 || e.status === 429)) await refresh();
         toast((e as Error).message, true);
         return undefined;
@@ -118,10 +130,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [state, toast]);
 
-  const value = useMemo(() => ({ state, session, signedOut, error, refresh, act, toast }), [state, session, signedOut, error, refresh, act, toast]);
+  const value = useMemo(() => ({ state, session, signedOut, error, refresh, act, toast, showPaywall }), [state, session, signedOut, error, refresh, act, toast, showPaywall]);
   return (
     <AppCtx.Provider value={value}>
       {children}
+      {paywall && <PaywallModal bucket={paywall.bucket} finished={Boolean(session?.paywallRequired)} onClose={() => setPaywall(null)} onWardrobe={() => { setPaywall(null); go('/wardrobe'); }} />}
       {toastMsg && (toastMsg.href
         ? <a className={`toast${toastMsg.bad ? ' bad' : ''}`} role="status" href={toastMsg.href}>{toastMsg.msg}</a>
         : <div className={`toast${toastMsg.bad ? ' bad' : ''}`} role="status">{toastMsg.msg}</div>)}

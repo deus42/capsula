@@ -292,7 +292,11 @@ test('Steps 2–4: capsule_plan → approve → batch intake & triage → capsul
   assert.equal(db.onboarding?.matchDrafts, undefined);
   assert.equal(db.onboarding?.step, 5);
 
-  // Completing onboarding sets completedAt cleanly.
+  // Completing onboarding waits for queued concept pictures, then sets completedAt cleanly.
+  await assert.rejects(call('PATCH', '/api/onboarding', { complete: true }), (e: { status?: number }) => e.status === 409);
+  await store.mutate((d) => {
+    for (const j of d.jobs) if (j.state === 'queued' || j.state === 'running') j.state = 'done';
+  });
   await call('PATCH', '/api/onboarding', { complete: true });
   assert.ok(store.read().onboarding?.completedAt);
 });
@@ -415,4 +419,261 @@ test('Onboarding quotas and multi-tenant isolation: account B cannot access acco
   };
   await assert.rejects(dispatch(deniedCtx, 'POST', '/api/onboarding/plan-capsules', { prompt: 'Smart casual' }), /Ліміт/);
   await assert.rejects(dispatch(deniedCtx, 'POST', '/api/identity/prepare', { facePhotoId: photoA.id, bodyPhotoId: photoA.id }), /Ліміт/);
+});
+
+// ── Zero-to-Value setup (29.11): «Перерендер», wardrobe-first capsules and the automatic starter activation ──
+
+/** A picture whose perceptual hash differs from every other (solid colours all hash alike). */
+const noisePng = (w = 96, h = 128) => {
+  const raw = Buffer.alloc(w * h * 3);
+  for (let i = 0; i < raw.length; i++) raw[i] = Math.floor(Math.random() * 256);
+  return sharp(raw, { raw: { width: w, height: h, channels: 3 } }).png().toBuffer();
+};
+
+test('Step 3 «Перерендер»: force regenerates an existing packshot, replaces it once ready, keeps the originals and uses the free redos', async (t) => {
+  const { dir, store, ctx, call } = setup();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { accountQuota, createUsage, meteredStore, quotaConfigFromEnv } = await import('./quota.ts');
+  const usage = createUsage(path.join(dir, 'usage.sqlite'));
+  t.after(() => usage.close());
+  const quota = accountQuota(quotaConfigFromEnv({}), usage, 'user-rerender', false);
+  quota.status(store.read()); // the account is first seen empty, like a new sign-in
+  // The account's own store counts the redos inside the write that queues them; the route checks them under the lock.
+  const gated: Ctx = { ...ctx, store: meteredStore(store, quota), admitRerender: () => quota.admitRerender(store.read()), admitStarter: (b, n) => quota.admitOnboarding(undefined, b, n) };
+  const gatedCall = (method: string, p: string, body: Record<string, unknown> = {}) => dispatch(gated, method, p, body) as Promise<any>;
+
+  const item: Item = await call('POST', '/api/items', { title: 'Navy overshirt', category: 'shirts', color: 'navy' });
+  const original = await upload(ctx, new URLSearchParams({ kind: 'item', item: item.id }), await noisePng(), 'overshirt.png');
+  const prompts: string[] = [];
+  const engine = {
+    label: 'gpt-text',
+    imageLabel: 'gpt-image',
+    json: async () => ({ reply: { faces: [false], hasPerson: false } }),
+    image: async (req: { resultFile: string; prompt: string }) => {
+      prompts.push(req.prompt);
+      fs.writeFileSync(req.resultFile, await makePng(128, 128, '#ffffff'));
+      return { ok: true };
+    },
+  } as never;
+  const runner = createRunner(store, dir, '/usr/bin/false', { engine });
+  await runner.drain();
+  const first = store.read().items.find((i) => i.id === item.id)!.packshotId;
+  assert.ok(first, 'the first picture is made from the real photo');
+
+  // A plain request for a piece that already has a picture is a redo too: it uses one of the free redos.
+  const plain = await gatedCall('POST', '/api/packshots', { itemIds: [item.id] });
+  assert.equal(plain.created, 1, 'a plain request still queues — and counts like «Перерендер»');
+  assert.equal(quota.onboardingGrant(store.read())!.remaining.triageRerender, 4, 'the plain redo is counted');
+  await runner.drain();
+  const second = store.read().items.find((i) => i.id === item.id)!.packshotId;
+
+  const forced = await gatedCall('POST', '/api/packshots', { itemIds: [item.id], force: true, instructions: 'warmer navy, flat lay' });
+  assert.equal(forced.created, 1);
+  const again = await gatedCall('POST', '/api/packshots', { itemIds: [item.id], force: true });
+  assert.equal(again.created, 0, 'one picture at a time per piece');
+  assert.equal(quota.onboardingGrant(store.read())!.remaining.triageRerender, 3, 'one more free redo used (the queued duplicate is not counted)');
+  await runner.drain();
+  const db = store.read();
+  const after = db.items.find((i) => i.id === item.id)!;
+  assert.notEqual(after.packshotId, second, 'the new picture replaces the old one');
+  assert.ok(db.photos.some((p) => p.id === second), 'the previous picture stays as history');
+  assert.deepEqual(after.photoIds, [original.id], 'the real photos are untouched');
+  assert.match(prompts.at(-1)!, /warmer navy, flat lay/, 'the note reaches the picture');
+  assert.equal(validateDb(db), null);
+
+  // The remaining free redos, then Capsula Pro.
+  for (let i = 0; i < 3; i++) {
+    await gatedCall('POST', '/api/packshots', { itemIds: [item.id], force: true });
+    await runner.drain();
+  }
+  assert.equal(quota.onboardingGrant(store.read())!.remaining.triageRerender, 0);
+  await assert.rejects(gatedCall('POST', '/api/packshots', { itemIds: [item.id], force: true }), (e: HttpError) =>
+    e.status === 402 && (e.details as { paywall: boolean; bucket: string }).paywall === true && (e.details as { bucket: string }).bucket === 'triageRerender');
+  await assert.rejects(gatedCall('POST', '/api/packshots', { itemIds: [item.id, 'W-other'], force: true }), /по одній речі/);
+  quota.setPlan('pro');
+  assert.equal((await gatedCall('POST', '/api/packshots', { itemIds: [item.id], force: true })).created, 1, 'pro redraws within the monthly pictures');
+});
+
+test('Step 4: wardrobe-first bootstrap proposes 2–3 closed-set capsules with fillers; approval activates starter looks, variants, try-ons and ratings', async (t) => {
+  const { dir, store, ctx, call } = setup();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { CAPSULE_BOOTSTRAP_SCHEMA, STARTER_LOOKS_SCHEMA } = await import('./onboarding.ts');
+  const { ADVISE_SCHEMA } = await import('./advisor.ts');
+  const { tooClose } = await import('../src/look-memory.ts');
+  const { capsuleRating, siteLooks } = await import('../src/lib.ts');
+  const { closeLook } = await import('./variants.ts');
+
+  await upload(ctx, new URLSearchParams({ kind: 'base' }), await noisePng(120, 200), 'me.png');
+  const specs = [
+    ['Sand chinos', 'trousers'], ['Charcoal trousers', 'trousers'], ['Indigo jeans', 'trousers'],
+    ['White oxford', 'shirts'], ['Navy knit polo', 'knitwear'], ['Grey tee', 'tees'], ['Linen shirt', 'shirts'],
+    ['Suede loafers', 'shoes'], ['White sneakers', 'shoes'], ['Field jacket', 'outerwear'], ['Neon gym tank', 'tees'],
+  ] as const;
+  const ids: Record<string, string> = {};
+  for (const [title, category] of specs) {
+    const item: Item = await call('POST', '/api/items', { title, category });
+    await upload(ctx, new URLSearchParams({ kind: 'item', item: item.id }), await noisePng(), `${title}.png`);
+    ids[title] = item.id;
+  }
+  const engine = {
+    label: 'gpt-text',
+    imageLabel: 'gpt-image',
+    json: async (req: { schema: object; prompt: string; images?: string[] }) => {
+      if (req.schema === CAPSULE_BOOTSTRAP_SCHEMA) {
+        assert.match(req.prompt, /quiet linen and navy/, 'the short style note reaches the stylist');
+        assert.ok(!req.prompt.includes(ids['Neon gym tank']), 'a piece marked «Не ношу» is not proposed');
+        assert.ok((req.images?.length ?? 0) > 0, 'catalogue thumbnails are attached');
+        return { reply: { status: 'done', reason: '', capsules: [
+          { name: 'Smart Casual', season: 'transitional', periods: ['spring', 'early-autumn'], description: 'Clean navy and sand.', situations: ['Офіс', 'Вечеря'],
+            ownedItemIds: [ids['Sand chinos'], ids['Charcoal trousers'], ids['White oxford'], ids['Navy knit polo'], ids['Suede loafers'], ids['Field jacket'], 'W-unknown'],
+            baseItemIds: [ids['Navy knit polo'], ids['Sand chinos'], ids['White oxford']],
+            missing: [{ title: 'Navy unstructured blazer', category: 'outerwear', priority: 'core', why: 'Lifts every look.' }, { title: 'Navy unstructured blazer', category: 'outerwear', priority: 'core', why: 'dup' }, { title: 'Brown belt', category: 'accessories', priority: 'optional', why: 'Finishes.' }, { title: 'Cream knit', category: 'knitwear', priority: 'optional', why: 'x' }, { title: 'Fourth', category: 'shirts', priority: 'optional', why: 'x' }],
+            note: 'Strong base.' },
+          { name: 'Mediterranean Casual', season: 'warm', periods: ['summer', 'spring'], description: 'Linen and denim.', situations: ['Відпустка'],
+            ownedItemIds: [ids['Indigo jeans'], ids['Linen shirt'], ids['Grey tee'], ids['White sneakers']], baseItemIds: [ids['Linen shirt']],
+            missing: [{ title: 'Off-white linen trousers', category: 'trousers', priority: 'core', why: 'Second bottom.' }], note: 'Light.' },
+          { name: 'Smart Casual', season: 'all', periods: [], description: 'duplicate name', situations: [], ownedItemIds: [ids['Grey tee']], baseItemIds: [], missing: [], note: '' },
+          { name: 'Nothing owned', season: 'all', periods: [], description: '', situations: [], ownedItemIds: ['W-nope'], baseItemIds: [], missing: [], note: '' },
+        ] } };
+      }
+      if (req.schema === STARTER_LOOKS_SCHEMA) {
+        const db = store.read();
+        const smart = db.capsules.find((c) => c.name === 'Smart Casual')!;
+        const med = db.capsules.find((c) => c.name === 'Mediterranean Casual')!;
+        const blazer = db.needs.find((n) => n.title === 'Navy unstructured blazer')!;
+        const linen = db.needs.find((n) => n.title === 'Off-white linen trousers')!;
+        return { reply: { status: 'done', reason: '', looks: [
+          { capsuleId: smart.id, name: 'Office navy', why: 'Office', pieceIds: [ids['Navy knit polo'], ids['Sand chinos'], ids['Suede loafers']] },
+          // One core piece apart from «Office navy»: a variant, never a second look.
+          { capsuleId: smart.id, name: 'Office oxford', why: 'Office', pieceIds: [ids['White oxford'], ids['Sand chinos'], ids['Suede loafers']] },
+          // Two core pieces apart, with the purchase: a look of its own.
+          { capsuleId: smart.id, name: 'Blazer evening', why: 'Dinner', pieceIds: [ids['White oxford'], ids['Charcoal trousers'], ids['Suede loafers'], blazer.id] },
+          // The same composition again: skipped.
+          { capsuleId: smart.id, name: 'Office navy again', why: '', pieceIds: [ids['Sand chinos'], ids['Navy knit polo'], ids['Suede loafers']] },
+          // A piece outside the closed set is ignored; incomplete looks are skipped.
+          { capsuleId: smart.id, name: 'Incomplete', why: '', pieceIds: [ids['Neon gym tank'], ids['Suede loafers']] },
+          { capsuleId: med.id, name: 'Linen day', why: 'Beach town', pieceIds: [ids['Linen shirt'], ids['Indigo jeans'], ids['White sneakers']] },
+          { capsuleId: med.id, name: 'Linen trousers', why: 'Evening', pieceIds: [ids['Grey tee'], linen.id, ids['White sneakers']] },
+        ] } };
+      }
+      if (req.schema === ADVISE_SCHEMA) {
+        const db = store.read();
+        return { reply: { status: 'done', reason: '', newLooks: [], newCapsules: [], newNeeds: [], coveredNeeds: [],
+          items: db.items.filter((i) => i.status !== 'inactive').map((i) => ({ id: i.id, score: 8, note: 'Good.', replace: '', replaceWith: '' })),
+          looks: siteLooks(db).map((l) => ({ id: l.id, score: 8, weakItem: '', swapTo: '', why: 'Works.' })) } };
+      }
+      return { reply: { faces: [false], hasPerson: false } };
+    },
+    image: async (req: { resultFile: string }) => {
+      fs.writeFileSync(req.resultFile, await makePng(128, 128, '#ffffff'));
+      return { ok: true };
+    },
+  } as never;
+  // Try-ons stay queued here (their renderer has its own tests); everything else runs.
+  // The starter write reads what the bucket allows inside itself (the account's write counts what it keeps).
+  let starterReads = 0;
+  const runner = createRunner(store, dir, '/usr/bin/false', { engine, canStart: (j) => (j.kind ?? 'tryon') !== 'tryon', starter: { tryonsLeft: () => (starterReads += 1, 6) } });
+  await runner.drain();
+  await call('POST', '/api/items/batch-status', { ids: [ids['Neon gym tank']], status: 'inactive' });
+
+  await call('POST', '/api/onboarding/bootstrap-capsules', { note: 'quiet linen and navy' });
+  await assert.rejects(call('POST', '/api/onboarding/bootstrap-capsules', {}), /вже підбираються/);
+  await runner.drain();
+  let db = store.read();
+  assert.equal(db.capsules.length, 0, 'proposals stay drafts until approved');
+  const drafts = db.onboarding!.bootstrapDrafts!;
+  assert.deepEqual(drafts.map((d) => d.name), ['Smart Casual', 'Mediterranean Casual'], 'a repeated name and a capsule without owned pieces are dropped');
+  assert.equal(db.onboarding?.bootstrapNote, 'quiet linen and navy');
+  assert.equal(drafts[0].ownedItemIds.length, 6, 'unknown ids are left out');
+  assert.equal(drafts[0].baseItemIds.length, 2, 'anchors capped at MAX_BASE_PIECES');
+  assert.deepEqual(drafts[0].missing.map((m) => m.title), ['Navy unstructured blazer', 'Brown belt', 'Cream knit'], 'at most three distinct purchases');
+  assert.equal(validateDb(db), null);
+
+  // The person keeps the blazer and the belt, drops the knit, and renames nothing.
+  const approved = drafts.map((d) => ({ ...d, missing: d.missing.map((m) => ({ ...m, selected: m.title !== 'Cream knit' })) }));
+  const res = await call('POST', '/api/onboarding/approve-bootstrap', { capsules: approved });
+  db = store.read();
+  assert.equal(res.capsuleIds.length, 2);
+  assert.equal(res.needsCreated, 3);
+  assert.equal(db.onboarding?.bootstrapDrafts, undefined);
+  assert.ok(db.onboarding?.starterActivatedAt);
+  const smart = db.capsules.find((c) => c.name === 'Smart Casual')!;
+  assert.equal(smart.pieces?.length, 8, '6 owned + blazer + belt');
+  assert.equal(smart.base?.length, 2);
+  assert.ok(!db.needs.some((n) => n.title === 'Cream knit'));
+  assert.deepEqual(db.jobs.filter((j) => j.kind === 'packshot' && j.needId).map((j) => j.needId).sort(), [...res.needIds].sort(), 'every purchase gets its concept picture');
+  assert.equal(db.jobs.filter((j) => j.kind === 'starter_looks').length, 1);
+  assert.equal(validateDb(db), null);
+
+  await runner.drain();
+  db = store.read();
+  const starter = db.jobs.find((j) => j.kind === 'starter_looks')!;
+  assert.equal(starter.state, 'done', starter.stateNote ?? '');
+  const smartLooks = db.looks.filter((l) => l.capsuleId === smart.id);
+  assert.deepEqual(smartLooks.map((l) => l.name).sort(), ['Blazer evening', 'Office navy']);
+  const variants = db.variants ?? [];
+  assert.deepEqual(variants.map((v) => v.name), ['Office oxford'], 'one core piece apart is a variant of its look');
+  assert.equal(variants[0].lookId, smartLooks.find((l) => l.name === 'Office navy')!.id);
+  for (const capsule of db.capsules) {
+    const mains = db.looks.filter((l) => capsule.lookIds.includes(l.id));
+    for (const a of mains) for (const b of mains) if (a !== b) assert.equal(tooClose(db, a.slots, b.slots), false, `${a.name} and ${b.name} are separate looks`);
+    for (const l of mains) assert.equal(closeLook(db, capsule, l.slots, { lookId: l.id }), undefined);
+  }
+  const tryons = db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon');
+  assert.ok(tryons.length >= 4 && tryons.length <= 6, `starter try-ons: ${tryons.length}`);
+  for (const capsule of db.capsules) assert.ok(tryons.some((j) => capsule.lookIds.includes(j.lookId!)), `${capsule.name} gets its try-on`);
+  assert.ok(starterReads > 0, 'the starter bucket is read inside the write that queues its try-ons');
+  // Ratings: every confirmed piece, every visible look and every capsule.
+  assert.ok(db.jobs.some((j) => j.kind === 'advise' && j.state === 'done'));
+  for (const item of db.items.filter((i) => i.status === 'confirmed')) assert.ok(item.rating, `${item.title} is rated`);
+  for (const look of db.looks) assert.equal(look.advice?.version, look.version, `${look.name} is scored`);
+  for (const capsule of db.capsules) assert.notEqual(capsuleRating(db, capsule), null, `${capsule.name} has a rating`);
+  assert.equal(validateDb(db), null);
+
+  // «Відкрити гардероб» ends the setup — only once the starter try-ons (still queued here) have settled.
+  let completed = 0;
+  await assert.rejects(dispatch({ ...ctx, completeOnboarding: () => void completed++ }, 'PATCH', '/api/onboarding', { complete: true }), /Перші образи ще готуються/);
+  assert.equal(completed, 0);
+  await store.mutate((d) => { for (const j of d.jobs) if (j.state === 'queued' || j.state === 'running') j.state = 'done'; });
+  await dispatch({ ...ctx, completeOnboarding: () => void completed++ }, 'PATCH', '/api/onboarding', { complete: true });
+  assert.ok(store.read().onboarding?.completedAt);
+  assert.equal(completed, 1, 'the account leaves its free setup');
+});
+
+test('Step 4 starter try-ons follow the free setup: none once its six are used, at most what is left otherwise; a legacy step 5 reads as 4', async (t) => {
+  const { dir, store, call } = setup();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { STARTER_LOOKS_SCHEMA, applyStarterLooks, queueStarterLooks } = await import('./onboarding.ts');
+  const { queueNewLookRenders } = await import('./routes.ts');
+  const ctx = { store, projectRoot: dir, drain: () => undefined };
+  await upload(ctx, new URLSearchParams({ kind: 'base' }), await noisePng(120, 200), 'me.png');
+  const ids: string[] = [];
+  for (const [title, category] of [['Tee A', 'tees'], ['Shirt B', 'shirts'], ['Knit C', 'knitwear'], ['Jeans', 'trousers'], ['Chinos', 'trousers'], ['Shorts', 'shorts'], ['Sneakers', 'shoes'], ['Loafers', 'shoes']] as const) {
+    const item: Item = await call('POST', '/api/items', { title, category });
+    await upload(ctx, new URLSearchParams({ kind: 'item', item: item.id }), await noisePng(), `${title}.png`);
+    ids.push(item.id);
+  }
+  const capsule: Capsule = await call('POST', '/api/capsules', { name: 'Weekend' });
+  await call('PATCH', `/api/capsules/${capsule.id}`, { rev: store.read().capsules[0].rev, pieces: ids.map((id) => ({ kind: 'item', id })) });
+  const reply = { status: 'done', reason: '', looks: [
+    { capsuleId: capsule.id, name: 'One', why: '', pieceIds: [ids[0], ids[3], ids[6]] },
+    { capsuleId: capsule.id, name: 'Two', why: '', pieceIds: [ids[1], ids[4], ids[7]] },
+    { capsuleId: capsule.id, name: 'Three', why: '', pieceIds: [ids[2], ids[5], ids[6]] },
+  ] };
+  assert.ok(STARTER_LOOKS_SCHEMA);
+  const out = await store.mutate((db) => applyStarterLooks(db, queueStarterLooks(db, [capsule.id]), reply, 0, queueNewLookRenders));
+  assert.equal(out.looks.length, 3);
+  assert.equal(out.tryonJobIds.length, 0, 'no starter try-ons left: none queued');
+  assert.ok(store.read().jobs.some((j) => j.kind === 'advise' && j.state === 'queued'), 'the ratings run anyway');
+  const two = await store.mutate((db) => {
+    db.looks = [];
+    db.capsules[0].lookIds = [];
+    return applyStarterLooks(db, queueStarterLooks(db, [capsule.id]), reply, 2, queueNewLookRenders);
+  });
+  assert.equal(two.tryonJobIds.length, 2, 'only what the bucket still allows');
+
+  await call('PATCH', '/api/onboarding', { step: 5 });
+  assert.equal(store.read().onboarding?.step, 4, 'the older five-step setup lands on the last of four steps');
+  await store.mutate((db) => { db.onboarding!.step = 5; });
+  assert.equal(validateDb(store.read()), null, 'a stored legacy step 5 stays valid');
 });

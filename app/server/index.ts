@@ -215,7 +215,8 @@ async function accountTenant(req: http.IncomingMessage, res: http.ServerResponse
   const user = await auth.userOf(req);
   if (method === 'GET' && url.pathname === '/api/session') {
     const tenant = user ? tenants.forUser(user.id, user.owner, user.test) : null;
-    send(res, 200, { mode: 'accounts', user, quota: tenant?.quota?.status(tenant.store.read()) ?? null, support: SUPPORT_URL, invites: !OWNER_ONLY, aiEngine: openAI ? 'openai-api' : 'codex' });
+    const quota = tenant?.quota?.status(tenant.store.read()) ?? null;
+    send(res, 200, { mode: 'accounts', user, quota, plan: quota?.plan ?? null, paywallRequired: quota?.paywallRequired ?? false, onboardingGrant: quota?.onboardingGrant ?? null, support: SUPPORT_URL, invites: !OWNER_ONLY, aiEngine: openAI ? 'openai-api' : 'codex' });
     return null;
   }
   if (!user) {
@@ -262,7 +263,20 @@ async function admin(req: http.IncomingMessage, res: http.ServerResponse, url: U
   const tests = auth!.admin.tests;
   const link = (code: string) => `${authConfig!.baseURL}/t/${code}`;
   if (what === 'users' && !id && method === 'GET') {
-    return send(res, 200, auth!.admin.users().map((u) => ({ ...u, wardrobe: tenants.summary(u.id), ai: usage?.done(u.id) ?? null })), req);
+    return send(res, 200, auth!.admin.users().map((u) => ({ ...u, wardrobe: tenants.summary(u.id), ai: usage?.done(u.id) ?? null, plan: u.owner ? null : usage?.getPlan(u.id)?.plan ?? 'free' })), req);
+  }
+  // A plan by hand (until billing exists): `free` (the free setup, then the paywall) or `pro`.
+  if (what === 'users' && id && action === 'plan' && method === 'POST') {
+    let plan: unknown;
+    try {
+      plan = (JSON.parse((await readBody(req, 4096)).toString('utf8') || '{}') as { plan?: unknown }).plan;
+    } catch {
+      throw new HttpError(400, 'Неправильний JSON');
+    }
+    if (plan !== 'free' && plan !== 'pro') return send(res, 400, { error: 'План: free або pro' });
+    if (!usage) return send(res, 409, { error: 'Плани працюють лише з лімітами' });
+    if (!auth!.admin.users().some((u) => u.id === id)) return send(res, 404, { error: 'Акаунта немає' });
+    return send(res, 200, usage.setPlan(id, plan));
   }
   if (what !== 'test-accounts') return send(res, 404, { error: 'Не знайдено' });
   if (!id && method === 'POST') {
@@ -368,7 +382,9 @@ const server = http.createServer((req, res) => {
   handle(req, res).catch((e: unknown) => {
     const err = e instanceof HttpError ? e : new HttpError(500, (e as Error)?.message || 'Внутрішня помилка');
     if (!(e instanceof HttpError)) console.error(e);
-    if (!res.headersSent) send(res, err.status, { error: err.message, details: err.details });
+    // The paywall's fields sit beside the message, so the site can show «Capsula Pro» instead of an error.
+    const paywall = err.status === 402 && err.details && typeof err.details === 'object' ? err.details as Record<string, unknown> : {};
+    if (!res.headersSent) send(res, err.status, { error: err.message, details: err.details, ...paywall });
     else res.end();
   });
 });

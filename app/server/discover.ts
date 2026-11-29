@@ -6,6 +6,7 @@ import type { Category, DB, Job, SlotKey, Slots, Suggestion } from './schema.ts'
 import { fitPromptBlock } from './fit.ts';
 import { CATEGORIES, emptySlots } from './schema.ts';
 import { HttpError, newId, now } from './store.ts';
+import { retireSuggestions } from './suggestion-lifecycle.ts';
 import { focusLine, replyLanguage } from './person.ts';
 import { CATEGORY_UK, ownedItems } from './analysis.ts';
 import { PERIOD_LABEL, PERIOD_TEMP, SLOT_CATEGORIES, currentPeriod, eyewearBlocked, isBlockedEyewear, weakPiece } from '../src/lib.ts';
@@ -156,7 +157,10 @@ export function applyDiscover(db: DB, job: Job, reply: DiscoverReply) {
   for (const id of required) avoid.delete(id);
   const caps = new Map(eligibleCapsules(db, job).map((c) => [c.id, c] as const));
   const at = now();
-  db.suggestions = (db.suggestions ?? []).filter((s) => !(s.source === 'search' && s.status === 'open'));
+  // The previous search's unanswered cards make room; one whose try-on is running waits hidden until it settles.
+  const replaced = (db.suggestions ?? []).filter((s) => s.source === 'search' && s.status === 'open');
+  db.suggestions = (db.suggestions ?? []).filter((s) => !replaced.includes(s));
+  retireSuggestions(db, replaced);
   const fresh: Slots[] = [];
   let added = 0;
   for (const o of (reply.looks ?? []).slice(0, MAX_SEARCH_RESULTS + 2)) {

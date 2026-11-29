@@ -175,6 +175,28 @@ export function prewarm(projectRoot: string, dataDir: string, rels: string[], si
 
 const inflight = new Map<string, Promise<string>>();
 
+/** Removes queued, existing, and in-flight thumbnails for a deleted source image. */
+export function dropThumbnails(dataDir: string, rel: string) {
+  for (let i = warmQueue.length - 1; i >= 0; i -= 1) {
+    if (warmQueue[i].dataDir === dataDir && warmQueue[i].rel === rel) warmQueue.splice(i, 1);
+  }
+  const thumbs = path.join(dataDir, 'media', 'thumbs');
+  const prefix = `${rel.replace(/[^\w.-]/g, '_')}-`;
+  const match = (name: string) => name.startsWith(prefix) && /^\d+\.jpg$/.test(name.slice(prefix.length));
+  try {
+    for (const f of fs.readdirSync(thumbs)) if (match(f)) fs.rmSync(path.join(thumbs, f), { force: true });
+  } catch {
+    /* no thumbnails yet */
+  }
+  const dirPrefix = path.resolve(thumbs) + path.sep;
+  for (const [out, pending] of inflight) {
+    const resolved = path.resolve(out);
+    if (resolved.startsWith(dirPrefix) && match(path.basename(resolved))) {
+      void pending.catch(() => undefined).finally(() => fs.rmSync(resolved, { force: true }));
+    }
+  }
+}
+
 /** Lazily builds a cached JPEG thumbnail with sharp (EXIF-upright, never enlarged); concurrent requests share one run. */
 export async function thumbnail(projectRoot: string, dataDir: string, key: string, relPath: string, size = 720) {
   const dir = path.join(dataDir, 'media', 'thumbs');
@@ -189,7 +211,15 @@ export async function thumbnail(projectRoot: string, dataDir: string, key: strin
     // A format sharp cannot read falls back to macOS `sips` on the owner's Mac.
     .catch((e: unknown) => (process.platform === 'darwin' ? run('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '82', '-Z', String(size), src, '--out', tmp]) : Promise.reject(e)))
     .then(() => {
+      if (!fs.existsSync(src)) {
+        fs.rmSync(tmp, { force: true });
+        throw new Error('Source image removed');
+      }
       fs.renameSync(tmp, out);
+      if (!fs.existsSync(src)) {
+        fs.rmSync(out, { force: true });
+        throw new Error('Source image removed');
+      }
       return out;
     })
     .finally(() => {

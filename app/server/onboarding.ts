@@ -1,15 +1,23 @@
-// Steps 2 & 4 of onboarding:
-// - capsule_plan: proposes 2–4 distinct fashion capsules from the person's free-text request → human review → db.capsules
-// - capsule_match: matches confirmed wardrobe items + targeted gaps into closed sets → human review → capsule.pieces + db.needs
-import type { Capsule, CapsuleDraft, CapsuleMatchDraft, Category, DB, Job, Need, Period, Season, SlotRef } from './schema.ts';
+// Onboarding's AI steps:
+// - capsule_bootstrap (step 4 since 29.11): 2–3 distinct capsules proposed from the person's own confirmed wardrobe, each
+//   a closed set with 1–3 purchases → human review → capsules, sets and purchases at once → starter_looks
+// - starter_looks: 2–3 first looks per approved capsule (one piece apart = a variant), their first try-ons and ratings
+// - capsule_plan / capsule_match (the earlier five-step setup, kept for older clients): capsules from a free-text
+//   request, then the wardrobe matched onto them
+import type { BootstrapCapsuleDraft, Capsule, CapsuleDraft, CapsuleMatchDraft, Category, DB, Job, Look, LookVariant, Need, Period, Season, SlotKey, SlotRef, Slots } from './schema.ts';
 import { fitPromptBlock } from './fit.ts';
-import { CATEGORIES, PERIODS, SEASONS } from './schema.ts';
+import { CATEGORIES, PERIODS, SEASONS, emptySlots } from './schema.ts';
 import { HttpError, newId, now } from './store.ts';
 import { focusLine, replyLanguage } from './person.ts';
 import { CATEGORY_UK, ownedItems } from './analysis.ts';
 import { PERIOD_LABEL, currentPeriod, isBlockedEyewear } from '../src/lib.ts';
 import { CAPSULE_LIMITS, MAX_BASE_PIECES, capsuleLimits, fashionCapsules, pieceGroup, pieceKey, sameTitle, type PieceGroup } from '../src/capsule-pieces.ts';
-import { setCapsulePieces } from './capsule-membership.ts';
+import { placeLook, setCapsulePieces } from './capsule-membership.ts';
+import { addVariant, closeLook, exactComposition } from './variants.ts';
+import { queueAdvice } from './advisor.ts';
+import { rendersPaused } from '../src/render-need.ts';
+import { targetOf, type TargetIn } from '../src/look-variation.ts';
+import { sameComposition } from '../src/look-memory.ts';
 
 const str = { type: 'string' } as const;
 const strArr = { type: 'array', items: str } as const;
@@ -420,4 +428,450 @@ export function approveSets(db: DB, sets: ApprovedSetInput[]): { capsules: numbe
   delete db.onboarding.unmatchedItemIds;
   db.onboarding.step = Math.max(db.onboarding.step ?? 4, 5) as 1 | 2 | 3 | 4 | 5;
   return { capsules, needsCreated, needIds: [...new Set(needIds)] };
+}
+
+
+// ── Step 4 (since 29.11): wardrobe-first capsules, then starter looks, try-ons and ratings ────────────────────
+
+const missingSchema = {
+  type: 'array',
+  items: {
+    type: 'object',
+    additionalProperties: false,
+    required: ['title', 'category', 'priority', 'why'],
+    properties: {
+      title: str,
+      category: { type: 'string', enum: [...CATEGORIES] },
+      priority: { type: 'string', enum: ['core', 'optional'] },
+      why: str,
+    },
+  },
+} as const;
+
+export const CAPSULE_BOOTSTRAP_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['status', 'reason', 'capsules'],
+  properties: {
+    status: { type: 'string', enum: ['done', 'error'] },
+    reason: str,
+    capsules: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['name', 'season', 'periods', 'description', 'situations', 'ownedItemIds', 'baseItemIds', 'missing', 'note'],
+        properties: {
+          name: str,
+          season: { type: 'string', enum: [...SEASONS] },
+          periods: { type: 'array', items: { type: 'string', enum: [...PERIODS] } },
+          description: str,
+          situations: strArr,
+          ownedItemIds: strArr,
+          baseItemIds: strArr,
+          missing: missingSchema,
+          note: str,
+        },
+      },
+    },
+  },
+} as const;
+
+/** Proposals per request: at most three capsules, at most three purchases each. */
+const MAX_BOOTSTRAP_CAPSULES = 3;
+const MAX_FILLERS = 3;
+/** Catalogue thumbnails attached to the proposal (enough for a 25-photo setup). */
+export const BOOTSTRAP_THUMBS = 40;
+
+const pendingKind = (db: DB, kind: Job['kind']) => db.jobs.some((j) => j.kind === kind && (j.state === 'queued' || j.state === 'running'));
+
+/** Queues the wardrobe-first proposal: every confirmed piece, the fit, the season and an optional short style note. */
+export function queueCapsuleBootstrap(db: DB, note?: string): Job {
+  if (!matchableItems(db).length) throw new HttpError(400, 'Спершу додай речі в гардероб');
+  if (pendingKind(db, 'capsule_bootstrap')) throw new HttpError(409, 'Капсули вже підбираються — зачекай на результат');
+  const clean = clip(note, 300);
+  db.onboarding ??= {};
+  if (clean) db.onboarding.bootstrapNote = clean;
+  else delete db.onboarding.bootstrapNote;
+  const job: Job = {
+    id: newId('J'),
+    kind: 'capsule_bootstrap',
+    lookVersion: 0,
+    snapshot: { lookName: 'Капсули з моїх речей', slots: [], basePhotoIds: [], basePhotoPaths: [] },
+    instructions: clean,
+    state: 'queued',
+    origin: 'site',
+    createdAt: now(),
+  };
+  db.jobs.push(job);
+  return job;
+}
+
+const itemLine = (i: DB['items'][number]) =>
+  `${i.id} | ${CATEGORY_UK[i.category]} (${i.category}) | ${i.title}${[i.color, i.brand, i.fit].filter(Boolean).length ? ` | ${[i.color, i.brand, i.fit].filter(Boolean).join(', ')}` : ''}`;
+
+export function capsuleBootstrapPrompt(db: DB, job: Job, attached: string[]): string {
+  const items = matchableItems(db);
+  const existing = fashionCapsules(db).map((c) => c.name);
+  const prefs = db.profile.preferences;
+  const period = currentPeriod(new Date(), db.profile.hemisphere);
+  const lang = replyLanguage(db);
+  return [
+    `You are the Capsula fashion stylist and wardrobe architect running unattended. Answer with JSON only (schema enforced). Write every text in ${lang}.`,
+    focusLine(db),
+    `Current weather period: ${PERIOD_LABEL[period]}${db.profile.location ? `, near ${db.profile.location}` : ''}.`,
+    `Profile preferences — comfort: ${prefs.comfort || '—'}; materials: ${prefs.materials || '—'}; fit: ${prefs.fit || '—'}; branding: ${prefs.branding || '—'}.`,
+    fitPromptBlock(db),
+    job.instructions ? `The person's own short style note: "${job.instructions}"` : '',
+    '',
+    'Task: look at the person\'s OWN wardrobe below and propose 2 to 3 DISTINCT fashion capsules built around the pieces they actually own.',
+    'Strict Capsula rules:',
+    '- Each capsule is ONE distinct fashion style (silhouette, colour palette, materials, mood) — never a season ("Summer"), a ranking ("Best") or a dump of random clothes. The capsules must clearly differ from each other.',
+    '- Use clear, modern, refined style names (e.g. Smart Casual, Coastal Linen, Quiet City, Studio Minimal, Weekend Outdoor).',
+    `- Each capsule is a COMPACT CLOSED SET: up to ${CAPSULE_LIMITS.garments} garments, ${CAPSULE_LIMITS.shoes} pairs of shoes and ${CAPSULE_LIMITS.accessories} accessories, counting ownedItemIds and missing purchases together, where almost every top pairs with every bottom.`,
+    '- ownedItemIds: the owned item ids from the list below that belong to the style. A truly versatile basic may be shared by 2 capsules; leave out pieces that fit none.',
+    `- baseItemIds: 1 to ${MAX_BASE_PIECES} anchor ids from that capsule's ownedItemIds that hold the style together.`,
+    `- missing: 1 to ${MAX_FILLERS} high-leverage pieces to BUY that fit the remaining capacity and multiply the valid outfits most (formula: (tops × bottoms + dresses) × (layers + 1) × shoes). Never propose something the person already owns.`,
+    `- description: 2–3 concise sentences in ${lang} — the style idea, the neutral + accent palette, the key fabrics.`,
+    '- periods: 1 to 5 weather periods from the enum where the capsule is worn; season: the matching overall season (warm | transitional | cold | all).',
+    '- situations: 2–3 short situations (≤ 22 chars each).',
+    `- note: one concise sentence in ${lang} on why this capsule works with these pieces and what the purchases unlock.`,
+    existing.length ? `Already in this wardrobe (do NOT repeat these names): ${existing.join(', ')}.` : '',
+    attached.length ? `Catalogue thumbnails of ${attached.length} owned items are attached (named by item id) for colour and silhouette reference.` : '',
+    '',
+    'Owned wardrobe items (id | category | title | details):',
+    items.map(itemLine).join('\n'),
+    '',
+    'Return status "error" only if no capsule can be built; otherwise status "done" and reason "".',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+interface MissingReply { title: string; category: string; priority: string; why: string }
+interface CapsuleBootstrapReply {
+  status: string;
+  reason: string;
+  capsules: { name: string; season: string; periods: string[]; description: string; situations: string[]; ownedItemIds: string[]; baseItemIds: string[]; missing: MissingReply[]; note: string }[];
+}
+
+/** Owned pieces and purchases within a capsule's limits: the closed set's own rules, applied to a proposal. */
+function closedSet(db: DB, capsule: Pick<Capsule, 'accessoryLimit'>, owned: string[], missing: MissingReply[]) {
+  const itemById = new Map(matchableItems(db).map((i) => [i.id, i] as const));
+  const limits = capsuleLimits(capsule);
+  const counts: Record<PieceGroup, number> = { garments: 0, shoes: 0, accessories: 0 };
+  const ownedItemIds: string[] = [];
+  for (const id of [...new Set(owned ?? [])]) {
+    const item = itemById.get(id);
+    if (!item) continue;
+    const g = pieceGroup(item.category);
+    if (counts[g] >= limits[g]) continue;
+    counts[g] += 1;
+    ownedItemIds.push(id);
+  }
+  const fillers: CapsuleMatchDraft['missing'] = [];
+  for (const m of (missing ?? []).slice(0, MAX_FILLERS + 1)) {
+    if (fillers.length >= MAX_FILLERS) break;
+    const title = clip(m?.title, 100);
+    const category = m?.category as Category;
+    if (!title || !CATEGORIES.includes(category)) continue;
+    const g = pieceGroup(category);
+    if (counts[g] >= limits[g]) continue;
+    if (fillers.some((x) => x.category === category && sameTitle(x.title, title))) continue;
+    if (ownedItemIds.some((id) => itemById.get(id)!.category === category && sameTitle(itemById.get(id)!.title, title))) continue;
+    counts[g] += 1;
+    fillers.push({ id: newId('CM'), title, category, priority: m.priority === 'optional' ? 'optional' : 'core', why: clip(m.why, 220), selected: true });
+  }
+  return { ownedItemIds, fillers };
+}
+
+export function applyCapsuleBootstrap(db: DB, _job: Job, reply: CapsuleBootstrapReply): string {
+  const taken = new Set(fashionCapsules(db).map((c) => c.name.toLowerCase()));
+  const drafts: BootstrapCapsuleDraft[] = [];
+  for (const raw of reply.capsules ?? []) {
+    if (drafts.length >= MAX_BOOTSTRAP_CAPSULES) break;
+    const name = clip(raw?.name, 80);
+    if (!name || taken.has(name.toLowerCase())) continue;
+    const { ownedItemIds, fillers } = closedSet(db, {}, raw.ownedItemIds, raw.missing);
+    if (!ownedItemIds.length) continue;
+    taken.add(name.toLowerCase());
+    const season: Season = SEASONS.includes(raw.season as Season) ? (raw.season as Season) : 'all';
+    const periods = [...new Set((raw.periods ?? []).filter((p): p is Period => PERIODS.includes(p as Period)))];
+    const note = clip(raw.note, 260);
+    drafts.push({
+      id: newId('CB'),
+      name,
+      season,
+      periods: periods.length ? periods : [currentPeriod(new Date(), db.profile.hemisphere)],
+      description: clip(raw.description, 600),
+      situations: (raw.situations ?? []).map((x) => clip(x, 40)).filter(Boolean).slice(0, 4),
+      ownedItemIds,
+      baseItemIds: [...new Set(raw.baseItemIds ?? [])].filter((id) => ownedItemIds.includes(id)).slice(0, MAX_BASE_PIECES),
+      missing: fillers,
+      ...(note ? { note } : {}),
+      selected: true,
+    });
+  }
+  db.onboarding ??= {};
+  db.onboarding.bootstrapDrafts = drafts;
+  db.onboarding.step = 4;
+  return drafts.length ? `Запропоновано капсул: ${drafts.length}` : 'Не вдалося підібрати капсули з цих речей';
+}
+
+export interface BootstrapApproval {
+  name: string;
+  season?: string;
+  periods?: string[];
+  description?: string;
+  situations?: string[];
+  ownedItemIds?: string[];
+  baseItemIds?: string[];
+  /** The purchases to keep (a draft's unselected ones are left out by the client or by `selected: false`). */
+  missing?: { title: string; category: Category; priority?: 'core' | 'optional'; why?: string; selected?: boolean }[];
+}
+
+/** The purchase a capsule plans: an open one with the same title is reused, otherwise it is created. */
+function plannedNeed(db: DB, capsule: Capsule, m: { title: string; category: Category; priority?: string; why?: string }, at: string): { need: Need; created: boolean } | null {
+  const title = clip(m.title, 120);
+  if (!title || !CATEGORIES.includes(m.category)) return null;
+  const open = db.needs.find((n) => n.status === 'open' && n.category === m.category && sameTitle(n.title, title));
+  if (open) return { need: open, created: false };
+  const need: Need = {
+    id: newId('N'),
+    rev: 1,
+    title,
+    category: m.category,
+    priority: m.priority === 'optional' ? 'optional' : 'core',
+    description: '',
+    why: clip(m.why, 240),
+    fitCheck: '',
+    status: 'open',
+    origin: 'agent',
+    forCapsule: capsule.id,
+    createdAt: at,
+    updatedAt: at,
+  };
+  db.needs.push(need);
+  return { need, created: true };
+}
+
+/**
+ * «Затвердити капсули»: the approved capsules with their closed sets and purchases, all in one write, then the
+ * starter activation is queued. Returns the capsules and the purchases (whose pictures the caller queues).
+ */
+export function approveBootstrapCapsules(db: DB, input: BootstrapApproval[]): { capsuleIds: string[]; needIds: string[]; needsCreated: number; job: Job } {
+  const list = (Array.isArray(input) ? input : []).filter((c) => c && typeof c === 'object' && clip(c.name, 80)).slice(0, MAX_BOOTSTRAP_CAPSULES);
+  if (!db.onboarding?.bootstrapDrafts?.length) throw new HttpError(400, 'Спершу запропонуй капсули з гардероба');
+  if (!list.length) throw new HttpError(400, 'Вибери хоча б одну капсулу');
+  if (pendingKind(db, 'starter_looks')) throw new HttpError(409, 'Перші образи вже складаються — зачекай на результат');
+  const at = now();
+  const capsuleIds: string[] = [];
+  const needIds: string[] = [];
+  let needsCreated = 0;
+  const names = new Set<string>();
+  for (const raw of list) {
+    const name = clip(raw.name, 80);
+    if (names.has(name.toLowerCase())) throw new HttpError(409, `Дві капсули з назвою «${name}»`);
+    names.add(name.toLowerCase());
+    const season: Season = SEASONS.includes(raw.season as Season) ? (raw.season as Season) : 'all';
+    const periods = [...new Set((raw.periods ?? []).filter((p): p is Period => PERIODS.includes(p as Period)))];
+    // A capsule of the same name is updated (a second approval), never doubled.
+    let capsule = fashionCapsules(db).find((c) => c.name.toLowerCase() === name.toLowerCase());
+    if (!capsule) {
+      capsule = { id: newId('C'), rev: 1, kind: 'capsule', name, season, description: '', situations: [], favorite: false, lookIds: [], origin: 'agent', createdAt: at, updatedAt: at };
+      db.capsules.push(capsule);
+    }
+    capsule.season = season;
+    if (periods.length) capsule.periods = periods;
+    if (raw.description !== undefined) capsule.description = clip(raw.description, 1200);
+    if (raw.situations !== undefined) capsule.situations = (raw.situations ?? []).map((x) => clip(x, 60)).filter(Boolean).slice(0, 6);
+    const kept = (raw.missing ?? []).filter((m) => m && m.selected !== false);
+    // The same closed-set limits as the proposal: whatever exceeds them is left out, never saved half-valid.
+    const { ownedItemIds, fillers } = closedSet(db, capsule, raw.ownedItemIds ?? [], kept.map((m) => ({ title: m.title, category: m.category, priority: m.priority ?? 'core', why: m.why ?? '' })));
+    if (!ownedItemIds.length && !fillers.length) throw new HttpError(400, `Капсула «${name}» без речей`);
+    const pieces: SlotRef[] = ownedItemIds.map((id) => ({ kind: 'item', id }));
+    for (const f of fillers) {
+      const planned = plannedNeed(db, capsule, f, at);
+      if (!planned) continue;
+      if (planned.created) needsCreated += 1;
+      needIds.push(planned.need.id);
+      if (!pieces.some((r) => r.kind === 'need' && r.id === planned.need.id)) pieces.push({ kind: 'need', id: planned.need.id });
+    }
+    const base: SlotRef[] = [...new Set(raw.baseItemIds ?? [])].filter((id) => ownedItemIds.includes(id)).slice(0, MAX_BASE_PIECES).map((id) => ({ kind: 'item', id }));
+    setCapsulePieces(db, capsule, pieces, base);
+    capsule.rev += 1;
+    capsule.updatedAt = at;
+    capsuleIds.push(capsule.id);
+  }
+  db.onboarding ??= {};
+  delete db.onboarding.bootstrapDrafts;
+  db.onboarding.step = 4;
+  db.onboarding.starterActivatedAt = at;
+  db.onboarding.starterCapsuleIds = capsuleIds;
+  const job = queueStarterLooks(db, capsuleIds);
+  return { capsuleIds, needIds: [...new Set(needIds)], needsCreated, job };
+}
+
+/** Queues the starter activation for approved capsules: first looks, then their try-ons and ratings. */
+export function queueStarterLooks(db: DB, capsuleIds: string[]): Job {
+  const job: Job = {
+    id: newId('J'),
+    kind: 'starter_looks',
+    lookVersion: 0,
+    targetCapsuleIds: [...new Set(capsuleIds)],
+    snapshot: { lookName: 'Перші образи', slots: [], basePhotoIds: [], basePhotoPaths: [] },
+    instructions: '',
+    state: 'queued',
+    origin: 'site',
+    createdAt: now(),
+  };
+  db.jobs.push(job);
+  return job;
+}
+
+export const STARTER_LOOKS_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['status', 'reason', 'looks'],
+  properties: {
+    status: { type: 'string', enum: ['done', 'error'] },
+    reason: str,
+    looks: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['capsuleId', 'name', 'why', 'pieceIds'],
+        properties: { capsuleId: str, name: str, why: str, pieceIds: strArr },
+      },
+    },
+  },
+} as const;
+
+/** Where a piece is worn in a look. */
+const SLOT_OF: Record<Category, SlotKey> = { outerwear: 'layer', knitwear: 'top', shirts: 'top', tees: 'top', dresses: 'top', trousers: 'bottom', shorts: 'bottom', skirts: 'bottom', shoes: 'shoes', accessories: 'accessories' };
+/** Proposed looks a capsule may receive at once (2–3 looks, plus a one-piece variant). */
+const STARTER_PER_CAPSULE = 4;
+/** Starter try-ons: at most six, spread over the approved capsules. */
+export const MAX_STARTER_TRYONS = 6;
+
+const starterCapsules = (db: DB, job: Job) =>
+  (job.targetCapsuleIds ?? []).map((id) => db.capsules.find((c) => c.id === id && !c.redirectCapsuleIds && c.pieces?.length)).filter((c): c is Capsule => Boolean(c));
+
+const pieceLine = (db: DB, r: SlotRef) => {
+  if (r.kind === 'item') {
+    const i = db.items.find((x) => x.id === r.id);
+    return i ? `${i.id} | ${i.category} | ${i.title}${i.color ? ` (${i.color})` : ''} | owned` : '';
+  }
+  const n = db.needs.find((x) => x.id === r.id);
+  return n ? `${n.id} | ${n.category} | ${n.title} | TO BUY` : '';
+};
+
+export function starterLooksPrompt(db: DB, job: Job, attached: string[] = []): string {
+  const lang = replyLanguage(db);
+  const caps = starterCapsules(db, job);
+  return [
+    `You are the Capsula fashion stylist running unattended. Answer with JSON only (schema enforced). Write every text in ${lang}.`,
+    focusLine(db),
+    fitPromptBlock(db),
+    '',
+    'Task: compose the FIRST looks for each capsule below, strictly from that capsule\'s closed set.',
+    'Rules:',
+    '- For every capsule propose 2 or 3 strong, clearly different looks; each look differs from the others of its capsule by at least 2 core pieces (accessories do not count).',
+    '- Where the set has pieces TO BUY, at least one look of that capsule uses one of them.',
+    '- Where the set has a second piece for the same slot, also add ONE variation per capsule that swaps exactly one core piece (top, layer, bottom or shoes) of one of its looks; it is shown as that look\'s variant.',
+    '- pieceIds: only ids listed under that capsule. A complete look has shoes plus either a dress or a top/outer layer with a bottom; at most one piece per slot except accessories.',
+    `- name: a short evocative look name in ${lang}; why: one concise sentence in ${lang} on the occasion and why it works.`,
+    attached.length ? `Catalogue thumbnails of ${attached.length} owned pieces are attached (named by item id).` : '',
+    '',
+    ...caps.flatMap((c) => [
+      `Capsule ${c.id} | ${c.name} | ${(c.periods ?? []).map((p) => PERIOD_LABEL[p]).join(', ') || '—'} | ${c.description.replace(/\s+/g, ' ').slice(0, 300)}`,
+      'Pieces (id | category | title | owned or TO BUY):',
+      ...(c.pieces ?? []).map((r) => pieceLine(db, r)).filter(Boolean),
+      '',
+    ]),
+    'Return status "error" only if no look can be built; otherwise status "done" and reason "".',
+  ]
+    .filter((x) => x !== '')
+    .join('\n');
+}
+
+interface StarterLooksReply { status: string; reason: string; looks: { capsuleId: string; name: string; why: string; pieceIds: string[] }[] }
+
+/** A proposal's pieces as slots, from the capsule's own set only; null when the look is not complete. */
+function starterSlots(db: DB, capsule: Capsule, ids: string[]): Slots | null {
+  const inSet = new Map((capsule.pieces ?? []).map((r) => [r.id, r] as const));
+  const slots = emptySlots();
+  for (const id of [...new Set(ids ?? [])]) {
+    const ref = inSet.get(id);
+    if (!ref) continue;
+    const category = ref.kind === 'item' ? db.items.find((i) => i.id === id)?.category : db.needs.find((n) => n.id === id)?.category;
+    if (!category) continue;
+    const slot = SLOT_OF[category];
+    if (slot !== 'accessories' && slots[slot].length) continue;
+    slots[slot].push({ kind: ref.kind, id: ref.id });
+  }
+  const dress = slots.top.some((r) => (r.kind === 'item' ? db.items.find((i) => i.id === r.id)?.category : db.needs.find((n) => n.id === r.id)?.category) === 'dresses');
+  return slots.shoes.length && (dress || ((slots.top.length || slots.layer.length) && slots.bottom.length)) ? slots : null;
+}
+
+export interface StarterOutcome { looks: Look[]; variants: LookVariant[]; tryonJobIds: string[]; adviceJobId?: string; note: string }
+
+/**
+ * Saves the starter looks through the closeness rules (the same composition is skipped, one core piece from a
+ * visible look becomes its variant, the rest are looks), queues up to `maxTryons` try-ons spread over the capsules
+ * (looks first) with `render`, and one advisor run so every piece, look and capsule gets its score.
+ */
+export function applyStarterLooks(db: DB, job: Job, reply: StarterLooksReply, maxTryons: number, render?: (db: DB, targets: TargetIn[]) => Job[], renderable?: (db: DB, slots: Slots) => boolean): StarterOutcome {
+  const caps = starterCapsules(db, job);
+  type StarterPick = { target: TargetIn; slots: Slots };
+  const perCapsule = new Map<string, { mains: StarterPick[]; variants: StarterPick[] }>(caps.map((c) => [c.id, { mains: [], variants: [] }]));
+  const looks: Look[] = [];
+  const variants: LookVariant[] = [];
+  const taken = new Map<string, number>();
+  for (const raw of reply.looks ?? []) {
+    const capsule = caps.find((c) => c.id === raw?.capsuleId);
+    if (!capsule || (taken.get(capsule.id) ?? 0) >= STARTER_PER_CAPSULE) continue;
+    const slots = starterSlots(db, capsule, raw.pieceIds);
+    // The same outfit is never saved twice: not in this capsule, and not as a look or variant of another one.
+    if (!slots || exactComposition(db, capsule.id, slots) || [...db.looks, ...(db.variants ?? [])].some((c) => sameComposition(db, c.slots, slots))) continue;
+    const name = clip(raw.name, 120) || 'Образ';
+    const why = clip(raw.why, 400);
+    const parent = closeLook(db, capsule, slots);
+    if (parent) {
+      const variant = addVariant(db, parent, { name, note: why, slots, origin: 'agent', sourceNote: 'Перші образи' });
+      variants.push(variant);
+      perCapsule.get(capsule.id)!.variants.push({ target: targetOf(parent, variant), slots });
+    } else {
+      const at = now();
+      const look: Look = { id: newId('L'), rev: 1, capsuleId: capsule.id, name, note: why || undefined, slots, version: 1, versions: [{ version: 1, slots, at }], favorite: false, origin: 'agent', sourceNote: 'Перші образи', createdAt: at, updatedAt: at };
+      if (!look.note) delete look.note;
+      db.looks.push(look);
+      placeLook(db, look, capsule);
+      looks.push(look);
+      perCapsule.get(capsule.id)!.mains.push({ target: look.id, slots });
+    }
+    taken.set(capsule.id, (taken.get(capsule.id) ?? 0) + 1);
+  }
+  // Round robin over the capsules: EVERY capsule's main looks before ANY variant (so variants never starve another
+  // capsule's main look), and within each group renderable compositions first (a failed filler waits at «needs_data»).
+  const picked: TargetIn[] = [];
+  const limit = Math.max(0, Math.min(MAX_STARTER_TRYONS, Math.floor(maxTryons)));
+  const ready = (p: StarterPick) => !renderable || renderable(db, p.slots);
+  for (const group of ['mains', 'variants'] as const) {
+    for (const pass of [true, false]) {
+      const queues = caps.map((c) => perCapsule.get(c.id)![group].filter((p) => ready(p) === pass));
+      while (picked.length < limit && queues.some((q) => q.length)) {
+        for (const q of queues) if (picked.length < limit && q.length) picked.push(q.shift()!.target);
+      }
+    }
+  }
+  const tryonJobIds = render && picked.length && !rendersPaused(db) ? render(db, picked).filter((j) => j.state === 'queued' || j.state === 'needs_data').map((j) => j.id) : [];
+  const advice = looks.length || variants.length ? queueAdvice(db, 'Перші образи') : null;
+  db.onboarding ??= {};
+  db.onboarding.starterActivatedAt ??= now();
+  const note = looks.length || variants.length
+    ? `Перших образів: ${looks.length}${variants.length ? `, варіантів: ${variants.length}` : ''}${tryonJobIds.length ? ` — примірки в черзі: ${tryonJobIds.length}` : ''}`
+    : 'Не вдалося скласти перші образи з цих наборів';
+  return { looks, variants, tryonJobIds, adviceJobId: advice?.id, note };
 }

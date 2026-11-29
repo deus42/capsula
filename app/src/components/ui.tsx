@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import { ArrowUp, Check, Footprints, ImagePlus, Layers, Loader2, PersonStanding, Shirt, ThumbsDown, ThumbsUp, Upload, Watch, X } from 'lucide-react';
-import type { Category, Job, Look, Photo, PhotoKind, Slots } from '../api.ts';
-import { thumb, uploadFile } from '../api.ts';
+import { ArrowUp, Check, Footprints, ImagePlus, Layers, Loader2, PersonStanding, RefreshCw, Shirt, ThumbsDown, ThumbsUp, Upload, Watch, X } from 'lucide-react';
+import type { Category, Job, Look, Photo, PhotoKind, Slots, Suggestion } from '../api.ts';
+import { quotaNote, thumb, uploadFile } from '../api.ts';
 import { useApp, useDb } from '../store.tsx';
 import { api } from '../api.ts';
 import { ratingOf } from '../rating.ts';
 import type { LookView, ResolvedRef } from '../lib.ts';
-import { REF_KIND_LABEL, currentCover, indoorOnly, expectedSeconds, jobProgress, lookJob, missingInfo, piecesOf, progressShare } from '../lib.ts';
+import { REF_KIND_LABEL, currentCover, indoorOnly, expectedSeconds, jobProgress, lookJob, missingInfo, piecesOf, progressShare, canRenderSuggestion, suggestionJob, suggestionJobNote, suggestionRender } from '../lib.ts';
 import { TermInfo } from '../pages/Glossary.tsx';
 import { t } from '../i18n.ts';
 
@@ -358,6 +358,51 @@ export function LookArt({ look, w = 700, max, busy, label = false, reviewLatest 
       {cover ? <img src={thumb(cover.imagePath, w)} alt={look.name} loading={eager ? 'eager' : 'lazy'} /> : <LookCollage slots={look.slots} max={max} />}
       {job && <JobBar job={job} label={label} />}
     </span>
+  );
+}
+
+/** A proposal's cover: the try-on of its first look once made, else its pieces, with a thin bar while the try-on is on the way. */
+export function SuggestionArt({ s }: { s: Suggestion }) {
+  const db = useDb();
+  const { toast } = useApp();
+  const render = suggestionRender(db, s);
+  const job = render ? undefined : suggestionJob(db, s.id);
+  const latest = db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && j.suggestionId === s.id).at(-1);
+  const prevRef = useRef<{ id: string; state: Job['state'] } | undefined>(latest ? { id: latest.id, state: latest.state } : undefined);
+  useEffect(() => {
+    const prev = prevRef.current;
+    if (latest && prev && prev.id === latest.id && (prev.state === 'queued' || prev.state === 'running') && (latest.state === 'error' || latest.state === 'needs_data')) {
+      toast(t(latest.stateNote ?? 'Зараз не вийде'), true);
+    }
+    prevRef.current = latest ? { id: latest.id, state: latest.state } : undefined;
+  }, [latest?.id, latest?.state, latest?.stateNote, toast]);
+  return (
+    <span className="look-art">
+      {render ? <img src={thumb(render.imagePath, 700)} alt={s.name} loading="lazy" /> : <LookCollage slots={s.looks[0].slots} max={5} />}
+      {job && <JobBar job={job} />}
+    </span>
+  );
+}
+
+/**
+ * A quiet ⟳ on the corner of a proposal's cover that tries its first look on before deciding; shown only while it can
+ * run and there is no picture or try-on on the way, so the card foot never changes. Why the last attempt stopped is its hint.
+ */
+export function TryOnSuggestion({ s }: { s: Suggestion }) {
+  const db = useDb();
+  const { act, session, toast } = useApp();
+  if (suggestionRender(db, s) || suggestionJob(db, s.id) || !canRenderSuggestion(db, s)) return null;
+  const limit = quotaNote(session, 'tryon');
+  const last = suggestionJobNote(db, s.id);
+  const hint = limit ?? (last ? t(last) : t('Приміряти'));
+  const run = async () => {
+    const out = await act(() => api<{ job?: Job }>('POST', `/api/suggestions/${s.id}/render`));
+    if (out?.job?.state === 'needs_data' || out?.job?.state === 'error') toast(t(out.job.stateNote ?? 'Зараз не вийде'), true);
+  };
+  return (
+    <button type="button" className="icon-btn try-suggestion" disabled={Boolean(limit)} onClick={() => void run()} aria-label={t('Приміряти')} title={hint}>
+      <RefreshCw size={14} />
+    </button>
   );
 }
 

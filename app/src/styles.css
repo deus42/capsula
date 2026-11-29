@@ -864,7 +864,7 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 .setup-cap-pill { display: flex; flex-direction: column; gap: 2px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .setup-batch-drop { width: 100%; min-height: 128px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; cursor: pointer; }
 .setup-status { margin: 0; font-size: 13.5px; color: var(--muted); }
-.setup-triage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; }
+.setup-triage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 12px; align-items: start; }
 .triage-card { display: flex; flex-direction: column; gap: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
 .triage-card .img { aspect-ratio: 1 / 1; border-radius: 8px; overflow: hidden; background: #fff; display: grid; place-items: center; }
 .triage-card .img img { width: 100%; height: 100%; object-fit: contain; display: block; }
@@ -1068,3 +1068,36 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 .account-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
 .fit-auto { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; min-height: 40px; }
 .fit-auto .busy-bar { flex: 1; max-width: 160px; }
+
+/* A proposal's quiet ⟳ (try on before deciding) sits on the cover's corner, so the card foot is the same on every card. */
+.new-card .cover .try-suggestion { position: absolute; right: 8px; bottom: 8px; z-index: 2; width: 32px; height: 32px; box-shadow: none; }
+
+/* ── Four-step setup (29.11): staged upload, inline «Перерендер», wardrobe-first capsules; Capsula Pro ── */
+.upload-stage-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px; }
+.upload-stage-tile { position: relative; margin: 0; aspect-ratio: 3 / 4; border-radius: 10px; overflow: hidden; border: 1px solid var(--line); background: var(--surface); }
+.upload-stage-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.upload-stage-remove { position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 50%; border: 0; background: rgba(255, 255, 255, .92); color: var(--ink); cursor: pointer; }
+.upload-stage-remove:disabled { opacity: .4; cursor: default; }
+.setup-progress { position: relative; display: flex; flex-direction: column; gap: 8px; padding-top: 10px; min-height: 40px; }
+.triage-card .img { position: relative; }
+.triage-kept { display: inline-flex; align-items: center; gap: 4px; flex-basis: 100%; justify-content: center; min-height: 32px; color: var(--ink); }
+.triage-rerender { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.triage-rerender .input { flex: 1 1 120px; min-width: 0; height: 32px; font-size: 12.5px; }
+.setup-match-card.off { opacity: .48; }
+.bootstrap-ask { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; max-width: 760px; }
+.bootstrap-ask .input { flex: 1 1 240px; min-width: 0; }
+.bootstrap-pieces { display: grid; grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 10px; }
+.bootstrap-piece { position: relative; display: flex; flex-direction: column; gap: 4px; transition: opacity .15s; }
+.bootstrap-piece.off { opacity: .35; }
+.bootstrap-piece .img { aspect-ratio: 1 / 1; width: 100%; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fff; display: grid; place-items: center; cursor: pointer; }
+.bootstrap-piece .img img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.bootstrap-piece .nm { font-size: 11.5px; line-height: 1.3; color: var(--ink-2); overflow-wrap: anywhere; }
+.bootstrap-anchor { position: absolute; top: 4px; right: 4px; width: 24px; height: 24px; display: grid; place-items: center; border: 0; border-radius: 50%; background: rgba(255, 255, 255, .9); color: var(--line-strong); cursor: pointer; }
+.bootstrap-anchor.on { color: var(--ink); }
+.bootstrap-anchor.on svg { fill: currentColor; }
+.modal.paywall { position: relative; width: min(440px, calc(100% - 32px)); padding: 32px 28px 24px; gap: 12px; }
+.modal.paywall h2 { margin: 0; font-family: var(--serif); font-size: 26px; font-weight: 400; line-height: 1.2; letter-spacing: -.01em; }
+.modal.paywall p { margin: 0; font-size: 14px; line-height: 1.55; }
+.paywall-close { position: absolute; top: 12px; right: 12px; }
+.paywall-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 10px; }
+.paywall-banner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 13.5px; color: var(--muted); }

@@ -6,6 +6,8 @@ export function stateView(db: DB) {
   return {
     ...db,
     results: db.results.filter((r) => !hidden.has(r.id)).map(({ prompt: _p, ...r }) => r),
+    // A proposal's picture, like a result, is shown without the prompt it was made from.
+    ...(db.suggestions ? { suggestions: db.suggestions.map((s) => (s.render ? { ...s, render: (({ prompt: _p, ...r }) => r)(s.render) } : s)) } : {}),
     comparisons: db.comparisons.filter((c) => !hidden.has(c.resultA) && !hidden.has(c.resultB)),
     // A hidden render is not named beside the real photos either; the photos and the review text stay.
     wears: (db.wears ?? []).map((w) => (w.resultId && hidden.has(w.resultId) ? { ...w, resultId: undefined, review: w.review && { ...w.review, resultId: undefined } } : w)),

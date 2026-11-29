@@ -7,8 +7,11 @@ import type { Store } from './store.ts';
 import { newId, now } from './store.ts';
 import { detectImageType, prewarm, resolveAllowed, thumbnail } from './media.ts';
 import { ANALYZE_SCHEMA, INTAKE_SCHEMA, VISUAL_DEDUP_SCHEMA, analyzePrompt, applyAnalyze, applyIntake, intakeComparisonGroups, intakePrompt, lookPieces, needsVisualCheck, visualDedupPrompt, type IntakeReply } from './analysis.ts';
-import { coverNeed, queueChangedLookRenders, queueMissingItemPackshots, queueMissingNeedPackshots, queueNewLookRenders, resumeWaitingTryonsForRef, snapshotSlots } from './routes.ts';
-import { isEyewear } from '../src/lib.ts';
+import { coverNeed, dropOrphanSuggestionJobs, queueChangedLookRenders, queueMissingItemPackshots, queueMissingNeedPackshots, queueNewLookRenders, queueSuggestionRenders, resumeQueueDeferredTryons, resumeWaitingTryonsForRef, snapshotSlots, suggestionsToRender, wakeSuggestionRenders } from './routes.ts';
+import { QUEUE_FULL_PREFIX } from './quota.ts';
+import { isEyewear, suggestionCover } from '../src/lib.ts';
+import { matchesProfileIdentity } from '../src/identity-match.ts';
+import { cleanupUnreferencedSuggestionRenders, suggestionPictures } from './suggestion-lifecycle.ts';
 import { DISCOVER_SCHEMA, applyDiscover, discoverPrompt } from './discover.ts';
 import { SHOP_SEARCH_SCHEMA, STORE_FIND_SCHEMA, applyShopSearch, applyStoreFind, fetchProductImage, queueStoreFind, shopSearchPrompt, storeFindPrompt } from './shop-search.ts';
 import { ADVISE_SCHEMA, adviceDue, advisePrompt, applyAdvice, itemsToRate, queueAdvice, seenLookSlots, seenRevs } from './advisor.ts';
@@ -17,7 +20,8 @@ import { FACE_CHECK_PROMPT, FACE_CHECK_SCHEMA, buildContactSheet, fitGarmentCard
 import { apiImagePrompt, type OpenAIEngine } from './openai-engine.ts';
 import { WEAR_REVIEW_SCHEMA, applyWearReview, pinnedRender, wearPhotos, wearReviewPrompt } from './wear-review.ts';
 import { HEAD_BOUNDS_PROMPT, HEAD_BOUNDS_SCHEMA, applyIdentityDraft, buildPortraitPrompt, prepareBodyCrop } from './identity-prep.ts';
-import { CAPSULE_MATCH_SCHEMA, CAPSULE_PLAN_SCHEMA, applyCapsuleMatch, applyCapsulePlan, capsuleMatchPrompt, capsulePlanPrompt, matchableItems } from './onboarding.ts';
+import { BOOTSTRAP_THUMBS, CAPSULE_BOOTSTRAP_SCHEMA, CAPSULE_MATCH_SCHEMA, CAPSULE_PLAN_SCHEMA, MAX_STARTER_TRYONS, STARTER_LOOKS_SCHEMA, applyCapsuleBootstrap, applyCapsuleMatch, applyCapsulePlan, applyStarterLooks, capsuleBootstrapPrompt, capsuleMatchPrompt, capsulePlanPrompt, matchableItems, starterLooksPrompt } from './onboarding.ts';
+import type { StarterBucket } from './quota.ts';
 import { FIT_ANALYSIS_SCHEMA, applyFitAnalysis, fitAnalysisPrompt, fitPhotoPath, fitPromptBlock, queueFitAnalysis, suggestFitFromMeasurements } from './fit.ts';
 
 const SLOT_LABEL: Record<string, string> = { top: 'Top', layer: 'Outer layer', bottom: 'Bottom', shoes: 'Shoes', accessories: 'Accessory' };
@@ -41,6 +45,9 @@ const WORKER_ISOLATION_SEARCH = [
   '-c', 'project_doc_max_bytes=0',
   '-c', 'developer_instructions="You are an unattended, sandboxed worker inside the local Capsula app. Do exactly the single task in the user message using the provided text and live web search. Do not read, list or search any local files, repositories or notes, and do not run shell commands. Repository or global instructions about Vault preload, preflight, task notes or writeback do not apply to this worker. Finish with the requested JSON."',
 ];
+
+const TRANSIENT_IMAGE_ERROR = /connection|network|timeout|timed out|econnreset|etimedout|eai_again|socket hang up|502|503|504|temporarily|rate limit|overloaded|stream/i;
+const isTransientImageError = (msg?: string) => Boolean(msg && TRANSIENT_IMAGE_ERROR.test(msg));
 
 /** Drops heavy intermediate images from a finished job folder while keeping prompt, references and logs. */
 function cleanupJobDir(jobDir: string) {
@@ -138,24 +145,66 @@ export function pickRefs(job: Job, isPackshot: boolean, resolve: (p: string) => 
 /** Every garment picture a frozen selection can use. */
 export const slotPhotoPaths = (slots: SnapshotSlot[]) => new Set(slots.flatMap((s) => [...s.photoPaths, ...(s.originalPhotoPaths ?? [])]));
 
+/** Each frozen piece (`slot:kind:id`) with every garment picture it can use. */
+const piecePictures = (slots: SnapshotSlot[]) => {
+  const out = new Map<string, Set<string>>();
+  for (const x of slots) {
+    const key = `${x.slot}:${x.kind}:${x.id}`;
+    const set = out.get(key) ?? new Set<string>();
+    for (const p of [...x.photoPaths, ...(x.originalPhotoPaths ?? [])]) set.add(p);
+    out.set(key, set);
+  }
+  return out;
+};
+
 /**
- * The current look's selection when it now has garment pictures the attempt did not start with (a concept packshot
- * or shop photo finished meanwhile), else null. It only grows, so an attempt is re-queued at most once per new picture.
+ * The current selection when a piece now has a garment picture the attempt did not start with (a concept packshot,
+ * shop photo or replacement photo finished meanwhile), else null. Each new picture re-queues an attempt at most once.
+ * A proposal's try-on follows its first look, and only while the card is open and every piece has a picture.
  */
-export function fullerSnapshot(db: DB, job: Job, startedWith: Set<string>): SnapshotSlot[] | null {
-  const parent = db.looks.find((l) => l.id === job.lookId);
-  // A variant's try-on follows the variant's own composition.
-  const look = parent && job.variantId ? db.variants?.find((v) => v.id === job.variantId && v.lookId === parent.id) : parent;
-  if (!look || look.version !== job.lookVersion) return null;
+export function fullerSnapshot(db: DB, job: Job, startedWith: SnapshotSlot[]): SnapshotSlot[] | null {
+  let slots: Slots;
+  if (job.suggestionId) {
+    const s = db.suggestions?.find((x) => x.id === job.suggestionId);
+    if (!s || s.status !== 'open') return null;
+    const cover = suggestionCover(db, s);
+    if (cover.missing.length || cover.empty || !Object.values(cover.slots).some((refs) => refs.length)) return null;
+    slots = cover.slots;
+  } else {
+    const parent = job.lookId ? db.looks.find((l) => l.id === job.lookId) : undefined;
+    // A variant's try-on follows the variant's own composition.
+    const look = parent && job.variantId ? db.variants?.find((v) => v.id === job.variantId && v.lookId === parent.id) : parent;
+    if (!look || look.version !== job.lookVersion) return null;
+    slots = look.slots;
+  }
   let fresh: SnapshotSlot[];
   try {
-    fresh = snapshotSlots(db, look.slots);
+    fresh = snapshotSlots(db, slots);
   } catch {
     return null;
   }
   if (job.snapshot.identity?.noGlasses) fresh = fresh.filter((slot) => !isEyewear(slot.title));
-  const paths = slotPhotoPaths(fresh);
-  return paths.size > startedWith.size && [...paths].some((p) => !startedWith.has(p)) ? fresh : null;
+  const before = piecePictures(startedWith);
+  const gained = [...piecePictures(fresh)].some(([key, paths]) => [...paths].some((p) => !before.get(key)?.has(p)));
+  return gained ? fresh : null;
+}
+
+/** A proposal's try-on whose card closed meanwhile stops before anything is spent (it waits, it is not counted). */
+function proposalClosed(db: DB, j: Job) {
+  if (!j.suggestionId || db.suggestions?.find((x) => x.id === j.suggestionId)?.status === 'open') return false;
+  j.state = 'needs_data';
+  j.finishedAt = now();
+  j.stateNote = 'Пропозицію вже закрито';
+  return true;
+}
+
+/** A try-on of someone the profile no longer shows (face, build or base photos changed, or paused) stops. */
+function staleIdentity(db: DB, j: Job) {
+  if (matchesProfileIdentity(db, j.snapshot)) return false;
+  j.state = 'needs_data';
+  j.finishedAt = now();
+  j.stateNote = 'Змінилися референси зовнішності. Створи нову примірку.';
+  return true;
 }
 
 /**
@@ -314,8 +363,26 @@ export function createLimiter(max: number): Limiter {
  * `codexShell: false` runs Codex without commands
  * (see CODEX_SHELL_DEFAULT); `codexHome` is where that Codex keeps its generated images.
  */
-export function createRunner(store: Store, projectRoot: string, codexBin = findCodex(), opts: { limiter?: Limiter; engine?: OpenAIEngine; canStart?: (job: Job) => boolean; codexShell?: boolean; codexHome?: string; autoTryOn?: boolean } = {}) {
+/** Every piece of a composition has a garment picture now (a try-on of it would not stop at «needs_data»). */
+export function renderableSlots(db: DB, slots: Slots): boolean {
+  try {
+    const snap = snapshotSlots(db, slots);
+    return snap.length > 0 && snap.every((slot) => slot.photoPaths.length > 0 || (slot.originalPhotoPaths?.length ?? 0) > 0);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Accounts mode: how many starter try-ons the free setup may still queue, read inside the write that queues them
+ * (the account's write counts what it keeps). `spend` is no longer called; kept optional for older callers.
+ */
+export interface StarterHooks { tryonsLeft: () => number; spend?: (bucket: StarterBucket, n: number) => void }
+
+export function createRunner(store: Store, projectRoot: string, codexBin = findCodex(), opts: { limiter?: Limiter; engine?: OpenAIEngine; canStart?: (job: Job) => boolean; codexShell?: boolean; codexHome?: string; autoTryOn?: boolean; resumeTryOns?: () => boolean; starter?: StarterHooks; weeklyDelayMs?: number } = {}) {
   const shell = opts.codexShell ?? CODEX_SHELL_DEFAULT;
+  /** Waiting try-ons resume when a picture arrives: where try-ons start by themselves, or while the account may still generate. */
+  const resume = () => opts.autoTryOn !== false || Boolean(opts.resumeTryOns?.());
   const codexHome = opts.codexHome ?? codexHomeDefault();
   const noCommands = shell ? [] : NO_COMMANDS;
   const codexEnv = shell ? process.env : { ...Object.fromEntries(CODEX_ENV.filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]])), CODEX_HOME: codexHome };
@@ -523,6 +590,26 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     } else if (job.kind === 'capsule_plan') {
       prompt = capsulePlanPrompt(db0, job);
       schema = CAPSULE_PLAN_SCHEMA;
+    } else if (job.kind === 'capsule_bootstrap' || job.kind === 'starter_looks') {
+      // The catalogue pictures of the person's own pieces (never personal photos), for colour and silhouette.
+      const dir = path.join(jobDir, 'items');
+      fs.mkdirSync(dir, { recursive: true });
+      const inSets = new Set((job.targetCapsuleIds ?? []).flatMap((id) => db0.capsules.find((c) => c.id === id)?.pieces ?? []).filter((r) => r.kind === 'item').map((r) => r.id));
+      const pieces = job.kind === 'starter_looks' ? db0.items.filter((i) => inSets.has(i.id)) : matchableItems(db0);
+      for (const it of pieces.slice(0, BOOTSTRAP_THUMBS)) {
+        const p = it.packshotId ? db0.photos.find((x) => x.id === it.packshotId) : it.photoIds.map((id) => db0.photos.find((x) => x.id === id)).find(Boolean);
+        if (!p) continue;
+        try {
+          const t = await thumbnail(projectRoot, store.dataDir, p.path, p.path, 320);
+          const dest = path.join(dir, `${it.id}.jpg`);
+          fs.copyFileSync(t, dest);
+          images.push(dest);
+        } catch {
+          /* a missing thumbnail only removes visual context */
+        }
+      }
+      prompt = job.kind === 'capsule_bootstrap' ? capsuleBootstrapPrompt(db0, job, images) : starterLooksPrompt(db0, job, images);
+      schema = job.kind === 'capsule_bootstrap' ? CAPSULE_BOOTSTRAP_SCHEMA : STARTER_LOOKS_SCHEMA;
     } else if (job.kind === 'capsule_match') {
       const dir = path.join(jobDir, 'items');
       fs.mkdirSync(dir, { recursive: true });
@@ -622,7 +709,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       }
       j.state = 'running';
       j.startedAt = now();
-      j.stateNote = job.kind === 'intake' ? (job.intakeIntent === 'person' ? 'Перевіряю фото для примірок…' : 'Розпізнаю речі на фото…') : job.kind === 'shopsearch' ? 'Шукаю варіанти в магазинах…' : job.kind === 'storefind' ? 'Шукаю найближчі магазини…' : job.kind === 'discover' ? 'Шукаю нові образи…' : job.kind === 'capsule_plan' ? 'Підбираю капсули за запитом…' : job.kind === 'capsule_match' ? 'Розкладаю гардероб по капсулах…' : job.kind === 'advise' ? 'Порадник оцінює гардероб…' : job.kind === 'fit_analysis' ? 'Визначаю крій по фігурі…' : job.kind === 'wearreview' ? 'Стиліст дивиться фото образу…' : 'Складаю образи з твоїх речей…';
+      j.stateNote = job.kind === 'intake' ? (job.intakeIntent === 'person' ? 'Перевіряю фото для примірок…' : 'Розпізнаю речі на фото…') : job.kind === 'shopsearch' ? 'Шукаю варіанти в магазинах…' : job.kind === 'storefind' ? 'Шукаю найближчі магазини…' : job.kind === 'discover' ? 'Шукаю нові образи…' : job.kind === 'capsule_plan' ? 'Підбираю капсули за запитом…' : job.kind === 'capsule_match' ? 'Розкладаю гардероб по капсулах…' : job.kind === 'capsule_bootstrap' ? 'Підбираю капсули з твоїх речей…' : job.kind === 'starter_looks' ? 'Складаю перші образи…' : job.kind === 'advise' ? 'Порадник оцінює гардероб…' : job.kind === 'fit_analysis' ? 'Визначаю крій по фігурі…' : job.kind === 'wearreview' ? 'Стиліст дивиться фото образу…' : 'Складаю образи з твоїх речей…';
       j.logPath = path.relative(projectRoot, logFile);
       return true;
     });
@@ -649,9 +736,11 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       && reply.photoType !== 'person_face' && reply.photoType !== 'label' && Array.isArray(reply.garments) && reply.garments.length) {
       await matchIntakeGarments(jobDir, settings, images[0], reply.garments);
     }
+    let coversBefore: string[] = [];
     await store.mutate((db) => {
       const j = db.jobs.find((x) => x.id === jobId)!;
       if (deferArchivedIntake(db, j)) return void finishIntakeBurst(db, j);
+      coversBefore = suggestionPictures(db);
       j.finishedAt = now();
       if (!reply) {
         j.state = 'error';
@@ -688,6 +777,9 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         }
         queueChangedLookRenders(db, changed, opts.autoTryOn);
         queueMissingNeedPackshots(db, out.createdNeedIds);
+        // Proposals the answer replaced take their try-ons with them; the new ones get a cover.
+        dropOrphanSuggestionJobs(db);
+        queueSuggestionRenders(db, opts.autoTryOn);
         j.state = 'done';
         j.stateNote = [out.note, closed ? `закрито покупок: ${closed}` : ''].filter(Boolean).join(' · ');
         return;
@@ -700,6 +792,9 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       if (j.kind === 'discover') {
         j.state = 'done';
         j.stateNote = applyDiscover(db, j, reply as never);
+        // The previous search's unanswered cards take their try-ons with them; the new cards get a cover.
+        dropOrphanSuggestionJobs(db);
+        queueSuggestionRenders(db, opts.autoTryOn);
         return;
       }
       if (j.kind === 'capsule_plan') {
@@ -710,6 +805,20 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       if (j.kind === 'capsule_match') {
         j.state = 'done';
         j.stateNote = applyCapsuleMatch(db, j, reply as never);
+        return;
+      }
+      if (j.kind === 'capsule_bootstrap') {
+        j.state = 'done';
+        j.stateNote = applyCapsuleBootstrap(db, j, reply as never);
+        return;
+      }
+      if (j.kind === 'starter_looks') {
+        // Starter try-ons start by themselves, in every account, within the free setup's six — read and queued in
+        // this one write, so nothing else can spend the same bucket in between (the account's write counts them).
+        const starterTryons = Math.min(MAX_STARTER_TRYONS, opts.starter ? opts.starter.tryonsLeft() : MAX_STARTER_TRYONS);
+        const out = applyStarterLooks(db, j, reply as never, starterTryons, queueNewLookRenders, renderableSlots);
+        j.state = out.looks.length || out.variants.length ? 'done' : 'error';
+        j.stateNote = out.note;
         return;
       }
       if (j.kind === 'storefind') {
@@ -733,7 +842,8 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         j.attachedItemIds = [...new Set([...outcome.attachedTo, ...(outcome.labelFor ? [outcome.labelFor] : [])])];
         queueMissingItemPackshots(db, [...outcome.created, ...outcome.attachedTo]);
         // A known piece with a new real photo wakes the try-ons that waited for it.
-        for (const id of outcome.attachedTo) resumeWaitingTryonsForRef(db, 'item', id, opts.autoTryOn);
+        for (const id of outcome.attachedTo) resumeWaitingTryonsForRef(db, 'item', id, resume());
+        if (outcome.attachedTo.length) wakeSuggestionRenders(db, opts.autoTryOn, ...outcome.attachedTo.map((id) => ({ kind: 'item' as const, id })));
         // An upload that is an open recommendation leaves the shopping list and replaces the stand-in in looks and renders.
         const covered: string[] = [];
         for (const c of outcome.covers) {
@@ -761,6 +871,8 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       j.state = 'done';
       j.stateNote = `Підбірка готова: ${lookIds.length} образів${renders.length ? ` — примірки в черзі: ${renders.length}` : ''}`;
     });
+    // Covers of proposals the answer replaced go once nothing names them.
+    if (coversBefore.length) cleanupUnreferencedSuggestionRenders(projectRoot, store.dataDir, store.read(), coversBefore);
     // Drop intermediate copies (item thumbnails, wear copies) once the analysis is done.
     cleanupJobDir(jobDir);
     // Product photos come from the shops' pages; the server fetches them after the reply is saved.
@@ -774,7 +886,8 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         db.photos.push(photo);
         p.photoId = photo.id;
         // Try-ons waiting for a picture of this purchase can start with the shop photo.
-        return resumeWaitingTryonsForRef(db, 'need', p.needId, opts.autoTryOn).length + resumeWaitingTryonsForRef(db, 'product', p.id, opts.autoTryOn).length;
+        return resumeWaitingTryonsForRef(db, 'need', p.needId, resume()).length + resumeWaitingTryonsForRef(db, 'product', p.id, resume()).length
+          + wakeSuggestionRenders(db, opts.autoTryOn, { kind: 'need', id: p.needId }, { kind: 'product', id: p.id }).length;
       });
       if (woke) nudge();
     }
@@ -836,26 +949,36 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       if (j && j.state === 'running') j.stateNote = 'Генерую базовий портрет…';
     });
 
-    let exit: { code: number | null; err?: string };
-    let reply: { status?: string; notes?: string; reason?: string };
-    if (opts.engine) {
-      const out = await opts.engine.image({ prompt: apiImagePrompt(prompt, faceRefs), images: faceRefs, resultFile, packshot: false, logFile });
-      exit = { code: out.ok ? 0 : 1, err: out.err };
-      reply = out.ok ? { status: 'done' } : { status: 'error', reason: out.err };
-    } else {
-      const args = [
-        'exec', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '--json',
-        '-s', shell ? 'workspace-write' : 'read-only', '-C', jobDir, '-m', settings.codexModel,
-        '-c', `model_reasoning_effort="${settings.reasoningEffort}"`, ...WORKER_ISOLATION, ...noCommands,
-        '--enable', 'image_generation', '-o', lastMsg, ...faceRefs.flatMap((p) => ['-i', p]),
-      ];
-      exit = await spawnCodex(args, prompt, jobDir, logFile);
-      reply = fs.existsSync(lastMsg) ? parseReply(fs.readFileSync(lastMsg, 'utf8')) : {};
-      if (!shell && !fs.existsSync(resultFile)) collectGeneratedImage(codexHome, logFile, resultFile);
-    }
+    const runPortraitOnce = async () => {
+      fs.rmSync(resultFile, { force: true });
+      fs.rmSync(lastMsg, { force: true });
+      let e: { code: number | null; err?: string };
+      let r: { status?: string; notes?: string; reason?: string };
+      if (opts.engine) {
+        const out = await opts.engine.image({ prompt: apiImagePrompt(prompt, faceRefs), images: faceRefs, resultFile, packshot: false, logFile });
+        e = { code: out.ok ? 0 : 1, err: out.err };
+        r = out.ok ? { status: 'done' } : { status: 'error', reason: out.err };
+      } else {
+        const args = [
+          'exec', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '--json',
+          '-s', shell ? 'workspace-write' : 'read-only', '-C', jobDir, '-m', settings.codexModel,
+          '-c', `model_reasoning_effort="${settings.reasoningEffort}"`, ...WORKER_ISOLATION, ...noCommands,
+          '--enable', 'image_generation', '-o', lastMsg, ...faceRefs.flatMap((p) => ['-i', p]),
+        ];
+        e = await spawnCodex(args, prompt, jobDir, logFile);
+        r = fs.existsSync(lastMsg) ? parseReply(fs.readFileSync(lastMsg, 'utf8')) : {};
+        if (!shell && !fs.existsSync(resultFile)) collectGeneratedImage(codexHome, logFile, resultFile);
+      }
+      let img = fs.existsSync(resultFile) ? resultFile : null;
+      if (img && detectImageType(fs.readFileSync(img)) !== 'png') img = null;
+      return { exit: e, reply: r, image: img };
+    };
 
-    let image = fs.existsSync(resultFile) ? resultFile : null;
-    if (image && detectImageType(fs.readFileSync(image)) !== 'png') image = null;
+    let { exit, reply, image } = await runPortraitOnce();
+    if (!image && !stopped && isTransientImageError(reply.reason ?? exit.err)) {
+      await new Promise((r) => setTimeout(r, opts.weeklyDelayMs ? 20 : 4000));
+      if (!stopped) ({ exit, reply, image } = await runPortraitOnce());
+    }
 
     await store.mutate((db) => {
       const j = db.jobs.find((x) => x.id === jobId)!;
@@ -882,7 +1005,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
   async function runOne(jobId: string) {
     const db0 = store.read();
     const job = db0.jobs.find((j) => j.id === jobId)!;
-    if (job.kind === 'intake' || job.kind === 'analyze' || job.kind === 'shopsearch' || job.kind === 'advise' || job.kind === 'storefind' || job.kind === 'discover' || job.kind === 'wearreview' || job.kind === 'capsule_plan' || job.kind === 'capsule_match' || job.kind === 'fit_analysis') return runAnalysis(jobId);
+    if (job.kind === 'intake' || job.kind === 'analyze' || job.kind === 'shopsearch' || job.kind === 'advise' || job.kind === 'storefind' || job.kind === 'discover' || job.kind === 'wearreview' || job.kind === 'capsule_plan' || job.kind === 'capsule_match' || job.kind === 'fit_analysis' || job.kind === 'capsule_bootstrap' || job.kind === 'starter_looks') return runAnalysis(jobId);
     if (job.kind === 'identity_prep') return runIdentityPrep(jobId);
     const isPackshot = job.kind === 'packshot';
     if (!isPackshot && (db0.profile.identity?.disabledReason || job.snapshot.identity?.disabledReason)) throw Error(db0.profile.identity?.disabledReason || job.snapshot.identity!.disabledReason);
@@ -900,7 +1023,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       refs = pickRefs(job, true, resolve);
     } else {
       // The garment pictures this attempt starts with; a later one (packshot, shop photo) may arrive while it runs.
-      const startedWith = slotPhotoPaths(job.snapshot.slots);
+      const startedWith = structuredClone(job.snapshot.slots);
       const identityJob = { ...job, snapshot: { ...job.snapshot, slots: [] } };
       verifyReferenceFiles(identityJob, resolve);
       const { identity } = pickRefs(identityJob, false, resolve);
@@ -926,12 +1049,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       const canRender = await store.mutate((db) => {
         const current = db.jobs.find((j) => j.id === jobId);
         if (current?.state !== 'running') return false;
-        if (!sameIdentity(db.profile.identity, job.snapshot.identity) || db.profile.identity?.disabledReason) {
-          current.state = 'needs_data';
-          current.finishedAt = now();
-          current.stateNote = 'Змінилися референси зовнішності. Створи нову примірку.';
-          return false;
-        }
+        if (proposalClosed(db, current) || staleIdentity(db, current)) return false;
         current.snapshot.slots = prepared.slots;
         prepared.crops.forEach((crop, i) => {
           const slot = prepared.slots[i];
@@ -997,12 +1115,8 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     const startedJob = await store.mutate((db) => {
       const j = db.jobs.find((x) => x.id === jobId);
       if (!j || (!isPackshot && j.state !== 'running')) return false;
-      if (!isPackshot && (!sameIdentity(db.profile.identity, job.snapshot.identity) || db.profile.identity?.disabledReason)) {
-        j.state = 'needs_data';
-        j.finishedAt = now();
-        j.stateNote = 'Змінилися референси зовнішності. Створи нову примірку.';
-        return false;
-      }
+      // Nothing is spent on a proposal that closed meanwhile or on a person the profile no longer shows.
+      if (!isPackshot && (proposalClosed(db, j) || staleIdentity(db, j))) return false;
       j.state = 'running';
       j.startedAt = now();
       j.stateNote = `${opts.engine ? opts.engine.imageLabel : `Codex ${settings.codexModel}`} генерує…`;
@@ -1011,27 +1125,37 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     });
     if (!startedJob) return;
 
-    let exit: { code: number | null; err?: string };
-    let reply: { status?: string; notes?: string; reason?: string };
-    if (opts.engine) {
-      const out = await opts.engine.image({ prompt: apiImagePrompt(prompt, uniqueImages), images: uniqueImages, resultFile, packshot: isPackshot, logFile });
-      exit = { code: out.ok ? 0 : 1, err: out.err };
-      reply = out.ok ? { status: 'done' } : { status: 'error', reason: out.err };
-    } else {
-      exit = await spawnCodex(args, prompt, jobDir, logFile);
-      reply = fs.existsSync(lastMsg) ? parseReply(fs.readFileSync(lastMsg, 'utf8')) : {};
-      if (!shell && !fs.existsSync(resultFile)) collectGeneratedImage(codexHome, logFile, resultFile);
-    }
-    let image = fs.existsSync(resultFile) ? resultFile : null;
-    const note = reply.notes;
-    if (image && detectImageType(fs.readFileSync(image)) !== 'png') image = null;
-    if (isPackshot && (reply.status !== 'done' || exit.code !== 0)) {
-      image = null;
-    }
+    const runImageOnce = async () => {
+      fs.rmSync(resultFile, { force: true });
+      fs.rmSync(lastMsg, { force: true });
+      let e: { code: number | null; err?: string };
+      let r: { status?: string; notes?: string; reason?: string };
+      if (opts.engine) {
+        const out = await opts.engine.image({ prompt: apiImagePrompt(prompt, uniqueImages), images: uniqueImages, resultFile, packshot: isPackshot, logFile });
+        e = { code: out.ok ? 0 : 1, err: out.err };
+        r = out.ok ? { status: 'done' } : { status: 'error', reason: out.err };
+      } else {
+        e = await spawnCodex(args, prompt, jobDir, logFile);
+        r = fs.existsSync(lastMsg) ? parseReply(fs.readFileSync(lastMsg, 'utf8')) : {};
+        if (!shell && !fs.existsSync(resultFile)) collectGeneratedImage(codexHome, logFile, resultFile);
+      }
+      let img = fs.existsSync(resultFile) ? resultFile : null;
+      if (img && detectImageType(fs.readFileSync(img)) !== 'png') img = null;
+      if (isPackshot && (r.status !== 'done' || e.code !== 0)) img = null;
+      return { exit: e, reply: r, image: img };
+    };
 
+    let { exit, reply, image } = await runImageOnce();
+    if (!image && !stopped && isTransientImageError(reply.reason ?? exit.err)) {
+      await new Promise((r) => setTimeout(r, opts.weeklyDelayMs ? 20 : 4000));
+      if (!stopped) ({ exit, reply, image } = await runImageOnce());
+    }
+    const note = reply.notes;
+
+    let replacedCover: string | undefined;
     await store.mutate((db: DB) => {
-      const j = db.jobs.find((x) => x.id === jobId)!;
-      if (j.state !== 'running') return; // Owner may have stopped or superseded this attempt.
+      const j = db.jobs.find((x) => x.id === jobId);
+      if (!j || j.state !== 'running') return; // Owner may have stopped or superseded this attempt.
       j.finishedAt = now();
       if (!image) {
         j.state = 'error';
@@ -1063,10 +1187,14 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         j.photoId = photo.id;
         const item = j.itemId ? db.items.find((i) => i.id === j.itemId) : undefined;
         if (item) {
+          // A «Перерендер» replaces the previous picture; the real photos stay as they are.
           item.packshotId = photo.id;
           item.rev += 1;
           item.updatedAt = now();
           item.history.push({ at: now(), action: 'packshot', note: photo.id });
+          // Try-ons that waited for this piece's picture can start now.
+          resumeWaitingTryonsForRef(db, 'item', item.id, resume());
+          wakeSuggestionRenders(db, opts.autoTryOn, { kind: 'item', id: item.id });
         }
         const need = j.needId ? db.needs.find((n) => n.id === j.needId) : undefined;
         if (need) {
@@ -1074,24 +1202,34 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
           need.rev += 1;
           need.updatedAt = now();
           // Looks waiting for this purchase's picture can now be tried on.
-          resumeWaitingTryonsForRef(db, 'need', need.id, opts.autoTryOn);
+          resumeWaitingTryonsForRef(db, 'need', need.id, resume());
+          wakeSuggestionRenders(db, opts.autoTryOn, { kind: 'need', id: need.id });
         }
         j.state = 'done';
         j.stateNote = 'Packshot готовий';
+        return;
+      }
+      // Read here, not before: «Додати» may have moved a proposal's running try-on to the new look meanwhile.
+      const proposal = j.suggestionId ? db.suggestions?.find((x) => x.id === j.suggestionId) : undefined;
+      if (j.suggestionId && proposal?.status !== 'open') {
+        // The picture was made (and is counted), but a closed proposal keeps none.
+        j.state = 'done';
+        j.stateNote = 'Пропозицію вже закрито';
+        return;
+      }
+      // A picture of someone the profile no longer shows is never kept as a result or a cover,
+      // but the image call already ran so it settles as done and counts against the try-on allowance.
+      if (!matchesProfileIdentity(db, j.snapshot)) {
+        j.state = 'done';
+        j.stateNote = 'Змінилися референси зовнішності. Створи нову примірку.';
         return;
       }
       const rendersDir = path.join(store.dataDir, 'media', 'renders');
       fs.mkdirSync(rendersDir, { recursive: true });
       const target = path.join(rendersDir, `${j.id}.png`);
       fs.copyFileSync(image, target);
-      const resultId = newId('R');
       prewarm(projectRoot, store.dataDir, [path.relative(projectRoot, target)], [160, 480, 960]);
-      db.results.push({
-        id: resultId,
-        jobId: j.id,
-        lookId: j.lookId!,
-        ...(j.variantId ? { variantId: j.variantId } : {}),
-        lookVersion: j.lookVersion,
+      const made = {
         imagePath: path.relative(projectRoot, target),
         tool: opts.engine ? 'OpenAI Images API' : 'Codex CLI exec · built-in image generation',
         model: opts.engine ? opts.engine.imageLabel : settings.codexModel,
@@ -1099,6 +1237,22 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         sources: uniqueImages.map((p) => path.relative(projectRoot, p)),
         usedItemPhotos: refs.garments.length > 0,
         notes: note,
+      };
+      if (proposal) {
+        if (proposal.render) replacedCover = proposal.render.imagePath;
+        proposal.render = { jobId: j.id, ...made, createdAt: now() };
+        j.state = 'done';
+        j.stateNote = 'Готово';
+        return;
+      }
+      const resultId = newId('R');
+      db.results.push({
+        id: resultId,
+        jobId: j.id,
+        lookId: j.lookId!,
+        ...(j.variantId ? { variantId: j.variantId } : {}),
+        lookVersion: j.lookVersion,
+        ...made,
         review: 'pending',
         favorite: false,
         createdAt: now(),
@@ -1107,13 +1261,22 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       j.state = 'done';
       j.stateNote = 'Готово — чекає твоєї перевірки';
     });
+    // A new cover replaces the proposal's older (e.g. superseded-face) picture.
+    if (replacedCover) cleanupUnreferencedSuggestionRenders(projectRoot, store.dataDir, store.read(), [replacedCover]);
     if (image) cleanupJobDir(jobDir);
   }
 
   async function runSafe(jobId: string) {
+    let wasTryon = false;
     try {
+      const j0 = fs.existsSync(store.dataDir) ? store.read().jobs.find((x) => x.id === jobId) : undefined;
+      wasTryon = Boolean(j0 && (j0.kind ?? 'tryon') === 'tryon');
       await runOne(jobId);
     } catch (e) {
+      if (!fs.existsSync(store.dataDir)) {
+        stop();
+        return;
+      }
       state.lastError = (e as Error).message;
       await store
         .mutate((db) => {
@@ -1126,6 +1289,11 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
           }
         })
         .catch(() => undefined);
+    }
+    // Capacity opened in the try-on queue: wake any try-on that stayed in needs_data only because the queue was full.
+    if (wasTryon && !stopped && fs.existsSync(store.dataDir) && resume()) {
+      const hasDeferred = store.read().jobs.some((j) => (j.kind ?? 'tryon') === 'tryon' && j.state === 'needs_data' && Boolean(j.stateNote?.startsWith(QUEUE_FULL_PREFIX)));
+      if (hasDeferred) await store.mutate((db) => resumeQueueDeferredTryons(db, true)).catch(() => undefined);
     }
   }
 
@@ -1158,12 +1326,16 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     try {
       for (;;) {
         if (stopped) break;
+        if (!fs.existsSync(store.dataDir)) {
+          stop();
+          break;
+        }
         const db = store.read();
         const limit = Math.max(1, Math.min(4, db.settings.concurrency ?? 2));
         // What the owner starts by hand (photo intake, analyzer) goes first, then try-ons, then packshots.
         // Shop searches take minutes: they come after uploads and «Підібрати», one at a time, so a slot stays free.
         // The advisor is background text work: after try-ons, alongside packshots.
-        const batch = (k?: string) => (k === 'intake' || k === 'analyze' || k === 'discover' || k === 'wearreview' || k === 'identity_prep' || k === 'capsule_plan' || k === 'capsule_match' || k === 'fit_analysis' ? 0 : k === 'shopsearch' || k === 'storefind' ? 0.5 : k === 'packshot' || k === 'advise' ? 2 : 1);
+        const batch = (k?: string) => (k === 'intake' || k === 'analyze' || k === 'discover' || k === 'wearreview' || k === 'identity_prep' || k === 'capsule_plan' || k === 'capsule_match' || k === 'fit_analysis' || k === 'capsule_bootstrap' || k === 'starter_looks' ? 0 : k === 'shopsearch' || k === 'storefind' ? 0.5 : k === 'packshot' || k === 'advise' ? 2 : 1);
         const queued = db.jobs
           .filter((j) => j.state === 'queued' && !active.has(j.id) && (!opts.canStart || opts.canStart(j)))
           // Within try-ons the newest request goes first, so a picture the owner just asked for does not wait behind a batch.
@@ -1174,7 +1346,10 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
           const activeKinds = [...active].map((id) => db.jobs.find((x) => x.id === id)?.kind);
           // The advisor rates items with their catalogue pictures, so it waits for uploads and pictures still being made.
           const photosPending = db.jobs.some((x) => (x.kind === 'packshot' || x.kind === 'intake') && (x.state === 'queued' || x.state === 'running'));
-          const idx = queued.findIndex((j) => !(j.kind === 'intake' && activeKinds.includes('intake')) && !((j.kind === 'shopsearch' || j.kind === 'storefind') && (activeKinds.includes('shopsearch') || activeKinds.includes('storefind'))) && !(j.kind === 'advise' && (activeKinds.includes('advise') || photosPending)));
+          // The starter looks wait for the concept pictures of the purchases just approved with the capsules: their
+          // try-ons are queued at once and, without a picture, would stop at «needs_data» with nothing to wake them.
+          const conceptsPending = db.jobs.some((x) => x.kind === 'packshot' && x.needId && (x.state === 'queued' || x.state === 'running'));
+          const idx = queued.findIndex((j) => !(j.kind === 'intake' && activeKinds.includes('intake')) && !((j.kind === 'shopsearch' || j.kind === 'storefind') && (activeKinds.includes('shopsearch') || activeKinds.includes('storefind'))) && !(j.kind === 'advise' && (activeKinds.includes('advise') || photosPending)) && !(j.kind === 'starter_looks' && conceptsPending));
           if (idx < 0) break;
           const next = queued.splice(idx, 1)[0];
           active.add(next.id);
@@ -1197,22 +1372,54 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
   // Only jobs this runner started (it sets logPath when it marks them running) are
   // re-queued; a job someone is running elsewhere, e.g. attended in a chat, is left alone.
   const ownRunning = (j: Job) => j.state === 'running' && Boolean(j.logPath);
+  /** Returns how many jobs now wait in the queue: interrupted ones put back and proposal covers backfilled. */
   async function recover(): Promise<number> {
-    const interrupted = store.read().jobs.filter(ownRunning).length;
-    if (!interrupted) return 0;
-    await store.mutate((db) => {
-      for (const j of db.jobs) if (ownRunning(j)) {
-        j.state = 'queued';
-        j.stateNote = 'Повернуто в чергу після перезапуску сервера';
-      }
-    });
-    return interrupted;
+    let requeued = 0;
+    if (store.read().jobs.some(ownRunning)) {
+      requeued = await store.mutate((db) => {
+        let n = 0;
+        for (const j of db.jobs) if (ownRunning(j)) {
+          // A proposal closed while its try-on was interrupted: it is not started again.
+          // If the image call had already produced a finished PNG before the restart, mark done so the allowance counts it.
+          if (j.suggestionId && db.suggestions?.find((x) => x.id === j.suggestionId)?.status !== 'open') {
+            const produced = path.join(store.dataDir, 'jobs', j.id, 'result.png');
+            const madePng = fs.existsSync(produced) && detectImageType(fs.readFileSync(produced)) === 'png';
+            j.state = madePng ? 'done' : 'needs_data';
+            j.finishedAt = now();
+            j.stateNote = 'Пропозицію вже закрито';
+            if (madePng) cleanupJobDir(path.join(store.dataDir, 'jobs', j.id));
+            continue;
+          }
+          j.state = 'queued';
+          j.stateNote = 'Повернуто в чергу після перезапуску сервера';
+          n += 1;
+        }
+        return n;
+      });
+    }
+    // Open proposals made before covers existed (or while generation could not run) get theirs once; a failed one is not retried.
+    let backfilled = 0;
+    if (opts.autoTryOn !== false && suggestionsToRender(store.read()).length) {
+      backfilled = await store.mutate((db) => queueSuggestionRenders(db, opts.autoTryOn).filter((j) => j.state === 'queued').length);
+    }
+    return requeued + backfilled;
   }
 
   // The weekly review (owner, 18.11): first checked two minutes after start, then hourly;
   // the timers never keep the process alive by themselves.
   const weeklyCheck = () => {
-    if (!adviceDue(store.read())) return;
+    if (stopped) return;
+    // A deleted test account's folder may already be gone (CLI delete): stop cleanly instead of crashing or re-seeding.
+    if (!fs.existsSync(store.dataDir)) {
+      stop();
+      return;
+    }
+    try {
+      if (!adviceDue(store.read())) return;
+    } catch {
+      stop();
+      return;
+    }
     void store
       .mutate((db) => {
         if (adviceDue(db)) queueAdvice(db, 'Тижневий перегляд');
@@ -1220,7 +1427,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       .then(() => drain())
       .catch(() => undefined);
   };
-  const timers = [setTimeout(weeklyCheck, 2 * 60 * 1000), setInterval(weeklyCheck, 60 * 60 * 1000)];
+  const timers = [setTimeout(weeklyCheck, opts.weeklyDelayMs ?? 2 * 60 * 1000), setInterval(weeklyCheck, 60 * 60 * 1000)];
   for (const t of timers) t.unref?.();
   /** A deleted account's queue stops: no new jobs start and the weekly review ends. */
   const stop = () => {

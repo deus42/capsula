@@ -359,10 +359,12 @@ export interface SnapshotSlot {
 export interface Job {
   id: string;
   /** Missing kind means a try-on (records created before packshots). */
-  kind?: 'tryon' | 'packshot' | 'intake' | 'analyze' | 'shopsearch' | 'advise' | 'storefind' | 'discover' | 'wearreview' | 'identity_prep' | 'capsule_plan' | 'capsule_match' | 'fit_analysis';
+  kind?: 'tryon' | 'packshot' | 'intake' | 'analyze' | 'shopsearch' | 'advise' | 'storefind' | 'discover' | 'wearreview' | 'identity_prep' | 'capsule_plan' | 'capsule_match' | 'fit_analysis' | 'capsule_bootstrap' | 'starter_looks';
   lookId?: string;
   /** tryon: the variant of `lookId` this picture is for; absent for the look itself. */
   variantId?: string;
+  /** tryon: the open proposal whose first look this picture is for, instead of a saved look (never with `lookId`). */
+  suggestionId?: string;
   /** wearreview: the worn look whose real photos are read. */
   wearId?: string;
   /** intake: uploaded photos to recognise. */
@@ -372,7 +374,7 @@ export interface Job {
   batch?: boolean;
   /** identity_prep: original photos and preferences for building the candidate base portrait + headless body crop. */
   identityInput?: { facePhotoId: string; bodyPhotoId: string; noGlasses: boolean; hairstyle?: string };
-  /** capsule_match: optional subset of capsule ids to match wardrobe pieces onto. */
+  /** capsule_match: optional subset of capsule ids to match wardrobe pieces onto; starter_looks: the approved capsules. */
   targetCapsuleIds?: string[];
   /** intake: wardrobe candidates created from the photo. */
   createdItemIds?: string[];
@@ -538,11 +540,25 @@ export interface Settings {
   concurrency?: number;
 }
 
+/** The try-on of a proposal's first look, made before it is added; it becomes the look's picture on «Додати». */
+export interface SuggestionRender {
+  jobId: string;
+  imagePath: string;
+  tool: string;
+  model: string;
+  prompt: string;
+  sources: string[];
+  usedItemPhotos: boolean;
+  notes?: string;
+  createdAt: string;
+}
+
 /** Advisor proposal: a new look or a new capsule from owned items, added only on the owner's «Додати». */
 export interface Suggestion {
   id: string;
   kind: 'look' | 'capsule';
-  status: 'open' | 'accepted' | 'rejected';
+  /** «superseded»: a newer advisor answer or search replaced it while its try-on was still running; hidden, never «never again». */
+  status: 'open' | 'accepted' | 'rejected' | 'superseded';
   name: string;
   why: string;
   capsuleId?: string | null;
@@ -552,6 +568,8 @@ export interface Suggestion {
   /** «search»: a result of «Нові» (owner, 19.11); otherwise an advisor proposal. */
   source?: 'search';
   jobId: string;
+  /** The try-on of `looks[0]` (one cover per card). */
+  render?: SuggestionRender;
   createdAt: string;
   decidedAt?: string;
 }
@@ -599,8 +617,27 @@ export interface CapsuleMatchDraft {
   note?: string;
 }
 
+/**
+ * A wardrobe-first capsule proposal (setup step 4): a distinct style built around the person's own pieces, with its
+ * closed set (owned pieces, 1–2 anchors) and 1–3 purchases that unlock the most looks. Waits for approval.
+ */
+export interface BootstrapCapsuleDraft {
+  id: string;
+  name: string;
+  season: Season;
+  periods: Period[];
+  description: string;
+  situations: string[];
+  ownedItemIds: string[];
+  baseItemIds: string[];
+  missing: CapsuleMatchDraft['missing'];
+  note?: string;
+  selected: boolean;
+}
+
 /** Resumable step-by-step onboarding state; proposals stay here until explicitly approved by the person. */
 export interface OnboardingState {
+  /** Four steps since 29.11; 5 is the last step of the older five-step setup. */
   step?: 1 | 2 | 3 | 4 | 5;
   completedAt?: string;
   identityDraft?: IdentityDraft;
@@ -608,6 +645,12 @@ export interface OnboardingState {
   capsuleDrafts?: CapsuleDraft[];
   matchDrafts?: CapsuleMatchDraft[];
   unmatchedItemIds?: string[];
+  /** Step 4: proposed capsules from the person's own wardrobe, and the optional short style note they came from. */
+  bootstrapDrafts?: BootstrapCapsuleDraft[];
+  bootstrapNote?: string;
+  /** Step 4: capsules approved and starter looks, try-ons and ratings started. */
+  starterActivatedAt?: string;
+  starterCapsuleIds?: string[];
 }
 
 export interface DB {
@@ -792,9 +835,16 @@ export function validateDb(db: unknown): string | null {
       if (err) return `Капсула ${c.id}: ${err}`;
     }
   }
+  if (d.suggestions !== undefined && !Array.isArray(d.suggestions)) return 'Колекція suggestions пошкоджена';
+  const suggestionIds = new Set((d.suggestions ?? []).map((s) => s?.id).filter((id): id is string => typeof id === 'string' && Boolean(id)));
   for (const j of d.jobs) {
     if (!JOB_STATES.includes(j.state)) return `Завдання ${j.id}: невідомий стан`;
-    if ((j.kind ?? 'tryon') === 'tryon' && !(j.lookId && has('looks', j.lookId))) return `Завдання ${j.id}: немає образу`;
+    const isTryon = (j.kind ?? 'tryon') === 'tryon';
+    if (j.suggestionId !== undefined && !isTryon) return `Завдання ${j.id}: пропозицію можна лише приміряти`;
+    if (isTryon && j.suggestionId !== undefined) {
+      // A proposal's try-on names the proposal only; once it is added the job moves to the new look.
+      if (!(typeof j.suggestionId === 'string' && j.suggestionId && !j.lookId && !j.variantId && suggestionIds.has(j.suggestionId))) return `Завдання ${j.id}: немає пропозиції`;
+    } else if (isTryon && !(j.lookId && has('looks', j.lookId))) return `Завдання ${j.id}: немає образу`;
     if (!variantOk(j.lookId, j.variantId)) return `Завдання ${j.id}: немає варіанта образу`;
     if (j.kind === 'packshot' && !((j.itemId && has('items', j.itemId)) || (j.needId && has('needs', j.needId)))) return `Завдання ${j.id}: немає речі`;
     if (j.kind === 'shopsearch' && !(j.needId && has('needs', j.needId))) return `Завдання ${j.id}: немає покупки`;
@@ -810,6 +860,15 @@ export function validateDb(db: unknown): string | null {
     if (j.retryOf && !has('jobs', j.retryOf)) return `Завдання ${j.id}: немає попередньої спроби`;
     if (j.resultId && !has('results', j.resultId)) return `Завдання ${j.id}: немає результату`;
     if (j.snapshot.identity && !validIdentity(j.snapshot.identity)) return `Завдання ${j.id}: некоректний оригінал зовнішності`;
+  }
+  for (const s of d.suggestions ?? []) {
+    if (!s?.render) continue;
+    // A proposal's picture is the finished try-on made for exactly this proposal.
+    const job = d.jobs.find((j) => j.id === s.render!.jobId);
+    if (!job) return `Пропозиція ${s.id}: немає завдання примірки`;
+    if ((job.kind ?? 'tryon') !== 'tryon' || job.suggestionId !== s.id) return `Пропозиція ${s.id}: примірка іншого образу`;
+    if (job.state !== 'done') return `Пропозиція ${s.id}: примірка ще не готова`;
+    if (!isRelativeSafe(s.render.imagePath)) return `Пропозиція ${s.id}: недозволений шлях`;
   }
   for (const r of d.results) {
     if (!has('jobs', r.jobId)) return `Результат ${r.id}: немає завдання`;
@@ -854,6 +913,25 @@ export function validateDb(db: unknown): string | null {
     if (f.source !== 'auto' && f.source !== 'owner') return 'Профіль: невідоме джерело крою';
     if (f.bodySummary !== undefined && typeof f.bodySummary !== 'string') return 'Профіль: некоректний опис статури';
     if (typeof f.updatedAt !== 'string' || !Number.isFinite(Date.parse(f.updatedAt))) return 'Профіль: некоректна дата крою';
+  }
+  if (d.onboarding !== undefined) {
+    const o = d.onboarding;
+    if (!o || typeof o !== 'object') return 'Налаштування пошкоджені';
+    if (o.step !== undefined && ![1, 2, 3, 4, 5].includes(o.step)) return 'Налаштування: невідомий крок';
+    const strings = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+    if (o.starterActivatedAt !== undefined && typeof o.starterActivatedAt !== 'string') return 'Налаштування: некоректна дата запуску';
+    if (o.starterCapsuleIds !== undefined && !strings(o.starterCapsuleIds)) return 'Налаштування: некоректні стартові капсули';
+    if (o.bootstrapNote !== undefined && typeof o.bootstrapNote !== 'string') return 'Налаштування: некоректне побажання';
+    if (o.bootstrapDrafts !== undefined) {
+      if (!Array.isArray(o.bootstrapDrafts)) return 'Налаштування: пошкоджені пропозиції капсул';
+      for (const c of o.bootstrapDrafts) {
+        if (!c || typeof c.id !== 'string' || typeof c.name !== 'string' || !SEASONS.includes(c.season)) return 'Пропозиція капсули: некоректний запис';
+        if (!Array.isArray(c.periods) || c.periods.some((p) => !PERIODS.includes(p))) return `Пропозиція капсули ${c.id}: невідомий період`;
+        if (!strings(c.situations) || !strings(c.ownedItemIds) || !strings(c.baseItemIds)) return `Пропозиція капсули ${c.id}: некоректний набір`;
+        if (!Array.isArray(c.missing) || c.missing.some((m) => !m || typeof m.title !== 'string' || !CATEGORIES.includes(m.category))) return `Пропозиція капсули ${c.id}: некоректна покупка`;
+        if (typeof c.selected !== 'boolean') return `Пропозиція капсули ${c.id}: некоректний вибір`;
+      }
+    }
   }
   if (d.onboarding?.identityDraft) {
     const draft = d.onboarding.identityDraft;

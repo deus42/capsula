@@ -1,26 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Camera, Check, CheckCheck, RefreshCw, ShoppingBag, Sparkles, Star, Upload, X } from 'lucide-react';
-import type { CapsuleDraft, CapsuleMatchDraft, Category, Job, Look, Period } from '../api.ts';
-import { api, media, quotaNote, thumb, uploadFile } from '../api.ts';
+import { Camera, Check, CheckCheck, RefreshCw, Sparkles, Star, Upload, X } from 'lucide-react';
+import type { BootstrapCapsuleDraft, Category, Item, Job, Period } from '../api.ts';
+import { api, media, quotaNote, starterLeft, thumb, uploadFile } from '../api.ts';
 import { go, useApp, useDb } from '../store.tsx';
-import { Badge, CategoryIcon, Composer, ConfirmButton, Empty, JobBar, LookArt, LookCollage } from '../components/ui.tsx';
-import {
-  CATEGORY_LABEL, PERIOD_LABEL, SEASON_LABEL, capsuleLooks, currentCover, distinctLooks,
-  isBlockedEyewear, openSuggestions, periodLine, purchaseRanking, scoreLabel,
-} from '../lib.ts';
-import { MAX_BASE_PIECES, capsuleCombinations, capsuleLimits, capsuleSet, fashionCapsules, pieceGroup, type PieceGroup } from '../capsule-pieces.ts';
-import { STYLE_CATALOGUE, stylePieces } from '../style-catalogue.ts';
-import { LOOKS, currentLanguage, plural, t } from '../i18n.ts';
+import { Badge, CategoryIcon, ConfirmButton, Empty, JobBar, LookArt } from '../components/ui.tsx';
+import { PaywallBanner } from '../components/Paywall.tsx';
+import { CATEGORY_LABEL, PERIOD_LABEL, capsuleLooks, capsuleRating, currentCover, distinctLooks, isBlockedEyewear, scoreLabel } from '../lib.ts';
+import { starterActivationPending } from '../starter-activation.ts';
+import { MAX_BASE_PIECES, capsuleCombinations, capsuleLimits, pieceGroup, type PieceGroup } from '../capsule-pieces.ts';
+import { LOOKS, plural, t } from '../i18n.ts';
 
-type Step = 1 | 2 | 3 | 4 | 5;
+type Step = 1 | 2 | 3 | 4;
 const PERIODS: Period[] = ['spring', 'summer', 'early-autumn', 'late-autumn', 'winter'];
 const STEPS: { n: Step; label: string }[] = [
   { n: 1, label: 'Опора' },
-  { n: 2, label: 'Капсули' },
-  { n: 3, label: 'Гардероб' },
-  { n: 4, label: 'Набори' },
-  { n: 5, label: 'Образи' },
+  { n: 2, label: 'Завантаження' },
+  { n: 3, label: 'Тріаж' },
+  { n: 4, label: 'Капсули й образи' },
 ];
+const pending = (j?: Job) => j?.state === 'queued' || j?.state === 'running';
+
+/** The picture a piece is shown with: its catalogue picture, else its first photo. */
+function itemPicture(db: ReturnType<typeof useDb>, item: Item) {
+  return ((item.packshotId && db.photos.find((p) => p.id === item.packshotId)) || item.photoIds.map((id) => db.photos.find((p) => p.id === id)).find(Boolean))?.path;
+}
 
 /** Quiet photo uploader box for Step 1 (face or full-body original). */
 function PhotoSlot({
@@ -111,8 +114,11 @@ function StepIdentity({ onNext }: { onNext: () => void }) {
   const [editing, setEditing] = useState(!approved);
 
   const job = db.jobs.filter((j) => j.kind === 'identity_prep').at(-1);
-  const busy = job?.state === 'queued' || job?.state === 'running';
+  const busy = pending(job);
   const limit = quotaNote(session, 'tryon');
+  // The free setup: one identity and two redos.
+  const firstLeft = starterLeft(session, 'identity');
+  const redosLeft = starterLeft(session, 'identityRedo');
 
   const prepare = (instructions = '') =>
     act(
@@ -153,7 +159,7 @@ function StepIdentity({ onNext }: { onNext: () => void }) {
           </div>
           <div className="setup-actions">
             <button type="button" className="btn" onClick={() => setEditing(true)}>{t('Оновити опору')}</button>
-            <button type="button" className="btn primary" onClick={onNext}>{t('Далі: капсули')}</button>
+            <button type="button" className="btn primary" onClick={onNext}>{t('Далі: завантаження')}</button>
           </div>
         </div>
       )}
@@ -183,15 +189,16 @@ function StepIdentity({ onNext }: { onNext: () => void }) {
           {draft.notes && <p className="small muted">{draft.notes}</p>}
           <div className="setup-review-bar">
             <span className="setup-ask">{t('Це я?')}</span>
-            <button type="button" className="btn primary" disabled={busy} onClick={() => void approve()}>
+            <button type="button" className="btn primary" disabled={busy} onClick={() => void approve()} data-testid="identity-approve-btn">
               <Check size={14} /> {t('Так, зберегти опору')}
             </button>
-            <button type="button" className="btn" disabled={busy || Boolean(limit)} onClick={() => void prepare(redoNote)}>
+            <button type="button" className="btn" disabled={busy || Boolean(limit)} onClick={() => void prepare(redoNote)} data-testid="identity-redo-btn">
               <RefreshCw size={14} /> {t('Переробити')}
             </button>
             <button type="button" className="btn ghost" disabled={busy} onClick={() => void act(() => api('DELETE', '/api/identity/draft'))}>
               {t('Замінити фото')}
             </button>
+            {redosLeft !== null && <span className="small muted">{t('Безкоштовних переробок: {n}', { n: redosLeft + (firstLeft ?? 0) })}</span>}
           </div>
           <input
             className="input"
@@ -243,7 +250,7 @@ function StepIdentity({ onNext }: { onNext: () => void }) {
           {limit && <p className="miss" role="status">{limit}</p>}
 
           <div className="setup-actions">
-            <button type="button" className="btn primary" disabled={!faceId || !bodyId || busy || Boolean(limit)} onClick={() => void prepare()}>
+            <button type="button" className="btn primary" disabled={!faceId || !bodyId || busy || Boolean(limit)} onClick={() => void prepare()} data-testid="identity-prepare-btn">
               <Sparkles size={14} /> {t('Зібрати опору')}
             </button>
             <button type="button" className="btn ghost" onClick={onNext}>{t('Пропустити поки що')}</button>
@@ -254,557 +261,476 @@ function StepIdentity({ onNext }: { onNext: () => void }) {
   );
 }
 
-/** Step 2: Prompt-driven capsule planning + catalogue picks + human review. */
-function StepCapsules({ onNext }: { onNext: () => void }) {
+interface Staged { key: string; file: File; url: string }
+
+/** Step 2: chosen photos wait in a preview grid; only the approved batch is uploaded and recognised. */
+function StepUpload({ onNext }: { onNext: () => void }) {
   const db = useDb();
-  const { act, session } = useApp();
-  const lang = currentLanguage();
-  const existing = fashionCapsules(db);
-  const [prompt, setPrompt] = useState(db.onboarding?.capsulePrompt ?? '');
-  const [drafts, setDrafts] = useState<CapsuleDraft[]>(db.onboarding?.capsuleDrafts ?? []);
-  const draftKey = (db.onboarding?.capsuleDrafts ?? []).map((d) => d.id).join(',');
+  const { act, session, showPaywall } = useApp();
+  const input = useRef<HTMLInputElement>(null);
+  const [staged, setStaged] = useState<Staged[]>([]);
+  const [sending, setSending] = useState<{ sent: number; total: number } | null>(null);
+  const urls = useRef(new Set<string>());
+  useEffect(() => () => { for (const u of urls.current) URL.revokeObjectURL(u); }, []);
 
-  useEffect(() => {
-    setDrafts(db.onboarding?.capsuleDrafts ?? []);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [draftKey]);
+  const left = starterLeft(session, 'starterPhotos');
+  const over = left !== null && staged.length > left;
+  const intake = db.jobs.filter((j) => j.kind === 'intake');
+  const packshots = db.jobs.filter((j) => j.kind === 'packshot' && j.itemId);
+  const running = [...intake, ...packshots].filter(pending);
+  const items = db.items.filter((i) => !i.mergedInto && i.status !== 'inactive');
 
-  const job = db.jobs.filter((j) => j.kind === 'capsule_plan').at(-1);
-  const busy = job?.state === 'queued' || job?.state === 'running';
-  const limit = quotaNote(session, 'styling');
-
-  const plan = async () => {
-    if (!prompt.trim()) return;
-    await act(() => api('POST', '/api/onboarding/plan-capsules', { prompt }), t('Підбираю капсули'));
+  const add = (files: FileList | null) => {
+    const next = [...staged];
+    for (const file of Array.from(files ?? [])) {
+      const key = `${file.name}:${file.size}:${file.lastModified}`;
+      if (next.some((s) => s.key === key)) continue;
+      const url = URL.createObjectURL(file);
+      urls.current.add(url);
+      next.push({ key, file, url });
+    }
+    setStaged(next);
+    if (input.current) input.current.value = '';
+  };
+  const remove = (key: string) => {
+    const gone = staged.find((s) => s.key === key);
+    if (gone) {
+      URL.revokeObjectURL(gone.url);
+      urls.current.delete(gone.url);
+    }
+    setStaged(staged.filter((s) => s.key !== key));
   };
 
-  const selected = drafts.filter((d) => d.selected);
-  const commit = async () => {
-    const ok = await act(
-      () => api('POST', '/api/onboarding/approve-capsules', { capsules: selected }),
-      t('Капсули збережено'),
-    );
-    if (ok) onNext();
+  const approve = async () => {
+    const list = [...staged];
+    if (!list.length) return;
+    setSending({ sent: 0, total: list.length });
+    const done = new Set<string>();
+    await act(async () => {
+      // Every photo is queued before the runner starts, so the batch ends with one advisor run.
+      try {
+        for (const [i, s] of list.entries()) {
+          await uploadFile(s.file, { kind: 'intake', batch: '1', intent: 'garments', ...(i < list.length - 1 ? { run: '0' } : {}) });
+          done.add(s.key);
+          setSending({ sent: done.size, total: list.length });
+        }
+      } finally {
+        // Stopped partway: the photos already queued are still recognised.
+        if (done.size > 0 && done.size < list.length) await api('POST', '/api/runner/run').catch(() => undefined);
+      }
+    }, t('Додано фото: {n}', { n: list.length }));
+    for (const s of list) if (done.has(s.key)) URL.revokeObjectURL(s.url);
+    setStaged((cur) => cur.filter((s) => !done.has(s.key)));
+    setSending(null);
   };
 
-  const updateDraft = (id: string, patch: Partial<CapsuleDraft>) =>
-    setDrafts((list) => list.map((d) => (d.id === id ? { ...d, ...patch } : d)));
-
-  const togglePeriod = (d: CapsuleDraft, p: Period) => {
-    const has = d.periods.includes(p);
-    const next = has ? d.periods.filter((x) => x !== p) : [...d.periods, p];
-    if (next.length) updateDraft(d.id, { periods: next });
-  };
-
-  const starters = [
-    'Офіс без суворого дрес-коду, прогулянки містом і вечері в ресторані',
-    'Спокійний мінімалізм у натуральних тканинах на весну, осінь і зиму',
-    'Поїздки, прогулянки біля моря й розслаблені вихідні',
-  ];
-  const takenNames = new Set(existing.map((c) => c.name));
-  const catalogue = STYLE_CATALOGUE.filter((s) => !takenNames.has(s.name));
+  const counted = (jobs: Job[]) => ({ done: jobs.filter((j) => j.state === 'done').length, total: jobs.length });
+  const recognised = counted(intake);
+  const pictured = counted(packshots);
 
   return (
     <section className="setup-section">
       <div className="setup-head">
-        <h2>{t('Твої капсули')}</h2>
-        <p className="muted">{t('Капсула — це окремий стиль із закритим набором речей, які поєднуються між собою. Опиши свій ритм або вибери готові стилі.')}</p>
+        <h2>{t('Завантаж свій гардероб')}</h2>
+        <p className="muted">{t('Вибери фото речей: на собі, на вішалці, розкладені чи скріншоти замовлень. Перед завантаженням прибери зайві.')}</p>
       </div>
 
-      <Composer
-        className="setup-composer"
-        value={prompt}
-        onChange={setPrompt}
-        onSend={() => void plan()}
-        busy={busy}
-        label={t('Запропонувати капсули')}
-        placeholder={t('Опиши свій стиль, ритм тижня, клімат і улюблені кольори…')}
-      />
-      <div className="setup-chips">
-        {starters.map((s) => (
-          <button key={s} type="button" className="setup-chip" onClick={() => setPrompt(t(s))}>{t(s)}</button>
-        ))}
-      </div>
+      {session?.paywallRequired && <PaywallBanner onOpen={() => showPaywall()} />}
 
-      {busy && job && <JobBar job={job} label />}
-      {job?.state === 'error' && !busy && <p className="miss" role="status">{t(job.stateNote ?? 'Не вдалося підібрати капсули')}</p>}
-      {limit && <p className="miss" role="status">{limit}</p>}
+      <button type="button" className="dropzone setup-batch-drop" onClick={() => input.current?.click()} disabled={Boolean(sending)}>
+        <Upload size={22} style={{ margin: '0 auto 8px' }} />
+        <b>{t('Вибрати фото речей')}</b>
+        {left !== null && <span className="small muted">{t('Безкоштовно ще {n} фото', { n: left })}</span>}
+      </button>
+      <input ref={input} type="file" accept="image/*,.heic,.heif" multiple hidden onChange={(e) => add(e.target.files)} data-testid="upload-input" />
 
-      {drafts.length > 0 && (
+      {staged.length > 0 && (
         <div className="setup-block">
-          <div className="section-head" style={{ marginTop: 0 }}>
-            <h3 className="h2">{t('Пропозиції стиліста')} <span className="count">{selected.length}/{drafts.length}</span></h3>
-          </div>
-          <div className="setup-draft-grid">
-            {drafts.map((d) => (
-              <article key={d.id} className={`setup-draft${d.selected ? '' : ' off'}`}>
-                <div className="setup-draft-top">
-                  <input
-                    className="setup-draft-name"
-                    value={d.name}
-                    onChange={(e) => updateDraft(d.id, { name: e.target.value })}
-                    aria-label={t('Назва')}
-                  />
-                  <button
-                    type="button"
-                    className={`btn sm${d.selected ? ' primary' : ''}`}
-                    onClick={() => updateDraft(d.id, { selected: !d.selected })}
-                  >
-                    {d.selected ? <><Check size={13} /> {t('Беру')}</> : t('Прибрано')}
-                  </button>
-                </div>
-                <div className="filters start">
-                  {PERIODS.map((p) => (
-                    <button key={p} type="button" className={d.periods.includes(p) ? 'on' : ''} onClick={() => togglePeriod(d, p)}>
-                      {t(PERIOD_LABEL[p])}
-                    </button>
-                  ))}
-                </div>
-                <textarea
-                  className="textarea setup-draft-desc"
-                  value={d.description}
-                  onChange={(e) => updateDraft(d.id, { description: e.target.value })}
-                  rows={3}
-                />
-                {d.keyPieces.length > 0 && (
-                  <p className="small muted">{d.keyPieces.join(' · ')}</p>
-                )}
-              </article>
+          <div className="upload-stage-grid" data-testid="upload-stage-grid">
+            {staged.map((s) => (
+              <figure key={s.key} className="upload-stage-tile">
+                <img src={s.url} alt={s.file.name} />
+                <button type="button" className="upload-stage-remove" onClick={() => remove(s.key)} disabled={Boolean(sending)} aria-label={t('Прибрати')}><X size={13} /></button>
+              </figure>
             ))}
           </div>
+          {over && <p className="miss" role="status">{t('Безкоштовно ще {n} фото — прибери зайві', { n: left! })}</p>}
           <div className="setup-actions">
-            <button type="button" className="btn primary" disabled={!selected.length} onClick={() => void commit()}>
-              <Check size={14} /> {t('Затвердити капсули')} ({selected.length})
+            <button type="button" className="btn primary" disabled={Boolean(sending)} onClick={() => void approve()} data-testid="upload-approve-btn">
+              <Check size={14} /> {t('Підтвердити й розпізнати ({n})', { n: staged.length })}
             </button>
           </div>
         </div>
       )}
 
-      {existing.length > 0 && (
-        <div className="setup-block">
-          <div className="section-head" style={{ marginTop: 0 }}>
-            <h3 className="h2">{t('Твої активні капсули')} <span className="count">{existing.length}</span></h3>
-          </div>
-          <div className="setup-existing-caps">
-            {existing.map((c) => (
-              <div key={c.id} className="setup-cap-pill">
-                <b>{c.name}</b>
-                <span className="small muted">{c.periods?.length ? periodLine(c) : t(SEASON_LABEL[c.season])}</span>
-              </div>
-            ))}
-          </div>
-          <div className="setup-actions">
-            <button type="button" className="btn primary" onClick={onNext}>{t('Далі: гардероб')}</button>
-          </div>
-        </div>
-      )}
-
-      {catalogue.length > 0 && (
-        <div className="setup-block">
-          <div className="section-head" style={{ marginTop: 0 }}>
-            <h3 className="h2">{t('Або додай із каталогу стилів')}</h3>
-          </div>
-          <div className="home-caps">
-            {catalogue.slice(0, 6).map((s) => (
-              <div key={s.id} className="capsule-card style-card">
-                <div>
-                  <span className="eyebrow-sm tile-period">{periodLine({ periods: s.periods })}</span>
-                  <h3>{s.name}</h3>
-                  <p className="style-idea">{s.idea[lang]}</p>
-                  <p className="style-pieces">{stylePieces(s, db.profile.wardrobeFocus).slice(0, 5).map((x) => x[lang]).join(' · ')}</p>
-                </div>
-                <button
-                  type="button"
-                  className="btn sm"
-                  onClick={() => void act(() => api('POST', '/api/capsules/from-style', { styleId: s.id }), t('Капсулу додано'))}
-                >
-                  {t('Додати')}
-                </button>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </section>
-  );
-}
-
-/** Step 3: Batch wardrobe upload + live digitization status + inline triage. */
-function StepWardrobe({ onNext }: { onNext: () => void }) {
-  const db = useDb();
-  const { act } = useApp();
-  const input = useRef<HTMLInputElement>(null);
-  const [uploading, setUploading] = useState(false);
-
-  const intakePending = db.jobs.filter((j) => j.kind === 'intake' && (j.state === 'queued' || j.state === 'running')).length;
-  const packshotPending = db.jobs.filter((j) => j.kind === 'packshot' && (j.state === 'queued' || j.state === 'running')).length;
-  const activeItems = db.items.filter((i) => !i.mergedInto && i.status !== 'inactive');
-  const pendingItems = activeItems.filter((i) => i.status === 'needs_confirmation');
-  const bulkConfirmIds = pendingItems.filter((i) => !i.possibleDuplicateOf).map((i) => i.id);
-  const confirmedItems = activeItems.filter((i) => i.status === 'confirmed');
-
-  const uploadBatch = async (files: FileList | null) => {
-    const list = Array.from(files ?? []);
-    if (!list.length) return;
-    setUploading(true);
-    await act(async () => {
-      // Every photo of a batch is queued before the runner starts, so the burst ends with one advisor run.
-      let sent = 0;
-      try {
-        for (const [i, f] of list.entries()) {
-          await uploadFile(f, { kind: 'intake', batch: '1', intent: 'garments', ...(i < list.length - 1 ? { run: '0' } : {}) });
-          sent += 1;
-        }
-      } finally {
-        // A failed upload partway: the photos already queued still get processed.
-        if (sent > 0 && sent < list.length) await api('POST', '/api/runner/run').catch(() => undefined);
-      }
-    }, list.length > 1 ? t('Додано фото: {n}', { n: list.length }) : t('Фото додано'));
-    setUploading(false);
-    if (input.current) input.current.value = '';
-  };
-
-  const setStatus = (ids: string[], status: 'confirmed' | 'inactive') =>
-    act(() => api('POST', '/api/items/batch-status', { ids, status }), status === 'confirmed' ? t('Підтверджено') : t('Прибрано в «Неактуальні»'));
-
-  const confirmItem = (item: (typeof pendingItems)[number]) => item.possibleDuplicateOf
-    ? act(() => api('PATCH', `/api/items/${item.id}`, { rev: item.rev, status: 'confirmed', clearDuplicate: true }), t('Підтверджено'))
-    : setStatus([item.id], 'confirmed');
-
-  const itemPhoto = (item: (typeof activeItems)[number]) => {
-    const p = (item.packshotId && db.photos.find((x) => x.id === item.packshotId)) || item.photoIds.map((id) => db.photos.find((x) => x.id === id)).find(Boolean);
-    return p?.path;
-  };
-
-  return (
-    <section className="setup-section">
-      <div className="setup-head">
-        <h2>{t('Оцифруй свій гардероб')}</h2>
-        <p className="muted">{t('Завантаж 5–20 фото речей (на собі, на вішалці, розкладених чи скріншоти замовлень). Ми розпізнаємо кожну річ і зробимо чисті каталожні фото.')}</p>
-      </div>
-
-      <button type="button" className="dropzone setup-batch-drop" onClick={() => input.current?.click()} disabled={uploading}>
-        <Upload size={22} style={{ margin: '0 auto 8px' }} />
-        <b>{uploading ? t('Завантажую фото…') : t('Завантажити фото речей')}</b>
-        <span className="small muted">{t('Можна вибрати одразу багато фото — система опрацює їх по черзі')}</span>
-      </button>
-      <input ref={input} type="file" accept="image/*,.heic,.heif" multiple hidden onChange={(e) => void uploadBatch(e.target.files)} />
-
-      {(intakePending > 0 || packshotPending > 0 || activeItems.length > 0) && (
-        <p className="setup-status" role="status">
-          {[
-            intakePending > 0 && t('Розпізнаю фото: {n}', { n: intakePending }),
-            packshotPending > 0 && t('Роблю каталожні фото: {n}', { n: packshotPending }),
-            t('Речей у гардеробі: {n}', { n: activeItems.length }),
-          ].filter(Boolean).join(' · ')}
-        </p>
-      )}
-
-      {pendingItems.length > 0 && (
-        <div className="setup-block">
-          <div className="section-head" style={{ marginTop: 0 }}>
-            <h3 className="h2">{t('Перевір розпізнані речі')} <span className="count">{pendingItems.length}</span></h3>
-            {bulkConfirmIds.length > 0 && (
-              <button type="button" className="btn sm primary" onClick={() => void setStatus(bulkConfirmIds, 'confirmed')}>
-                <CheckCheck size={14} /> {t('Підтвердити всі')}
-              </button>
-            )}
-          </div>
-          <div className="setup-triage-grid">
-            {pendingItems.map((it) => {
-              const img = itemPhoto(it);
-              const dupTarget = it.possibleDuplicateOf ? activeItems.find((x) => x.id === it.possibleDuplicateOf) : undefined;
-              return (
-                <div key={it.id} className="triage-card">
-                  <a className="img" href={`/wardrobe/${it.id}`}>
-                    {img ? <img src={thumb(img, 360)} alt={it.title} loading="lazy" /> : <span className="render-ph"><CategoryIcon category={it.category} size={22} /></span>}
-                  </a>
-                  <div className="triage-meta">
-                    <a className="nm" href={`/wardrobe/${it.id}`}>{it.title}</a>
-                    <span className="small muted">{t(CATEGORY_LABEL[it.category])}{it.color ? ` · ${it.color}` : ''}</span>
-                  </div>
-                  {dupTarget && (
-                    <div className="triage-duplicate">
-                      <Badge>{t('дублікат?')}</Badge>
-                      <a className="small muted" href={`/wardrobe/${dupTarget.id}`}>{t('Можливо, це «{title}»', { title: dupTarget.title })}</a>
-                    </div>
-                  )}
-                  <div className="triage-actions triage-review-actions">
-                    {dupTarget ? (
-                      <>
-                        <button type="button" className="btn sm primary" onClick={() => void act(() => api('POST', `/api/items/${dupTarget.id}/absorb`, { sourceId: it.id }), t('Фото прикріплено'))}>
-                          {t('Додати фото до «{title}»', { title: dupTarget.title })}
-                        </button>
-                        <button type="button" className="quiet-toggle" onClick={() => void confirmItem(it)}>{t('Окрема')}</button>
-                      </>
-                    ) : (
-                      <button type="button" className="btn sm primary" onClick={() => void confirmItem(it)}><Check size={13} /> {t('Ношу')}</button>
-                    )}
-                    <button type="button" className="quiet-toggle" onClick={() => void setStatus([it.id], 'inactive')}>{t('Не ношу')}</button>
-                    <ConfirmButton
-                      className="quiet-toggle"
-                      title={t('Видалити річ')}
-                      message={t('Видалити «{title}» з гардероба? Фото-оригінали лишаться в архіві.', { title: it.title })}
-                      onConfirm={() => act(() => api('DELETE', `/api/items/${it.id}`), t('Річ видалено'))}
-                    >
-                      {t('Не моя')}
-                    </ConfirmButton>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {confirmedItems.length > 0 && (
-        <div className="setup-block">
-          <div className="section-head" style={{ marginTop: 0 }}>
-            <h3 className="h2">{t('Підтверджені речі')} <span className="count">{confirmedItems.length}</span></h3>
-          </div>
-          <div className="ward-grid">
-            {confirmedItems.map((it) => {
-              const img = itemPhoto(it);
-              return (
-                <a key={it.id} className="wtile" href={`/wardrobe/${it.id}`}>
-                  <span className="img">
-                    {img ? <img src={thumb(img, 360)} alt={it.title} loading="lazy" /> : <span className="render-ph"><CategoryIcon category={it.category} size={22} /></span>}
-                  </span>
-                  <span className="nm">{it.title}</span>
-                </a>
-              );
-            })}
-          </div>
+      {(sending || running.length > 0 || recognised.total > 0) && (
+        <div className="setup-progress" role="status">
+          {sending
+            ? <span className="busy-bar det setup-bar"><i style={{ width: `${(sending.sent / Math.max(1, sending.total)) * 100}%` }} /></span>
+            : running.length > 0 && <span className="busy-bar setup-bar" />}
+          <p className="setup-status">
+            {[
+              sending && t('Завантажую {n} з {total}', { n: sending.sent, total: sending.total }),
+              recognised.total > 0 && t('Розпізнано фото: {n} з {total}', { n: recognised.done, total: recognised.total }),
+              pictured.total > 0 && t('Каталожні фото: {n} з {total}', { n: pictured.done, total: pictured.total }),
+              items.length > 0 && t('Речей: {n}', { n: items.length }),
+            ].filter(Boolean).join(' · ')}
+          </p>
         </div>
       )}
 
       <div className="setup-actions">
-        <button type="button" className="btn primary" disabled={!activeItems.length} onClick={onNext}>
-          {t('Далі: розкласти по капсулах')}
-        </button>
-        {!activeItems.length && <button type="button" className="btn ghost" onClick={onNext}>{t('Пропустити поки що')}</button>}
+        {items.length > 0
+          ? <button type="button" className="btn primary" onClick={onNext} data-testid="setup-next-triage">{t('Далі: перевірити речі →')}</button>
+          : <button type="button" className="btn ghost" onClick={onNext}>{t('Пропустити поки що')}</button>}
       </div>
     </section>
   );
 }
 
-/** Step 4: AI wardrobe-to-capsule matching into closed sets + human review. */
-function StepMatch({ onNext }: { onNext: () => void }) {
+/** One piece in triage: keep, «Не ношу», «Не моя», duplicate resolution and an inline «Перерендер». */
+function TriageCard({ item }: { item: Item }) {
   const db = useDb();
   const { act, session } = useApp();
-  const caps = fashionCapsules(db);
-  const owned = db.items.filter((i) => i.status !== 'inactive' && !i.mergedInto && !isBlockedEyewear(db, i.title));
-  const [drafts, setDrafts] = useState<CapsuleMatchDraft[]>(db.onboarding?.matchDrafts ?? []);
-  const matchKey = (db.onboarding?.matchDrafts ?? []).map((d) => `${d.capsuleId}:${d.ownedItemIds.join('.')}:${d.missing.map((m) => m.id).join('.')}`).join('|');
+  const [rerender, setRerender] = useState(false);
+  const [note, setNote] = useState('');
+  const img = itemPicture(db, item);
+  const dupTarget = item.possibleDuplicateOf ? db.items.find((x) => x.id === item.possibleDuplicateOf && !x.mergedInto && x.status !== 'inactive') : undefined;
+  const job = db.jobs.filter((j) => j.kind === 'packshot' && j.itemId === item.id).at(-1);
+  const drawing = pending(job);
+  const redrawsLeft = starterLeft(session, 'triageRerender');
+  const confirmed = item.status === 'confirmed';
 
-  useEffect(() => {
-    setDrafts(db.onboarding?.matchDrafts ?? []);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [matchKey]);
-
-  const job = db.jobs.filter((j) => j.kind === 'capsule_match').at(-1);
-  const busy = job?.state === 'queued' || job?.state === 'running';
-  const limit = quotaNote(session, 'styling');
-  const alreadySaved = caps.length > 0 && caps.every((c) => Boolean(c.pieces));
-
-  const runMatch = () => act(() => api('POST', '/api/onboarding/match-capsules', {}), t('Розкладаю гардероб по капсулах'));
-
-  const countsOf = (d: CapsuleMatchDraft) => {
-    const counts: Record<PieceGroup, number> = { garments: 0, shoes: 0, accessories: 0 };
-    let tops = 0, layers = 0, bottoms = 0, shoes = 0, dresses = 0;
-    const countCat = (cat: Category) => {
-      counts[pieceGroup(cat)] += 1;
-      if (cat === 'outerwear') layers += 1;
-      else if (cat === 'dresses') dresses += 1;
-      else if (cat === 'trousers' || cat === 'shorts' || cat === 'skirts') bottoms += 1;
-      else if (cat === 'shoes') shoes += 1;
-      else if (cat !== 'accessories') tops += 1;
-    };
-    for (const id of d.ownedItemIds) {
-      const it = owned.find((x) => x.id === id);
-      if (it) countCat(it.category);
+  const confirm = () => item.possibleDuplicateOf
+    ? act(() => api('PATCH', `/api/items/${item.id}`, { rev: item.rev, status: 'confirmed', clearDuplicate: true }), t('Підтверджено'))
+    : act(() => api('POST', '/api/items/batch-status', { ids: [item.id], status: 'confirmed' }), t('Підтверджено'));
+  const redraw = async () => {
+    const ok = await act(() => api('POST', '/api/packshots', { itemIds: [item.id], force: true, run: true, instructions: note.trim() }), t('Оновлюю фото речі'));
+    if (ok) {
+      setRerender(false);
+      setNote('');
     }
-    for (const m of d.missing) if (m.selected) countCat(m.category);
-    return { counts, combos: capsuleCombinations({ top: tops, layer: layers, bottom: bottoms, shoes, dresses }) };
   };
 
-  const mutateDraft = (capsuleId: string, fn: (d: CapsuleMatchDraft) => CapsuleMatchDraft) =>
-    setDrafts((list) => list.map((d) => (d.capsuleId === capsuleId ? fn(d) : d)));
+  return (
+    <div className="triage-card" data-testid="triage-card" data-item-id={item.id} data-status={item.status}>
+      <a className="img" href={`/wardrobe/${item.id}`}>
+        {img ? <img src={thumb(img, 360)} alt={item.title} loading="lazy" /> : <span className="render-ph"><CategoryIcon category={item.category} size={22} /></span>}
+        {drawing && job && <JobBar job={job} />}
+      </a>
+      <div className="triage-meta">
+        <a className="nm" href={`/wardrobe/${item.id}`}>{item.title}</a>
+        <span className="small muted">{t(CATEGORY_LABEL[item.category])}{item.color ? ` · ${item.color}` : ''}</span>
+      </div>
+      {dupTarget && (
+        <div className="triage-duplicate">
+          <Badge>{t('дублікат?')}</Badge>
+          <a className="small muted" href={`/wardrobe/${dupTarget.id}`}>{t('Можливо, це «{title}»', { title: dupTarget.title })}</a>
+        </div>
+      )}
+      <div className="triage-actions triage-review-actions">
+        {dupTarget ? (
+          <>
+            <button type="button" className="btn sm primary" onClick={() => void act(() => api('POST', `/api/items/${dupTarget.id}/absorb`, { sourceId: item.id }), t('Фото прикріплено'))} data-testid="triage-merge">
+              {t('Обʼєднати')}
+            </button>
+            <button type="button" className="quiet-toggle" onClick={() => void confirm()} data-testid="triage-separate">{t('Окрема')}</button>
+          </>
+        ) : confirmed ? (
+          <span className="triage-kept small"><Check size={13} /> {t('Актуальна')}</span>
+        ) : (
+          <button type="button" className="btn sm primary" onClick={() => void confirm()} data-testid="triage-confirm"><Check size={13} /> {t('Актуальна')}</button>
+        )}
+        <button type="button" className="quiet-toggle" onClick={() => void act(() => api('POST', '/api/items/batch-status', { ids: [item.id], status: 'inactive' }), t('Прибрано в «Неактуальні»'))} data-testid="triage-inactive">{t('Не ношу')}</button>
+        <ConfirmButton
+          className="quiet-toggle"
+          title={t('Видалити річ')}
+          message={t('Видалити «{title}» з гардероба? Фото-оригінали лишаться в архіві.', { title: item.title })}
+          onConfirm={() => act(() => api('DELETE', `/api/items/${item.id}`), t('Річ видалено'))}
+        >
+          {t('Не моя')}
+        </ConfirmButton>
+        <button type="button" className={`quiet-toggle${rerender ? ' on' : ''}`} onClick={() => setRerender(!rerender)} disabled={drawing} aria-expanded={rerender} data-testid="triage-rerender-toggle">
+          {drawing ? t('Оновлюю…') : t('Перерендер')}
+        </button>
+      </div>
+      {rerender && !drawing && (
+        <div className="triage-rerender">
+          <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder={t('Що підправити…')} maxLength={400} data-testid="triage-rerender-input"
+            onKeyDown={(e) => { if (e.key === 'Enter') void redraw(); }} />
+          <button type="button" className="btn sm" onClick={() => void redraw()} data-testid="triage-rerender-submit">{t('Оновити')}</button>
+          {redrawsLeft !== null && <span className="small muted">{redrawsLeft} / {session!.onboardingGrant!.caps.triageRerender}</span>}
+        </div>
+      )}
+      {job?.state === 'error' && !drawing && <span className="miss">{t(job.stateNote ?? 'Не вдалося оновити фото речі')}</span>}
+    </div>
+  );
+}
 
-  const toggleItem = (capsuleId: string, itemId: string) =>
-    mutateDraft(capsuleId, (d) => {
-      const has = d.ownedItemIds.includes(itemId);
-      if (has) return { ...d, ownedItemIds: d.ownedItemIds.filter((x) => x !== itemId), baseItemIds: d.baseItemIds.filter((x) => x !== itemId) };
-      const it = owned.find((x) => x.id === itemId);
-      const cap = caps.find((c) => c.id === d.capsuleId);
-      if (!it || !cap) return d;
-      const limits = capsuleLimits(cap);
-      const g = pieceGroup(it.category);
-      if (countsOf(d).counts[g] >= limits[g]) return d;
-      return { ...d, ownedItemIds: [...d.ownedItemIds, itemId] };
-    });
-
-  const toggleBase = (capsuleId: string, itemId: string) =>
-    mutateDraft(capsuleId, (d) => {
-      if (d.baseItemIds.includes(itemId)) return { ...d, baseItemIds: d.baseItemIds.filter((x) => x !== itemId) };
-      if (d.baseItemIds.length >= MAX_BASE_PIECES) return d;
-      return { ...d, baseItemIds: [...d.baseItemIds, itemId] };
-    });
-
-  const toggleMissing = (capsuleId: string, missId: string) =>
-    mutateDraft(capsuleId, (d) => {
-      const cap = caps.find((c) => c.id === d.capsuleId);
-      const missing = d.missing.find((m) => m.id === missId);
-      if (!cap || !missing) return d;
-      const limits = capsuleLimits(cap);
-      const g = pieceGroup(missing.category);
-      if (!missing.selected && countsOf(d).counts[g] >= limits[g]) return d;
-      return { ...d, missing: d.missing.map((m) => m.id === missId ? { ...m, selected: !m.selected } : m) };
-    });
-
-  const commit = async () => {
-    const sets = drafts.map((d) => ({
-      capsuleId: d.capsuleId,
-      ownedItemIds: d.ownedItemIds,
-      baseItemIds: d.baseItemIds,
-      missing: d.missing.filter((m) => m.selected).map(({ title, category, priority, why }) => ({ title, category, priority, why })),
-    }));
-    const ok = await act(() => api('POST', '/api/onboarding/approve-sets', { sets }), t('Набори капсул затверджено'));
-    if (ok) onNext();
-  };
-
-  const usedIds = useMemo(() => new Set(drafts.flatMap((d) => d.ownedItemIds)), [drafts]);
-  const unmatched = owned.filter((i) => !usedIds.has(i.id));
-  const photoOf = (id: string) => {
-    const it = db.items.find((x) => x.id === id);
-    if (!it) return undefined;
-    return (it.packshotId && db.photos.find((p) => p.id === it.packshotId)?.path) || it.photoIds.map((pid) => db.photos.find((p) => p.id === pid)?.path).find(Boolean);
-  };
+/** Step 3: every recognised piece as a card; bulk confirm for the clean ones. */
+function StepTriage({ onNext }: { onNext: () => void }) {
+  const db = useDb();
+  const { act } = useApp();
+  const items = db.items.filter((i) => !i.mergedInto && i.status !== 'inactive' && !isBlockedEyewear(db, i.title));
+  const waiting = items.filter((i) => i.status === 'needs_confirmation');
+  const rest = waiting.filter((i) => !i.possibleDuplicateOf).map((i) => i.id);
+  const confirmed = items.filter((i) => i.status === 'confirmed');
+  const intakeRunning = db.jobs.some((j) => j.kind === 'intake' && pending(j));
 
   return (
     <section className="setup-section">
       <div className="setup-head">
-        <h2>{t('Набори капсул')}</h2>
-        <p className="muted">{t('До 10 речей одягу, 3 пар взуття й 3 аксесуарів. У мультиспортивних капсулах — до 4 аксесуарів.')}</p>
+        <h2>{t('Перевір розпізнані речі')}</h2>
+        <p className="muted">{t('Залиш ті, що носиш. Якщо фото речі вийшло неточним — «Перерендер» з короткою підказкою.')}</p>
       </div>
-
-      {(!caps.length || !owned.length) ? (
-        <Empty icon={<Sparkles />} title={!caps.length ? t('Спершу додай капсули на кроці 2') : t('Спершу додай речі на кроці 3')} />
+      {!items.length ? (
+        <Empty icon={<Sparkles />} title={intakeRunning ? t('Розпізнаю фото…') : t('Спершу завантаж фото речей на кроці 2')} />
       ) : (
-        <>
-          <div className="setup-actions" style={{ marginTop: 0 }}>
-            <button type="button" className="btn primary" disabled={busy || Boolean(limit)} onClick={() => void runMatch()}>
-              <Sparkles size={14} /> {drafts.length || alreadySaved ? t('Перерозкласти гардероб') : t('Розкласти гардероб по капсулах')}
-            </button>
-            {alreadySaved && !drafts.length && (
-              <button type="button" className="btn" onClick={onNext}>{t('Далі: образи')}</button>
+        <div className="setup-block">
+          <div className="section-head" style={{ marginTop: 0 }}>
+            <h3 className="h2">{t('Речі')} <span className="count">{confirmed.length}/{items.length}</span></h3>
+            {rest.length > 0 && (
+              <button type="button" className="btn sm" onClick={() => void act(() => api('POST', '/api/items/batch-status', { ids: rest, status: 'confirmed' }), t('Підтверджено'))} data-testid="triage-confirm-rest">
+                <CheckCheck size={14} /> {t('Підтвердити решту')}
+              </button>
             )}
           </div>
+          <div className="setup-triage-grid">
+            {[...waiting, ...confirmed].map((item) => <TriageCard key={item.id} item={item} />)}
+          </div>
+        </div>
+      )}
+      <div className="setup-actions">
+        <button type="button" className="btn primary" disabled={!confirmed.length} onClick={onNext} data-testid="setup-next-capsules">{t('Далі: капсули й образи →')}</button>
+      </div>
+    </section>
+  );
+}
 
-          {busy && job && <JobBar job={job} label />}
-          {job?.state === 'error' && !busy && <p className="miss" role="status">{t(job.stateNote ?? 'Не вдалося зібрати набори')}</p>}
-          {limit && <p className="miss" role="status">{limit}</p>}
+/** A proposal as the person edits it: pieces switched off stay visible, faded, until approval. */
+interface DraftEdit extends BootstrapCapsuleDraft { off: string[] }
 
-          {drafts.map((d) => {
-            const cap = caps.find((c) => c.id === d.capsuleId);
-            if (!cap) return null;
-            const limits = capsuleLimits(cap);
-            const { counts, combos } = countsOf(d);
-            const available = owned.filter((i) => !d.ownedItemIds.includes(i.id));
-            return (
-              <div key={d.capsuleId} className="setup-match-card">
-                <div className="setup-match-head">
-                  <div>
-                    <h3>{cap.name}</h3>
-                    {d.note && <p className="small muted">{d.note}</p>}
-                  </div>
-                  <span className="small muted">
-                    {t('Одяг')} {counts.garments}/{limits.garments} · {t('Взуття')} {counts.shoes}/{limits.shoes} · {t('Аксесуари')} {counts.accessories}/{limits.accessories}
-                    {combos > 0 ? ` · ~${combos} ${t('поєднань')}` : ''}
-                  </span>
-                </div>
+/** One proposed capsule: name, periods, own pieces (tap to leave out, star for an anchor) and its purchases. */
+function BootstrapCard({ d, onChange }: { d: DraftEdit; onChange: (next: DraftEdit) => void }) {
+  const db = useDb();
+  const limits = capsuleLimits({});
+  const kept = d.ownedItemIds.filter((id) => !d.off.includes(id));
+  const counts: Record<PieceGroup, number> = { garments: 0, shoes: 0, accessories: 0 };
+  const roles = { top: 0, layer: 0, bottom: 0, shoes: 0, dresses: 0 };
+  const count = (c: Category) => {
+    counts[pieceGroup(c)] += 1;
+    if (c === 'outerwear') roles.layer += 1;
+    else if (c === 'dresses') roles.dresses += 1;
+    else if (c === 'trousers' || c === 'shorts' || c === 'skirts') roles.bottom += 1;
+    else if (c === 'shoes') roles.shoes += 1;
+    else if (c !== 'accessories') roles.top += 1;
+  };
+  for (const id of kept) {
+    const it = db.items.find((x) => x.id === id);
+    if (it) count(it.category);
+  }
+  for (const m of d.missing) if (m.selected) count(m.category);
+  const combos = capsuleCombinations(roles);
 
-                <div className="setup-triage-grid">
-                  {d.ownedItemIds.map((id) => {
-                    const it = owned.find((x) => x.id === id);
-                    if (!it) return null;
-                    const img = photoOf(id);
-                    const isBase = d.baseItemIds.includes(id);
-                    return (
-                      <div key={id} className="triage-card">
-                        <div className="img">
-                          {img ? <img src={thumb(img, 360)} alt={it.title} loading="lazy" /> : <span className="render-ph"><CategoryIcon category={it.category} size={22} /></span>}
-                        </div>
-                        <div className="triage-meta">
-                          <span className="nm">{it.title}</span>
-                        </div>
-                        <div className="triage-actions">
-                          <button type="button" className={`btn sm${isBase ? ' primary' : ''}`} onClick={() => toggleBase(d.capsuleId, id)}>
-                            <Star size={12} /> {t('База')}
-                          </button>
-                          <button type="button" className="btn sm ghost" onClick={() => toggleItem(d.capsuleId, id)} aria-label={t('Прибрати')}>
-                            <X size={13} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+  const togglePiece = (id: string) => {
+    if (d.off.includes(id)) {
+      const it = db.items.find((x) => x.id === id);
+      if (it && counts[pieceGroup(it.category)] >= limits[pieceGroup(it.category)]) return;
+      onChange({ ...d, off: d.off.filter((x) => x !== id) });
+    } else onChange({ ...d, off: [...d.off, id], baseItemIds: d.baseItemIds.filter((x) => x !== id) });
+  };
+  const toggleBase = (id: string) => {
+    if (d.baseItemIds.includes(id)) onChange({ ...d, baseItemIds: d.baseItemIds.filter((x) => x !== id) });
+    else if (d.baseItemIds.length < MAX_BASE_PIECES && !d.off.includes(id)) onChange({ ...d, baseItemIds: [...d.baseItemIds, id] });
+  };
+  const toggleMissing = (mid: string) => {
+    const m = d.missing.find((x) => x.id === mid);
+    if (!m) return;
+    if (!m.selected && counts[pieceGroup(m.category)] >= limits[pieceGroup(m.category)]) return;
+    onChange({ ...d, missing: d.missing.map((x) => (x.id === mid ? { ...x, selected: !x.selected } : x)) });
+  };
+  const togglePeriod = (p: Period) => {
+    const next = d.periods.includes(p) ? d.periods.filter((x) => x !== p) : [...d.periods, p];
+    if (next.length) onChange({ ...d, periods: next });
+  };
 
-                {available.length > 0 && (
-                  <select className="select setup-add-item" value="" onChange={(e) => e.target.value && toggleItem(d.capsuleId, e.target.value)}>
-                    <option value="">{t('+ Додати свою річ у цю капсулу…')}</option>
-                    {available.map((i) => <option key={i.id} value={i.id}>{i.title} ({t(CATEGORY_LABEL[i.category])})</option>)}
-                  </select>
-                )}
-
-                {d.missing.length > 0 && (
-                  <div className="setup-missing-list">
-                    <span className="eyebrow-sm">{t('Варто докупити')}</span>
-                    {d.missing.map((m) => (
-                      <label key={m.id} className={`setup-miss-row${m.selected ? '' : ' off'}`}>
-                        <input type="checkbox" checked={m.selected} onChange={() => toggleMissing(d.capsuleId, m.id)} />
-                        <span className="setup-miss-body">
-                          <span className="setup-miss-head">
-                            <b>{m.title}</b>
-                            <Badge>{t(CATEGORY_LABEL[m.category])}</Badge>
-                          </span>
-                          {m.why && <span className="small muted">{m.why}</span>}
-                        </span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-
-          {drafts.length > 0 && unmatched.length > 0 && (
-            <div className="setup-block">
-              <span className="eyebrow-sm">{t('Поза капсулами')} ({unmatched.length})</span>
-              <p className="small muted">{unmatched.map((i) => i.title).join(' · ')}</p>
-            </div>
-          )}
-
-          {drafts.length > 0 && (
-            <div className="setup-actions">
-              <button type="button" className="btn primary" onClick={() => void commit()}>
-                <Check size={14} /> {t('Затвердити набори')}
+  return (
+    <article className={`setup-match-card${d.selected ? '' : ' off'}`} data-testid="bootstrap-card">
+      <div className="setup-draft-top">
+        <input className="setup-draft-name" value={d.name} onChange={(e) => onChange({ ...d, name: e.target.value })} aria-label={t('Назва')} />
+        <button type="button" className={`quiet-toggle${d.selected ? ' on' : ''}`} onClick={() => onChange({ ...d, selected: !d.selected })} aria-pressed={d.selected}>
+          {d.selected ? t('Беру') : t('Прибрано')}
+        </button>
+      </div>
+      <div className="filters start">
+        {PERIODS.map((p) => (
+          <button key={p} type="button" className={d.periods.includes(p) ? 'on' : ''} onClick={() => togglePeriod(p)}>{t(PERIOD_LABEL[p])}</button>
+        ))}
+      </div>
+      {d.description && <p className="small muted">{d.description}</p>}
+      <span className="small muted">
+        {t('Одяг')} {counts.garments}/{limits.garments} · {t('Взуття')} {counts.shoes}/{limits.shoes} · {t('Аксесуари')} {counts.accessories}/{limits.accessories}
+        {combos > 0 ? ` · ~${combos} ${t('поєднань')}` : ''}
+      </span>
+      <div className="bootstrap-pieces">
+        {d.ownedItemIds.map((id) => {
+          const it = db.items.find((x) => x.id === id);
+          if (!it) return null;
+          const img = itemPicture(db, it);
+          const off = d.off.includes(id);
+          const anchor = d.baseItemIds.includes(id);
+          return (
+            <div key={id} className={`bootstrap-piece${off ? ' off' : ''}`}>
+              <button type="button" className="img" onClick={() => togglePiece(id)} aria-pressed={!off} title={off ? t('Повернути') : t('Прибрати')}>
+                {img ? <img src={thumb(img, 240)} alt={it.title} loading="lazy" /> : <CategoryIcon category={it.category} size={18} />}
+              </button>
+              <span className="nm">{it.title}</span>
+              <button type="button" className={`bootstrap-anchor${anchor ? ' on' : ''}`} onClick={() => toggleBase(id)} disabled={off} aria-pressed={anchor} aria-label={t('База')} title={t('База')}>
+                <Star size={12} />
               </button>
             </div>
-          )}
+          );
+        })}
+      </div>
+      {d.missing.length > 0 && (
+        <div className="setup-missing-list">
+          <span className="eyebrow-sm">{t('докупити')}</span>
+          {d.missing.map((m) => (
+            <label key={m.id} className={`setup-miss-row${m.selected ? '' : ' off'}`}>
+              <input type="checkbox" checked={m.selected} onChange={() => toggleMissing(m.id)} />
+              <span className="setup-miss-body">
+                <span className="setup-miss-head"><b>{m.title}</b><span className="small muted">{t(CATEGORY_LABEL[m.category])}</span></span>
+                {m.why && <span className="small muted">{m.why}</span>}
+              </span>
+            </label>
+          ))}
+        </div>
+      )}
+      {d.note && <p className="small muted">{d.note}</p>}
+    </article>
+  );
+}
 
-          {!drafts.length && alreadySaved && (
-            <div className="setup-existing-caps">
-              {caps.map((c) => {
-                const s = capsuleSet(db, c);
-                return (
-                  <div key={c.id} className="setup-cap-pill">
-                    <b>{c.name}</b>
-                    <span className="small muted">{s.counts.garments} {t('одягу')} · {s.counts.shoes} {t('взуття')} · {s.counts.accessories} {t('акс.')}</span>
-                  </div>
-                );
-              })}
+/** Step 4: 2–3 capsules from the person's own pieces, then the first looks, try-ons and ratings, all inline. */
+function StepCapsules({ onFinish }: { onFinish: () => void }) {
+  const db = useDb();
+  const { act, session } = useApp();
+  const [note, setNote] = useState(db.onboarding?.bootstrapNote ?? '');
+  const source = db.onboarding?.bootstrapDrafts ?? [];
+  const sourceKey = source.map((d) => d.id).join(',');
+  const [drafts, setDrafts] = useState<DraftEdit[]>(() => source.map((d) => ({ ...d, off: [] })));
+  useEffect(() => {
+    setDrafts((db.onboarding?.bootstrapDrafts ?? []).map((d) => ({ ...d, off: [] })));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sourceKey]);
+
+  const job = db.jobs.filter((j) => j.kind === 'capsule_bootstrap').at(-1);
+  const busy = pending(job);
+  const starterJob = db.jobs.filter((j) => j.kind === 'starter_looks').at(-1);
+  const starting = pending(starterJob);
+  const activated = Boolean(db.onboarding?.starterActivatedAt);
+  const proposalsLeft = starterLeft(session, 'capsuleBootstrap');
+  const items = db.items.filter((i) => i.status === 'confirmed' && !i.mergedInto);
+  const caps = (db.onboarding?.starterCapsuleIds ?? []).map((id) => db.capsules.find((c) => c.id === id)).filter((c): c is NonNullable<typeof c> => Boolean(c));
+  const looks = distinctLooks(db, capsuleLooks(db, caps.flatMap((c) => c.lookIds)));
+  const tryons = db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && looks.some((l) => l.id === j.lookId));
+  const advise = db.jobs.filter((j) => j.kind === 'advise').at(-1);
+  const rating = pending(advise);
+  // «Відкрити гардероб» finishes the free setup: it waits until the first looks, try-ons and ratings are in.
+  const settling = starterActivationPending(db);
+
+  const propose = () => act(() => api('POST', '/api/onboarding/bootstrap-capsules', { note }), t('Підбираю капсули з твоїх речей'));
+  const selected = drafts.filter((d) => d.selected);
+  const approve = () => act(() => api('POST', '/api/onboarding/approve-bootstrap', {
+    capsules: selected.map((d) => ({
+      name: d.name.trim() || d.name,
+      season: d.season,
+      periods: d.periods,
+      description: d.description,
+      situations: d.situations,
+      ownedItemIds: d.ownedItemIds.filter((id) => !d.off.includes(id)),
+      baseItemIds: d.baseItemIds.filter((id) => !d.off.includes(id)),
+      missing: d.missing.filter((m) => m.selected).map(({ title, category, priority, why }) => ({ title, category, priority, why })),
+    })),
+  }), t('Капсули затверджено'));
+  const review = (resultId: string, ok: boolean) =>
+    act(() => api('POST', `/api/results/${resultId}/review`, ok ? { decision: 'accepted' } : { decision: 'rework', reason: 'face' }), ok ? t('Прийнято') : t('Прибрано'));
+
+  if (activated && !drafts.length) {
+    return (
+      <section className="setup-section">
+        <div className="setup-head">
+          <h2>{t('Перші образи')}</h2>
+          <p className="muted">{t('Стиліст складає образи з твоїх капсул, приміряє їх на тобі й оцінює гардероб.')}</p>
+        </div>
+        {starting && starterJob && <JobBar job={starterJob} label />}
+        {starterJob?.state === 'error' && !starting && <p className="miss" role="status">{t(starterJob.stateNote ?? 'Не вдалося скласти перші образи')}</p>}
+        {caps.map((c) => {
+          const mine = looks.filter((l) => c.lookIds.includes(l.id));
+          const variants = (db.variants ?? []).filter((v) => mine.some((l) => l.id === v.lookId)).length;
+          const score = capsuleRating(db, c);
+          return (
+            <div key={c.id} className="setup-block" data-testid="starter-capsule">
+              <div className="section-head" style={{ marginTop: 0 }}>
+                <h3 className="h2">{c.name} <span className="count">{plural(mine.length, LOOKS)}{variants ? ` · ${t('варіантів: {n}', { n: variants })}` : ''}</span></h3>
+                {score !== null ? <span className="small muted">{scoreLabel(score)}</span> : rating && <span className="small muted">{t('Оцінюю…')}</span>}
+              </div>
+              <div className="look-grid">
+                {mine.map((l) => {
+                  const cover = currentCover(db, l, true);
+                  const tj = tryons.filter((j) => j.lookId === l.id && !j.variantId).at(-1);
+                  const drawing = pending(tj);
+                  return (
+                    <div key={l.id} className="look-card">
+                      <a className="cover" style={{ aspectRatio: '2 / 3' }} href={`/looks/${l.id}`}><LookArt look={l} busy={drawing} label reviewLatest /></a>
+                      <a href={`/looks/${l.id}`}><h4>{l.name}</h4></a>
+                      {cover && cover.review === 'pending' && !drawing && (
+                        <div className="update-ask">
+                          <span>{t('Це я?')}</span>
+                          <button type="button" className="btn sm" onClick={() => void review(cover.id, false)}>{t('Ні')}</button>
+                          <button type="button" className="btn sm primary" onClick={() => void review(cover.id, true)}>{t('Так')}</button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })}
+        <div className="setup-actions">
+          <button type="button" className="btn primary" onClick={onFinish} disabled={settling} data-testid="setup-finish-btn"><Check size={14} /> {t('Відкрити гардероб')}</button>
+          {settling && <span className="small muted" role="status" data-testid="setup-finish-wait">{t('Готуємо перші образи, примірки й рейтинги…')}</span>}
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <section className="setup-section">
+      <div className="setup-head">
+        <h2>{t('Капсули з твоїх речей')}</h2>
+        <p className="muted">{t('Стиліст запропонує 2–3 окремі стилі з того, що в тебе вже є, і 1–3 речі, які варто докупити.')}</p>
+      </div>
+      {!items.length ? (
+        <Empty icon={<Sparkles />} title={t('Спершу підтверди речі на кроці 3')} />
+      ) : (
+        <>
+          <div className="bootstrap-ask">
+            <input className="input" value={note} onChange={(e) => setNote(e.target.value)} maxLength={300} placeholder={t('Побажання до стилю (необовʼязково)')} />
+            <button type="button" className={`btn ${drafts.length ? '' : 'primary'}`} disabled={busy} onClick={() => void propose()} data-testid="bootstrap-start-btn">
+              <Sparkles size={14} /> {drafts.length ? t('Інші капсули') : t('Підібрати 2–3 капсули з моїх речей')}
+            </button>
+            {drafts.length > 0 && proposalsLeft !== null && <span className="small muted">{t('Безкоштовно ще: {n}', { n: proposalsLeft })}</span>}
+          </div>
+          {busy && job && <JobBar job={job} label />}
+          {job?.state === 'error' && !busy && <p className="miss" role="status">{t(job.stateNote ?? 'Не вдалося підібрати капсули')}</p>}
+          {drafts.map((d) => <BootstrapCard key={d.id} d={d} onChange={(next) => setDrafts((list) => list.map((x) => (x.id === d.id ? next : x)))} />)}
+          {drafts.length > 0 && (
+            <div className="setup-actions">
+              <button type="button" className="btn primary" disabled={!selected.length || busy} onClick={() => void approve()} data-testid="bootstrap-approve-btn">
+                <Check size={14} /> {t('Затвердити капсули')} ({selected.length})
+              </button>
             </div>
           )}
         </>
@@ -813,159 +739,12 @@ function StepMatch({ onNext }: { onNext: () => void }) {
   );
 }
 
-/** Step 5: Discover first looks inside approved sets, run try-ons with «Це я?» review, and trigger first shop search. */
-function StepActivate({ onFinish }: { onFinish: () => void }) {
-  const db = useDb();
-  const { act, session, toast } = useApp();
-  const caps = fashionCapsules(db);
-  const suggestions = openSuggestions(db);
-  const looks = distinctLooks(db, capsuleLooks(db, caps.flatMap((c) => c.lookIds)));
-  const discoverJob = db.jobs.filter((j) => j.kind === 'discover').at(-1);
-  const discoverBusy = discoverJob?.state === 'queued' || discoverJob?.state === 'running';
-  const tryonLimit = quotaNote(session, 'tryon');
-  const stylingLimit = quotaNote(session, 'styling');
-  const nextNeed = purchaseRanking(db)[0];
-  const shopJob = nextNeed ? db.jobs.filter((j) => j.kind === 'shopsearch' && j.needId === nextNeed.need.id).at(-1) : undefined;
-  const shopBusy = shopJob?.state === 'queued' || shopJob?.state === 'running';
-
-  const discover = () => act(() => api('POST', '/api/discover', { prompt: '' }), t('Складаю образи в межах твоїх капсул'));
-
-  const tryOn = async (look: Look) => {
-    const job = await act(() => api<Job>('POST', '/api/jobs', { lookId: look.id, basePhotoIds: db.profile.basePhotoIds, instructions: '', run: true }));
-    if (job?.state === 'needs_data') toast(t(job.stateNote ?? 'Зараз не вийде'), true);
-  };
-
-  const review = (resultId: string, ok: boolean) =>
-    act(
-      () => api('POST', `/api/results/${resultId}/review`, ok ? { decision: 'accepted' } : { decision: 'rework', reason: 'face' }),
-      ok ? t('Прийнято') : t('Прибрано'),
-    );
-
-  return (
-    <section className="setup-section">
-      <div className="setup-head">
-        <h2>{t('Перші образи й примірка')}</h2>
-        <p className="muted">{t('Стиліст складе образи строго в межах затверджених наборів. Додай ті, що подобаються, і приміряй їх на своїй схваленій опорі.')}</p>
-      </div>
-
-      <div className="setup-actions" style={{ marginTop: 0 }}>
-        <button type="button" className="btn primary" disabled={discoverBusy || !caps.length || Boolean(stylingLimit)} onClick={() => void discover()}>
-          <Sparkles size={14} /> {t('Скласти перші образи')}
-        </button>
-      </div>
-
-      {discoverBusy && discoverJob && <JobBar job={discoverJob} label />}
-      {stylingLimit && <p className="miss" role="status">{stylingLimit}</p>}
-
-      {suggestions.length > 0 && (
-        <div className="setup-block">
-          <div className="section-head" style={{ marginTop: 0 }}>
-            <h3 className="h2">{t('Запропоновані образи')} <span className="count">{suggestions.length}</span></h3>
-          </div>
-          <div className="look-grid">
-            {suggestions.map((s) => {
-              const first = s.looks[0];
-              const cap = db.capsules.find((c) => c.id === s.capsuleId);
-              const buy = s.looks.flatMap((l) => l.buy ?? []);
-              return (
-                <div key={s.id} className="look-card new-card">
-                  <div className="cover" style={{ aspectRatio: '3 / 4' }}><LookCollage slots={first.slots} max={5} /></div>
-                  <div>
-                    <span className="eyebrow-sm best-mark">{cap?.name ?? t('Новий образ')}</span>
-                    <h4>{s.name}</h4>
-                    {s.why && <span className="miss">{s.why}</span>}
-                    {buy.length > 0 && <span className="miss">{t('докупити')}: {buy.map((b) => b.title).join(', ')}</span>}
-                  </div>
-                  <div className="card-foot">
-                    <button type="button" className="btn sm" onClick={() => void act(() => api('POST', `/api/suggestions/${s.id}/reject`))}>{t('Ні')}</button>
-                    <button type="button" className="btn sm primary" onClick={() => void act(() => api('POST', `/api/suggestions/${s.id}/accept`), t('Додано'))}>{t('Додати')}</button>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {looks.length > 0 && (
-        <div className="setup-block">
-          <div className="section-head" style={{ marginTop: 0 }}>
-            <h3 className="h2">{t('Твої образи')} <span className="count">{plural(looks.length, LOOKS)}</span></h3>
-          </div>
-          <div className="look-grid">
-            {looks.slice(0, 6).map((l) => {
-              const cover = currentCover(db, l, true);
-              const job = db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && j.lookId === l.id).at(-1);
-              const busy = job?.state === 'queued' || job?.state === 'running';
-              return (
-                <div key={l.id} className="look-card">
-                  <a className="cover" style={{ aspectRatio: '2 / 3' }} href={`/looks/${l.id}`}>
-                    <LookArt look={l} busy={busy} label reviewLatest />
-                  </a>
-                  <a href={`/looks/${l.id}`}><h4>{l.name}</h4></a>
-                  {job?.state === 'error' && !busy && <span className="miss">{t(job.stateNote ?? 'Зараз не вийде')}</span>}
-                  {cover && cover.review === 'pending' && !busy ? (
-                    <div className="update-ask">
-                      <span>{t('Це я?')}</span>
-                      <button type="button" className="btn sm" onClick={() => void review(cover.id, false)}>{t('Ні')}</button>
-                      <button type="button" className="btn sm primary" onClick={() => void review(cover.id, true)}>{t('Так')}</button>
-                    </div>
-                  ) : (
-                    <div className="card-foot">
-                      <button type="button" className="btn sm" disabled={busy || Boolean(tryonLimit)} onClick={() => void tryOn(l)}>
-                        <Sparkles size={13} /> {cover ? t('Переприміряти') : t('Приміряти на мені')}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-          {tryonLimit && <p className="miss" role="status">{tryonLimit}</p>}
-        </div>
-      )}
-
-      {nextNeed && (
-        <div className="setup-block setup-next-buy">
-          <div>
-            <span className="eyebrow-sm">{t('Наступна покупка')}</span>
-            <h3>{nextNeed.need.title}</h3>
-            {nextNeed.need.why && <p className="small muted">{nextNeed.need.why}</p>}
-          </div>
-          <div className="setup-actions" style={{ marginTop: 0 }}>
-            <button
-              type="button"
-              className="btn"
-              disabled={shopBusy || Boolean(stylingLimit)}
-              onClick={() => void act(() => api('POST', `/api/needs/${nextNeed.need.id}/search`, {}), t('Шукаю в магазинах'))}
-            >
-              <ShoppingBag size={14} /> {t('Знайти в магазинах')}
-            </button>
-            <a className="btn ghost" href={`/shopping?need=${nextNeed.need.id}`}>{t('Покупки')}</a>
-          </div>
-          {shopBusy && shopJob && <JobBar job={shopJob} label />}
-          {db.products.filter((p) => p.needId === nextNeed.need.id).length > 0 && (
-            <p className="small muted">
-              {t('Знайдено варіантів: {n}', { n: db.products.filter((p) => p.needId === nextNeed.need.id).length })}
-              {db.products.find((p) => p.needId === nextNeed.need.id)?.matchScore !== undefined && ` · ${scoreLabel(db.products.find((p) => p.needId === nextNeed.need.id)!.matchScore!)}`}
-            </p>
-          )}
-        </div>
-      )}
-
-      <div className="setup-actions">
-        <button type="button" className="btn primary" onClick={onFinish}>
-          <Check size={14} /> {t('Завершити налаштування')}
-        </button>
-      </div>
-    </section>
-  );
-}
-
 export function SetupPage() {
   const db = useDb();
-  const { act } = useApp();
-  const savedStep = db.onboarding?.step ?? (db.profile.identity ? (fashionCapsules(db).length ? 3 : 2) : 1);
+  const { act, session } = useApp();
+  // The older five-step setup's step 5 is the last of the four steps.
+  const saved = db.onboarding?.step;
+  const savedStep: Step = saved ? (Math.min(saved, 4) as Step) : db.profile.identity ? (db.items.length ? 3 : 2) : 1;
   const [step, setStep] = useState<Step>(savedStep);
 
   const gotoStep = (n: Step) => {
@@ -973,28 +752,30 @@ export function SetupPage() {
     void api('PATCH', '/api/onboarding', { step: n }).catch(() => undefined);
   };
 
-  const done: Record<Step, boolean> = {
+  const done: Record<Step, boolean> = useMemo(() => ({
     1: Boolean(db.profile.identity),
-    2: fashionCapsules(db).length > 0,
+    2: db.items.some((i) => !i.mergedInto),
     3: db.items.some((i) => i.status === 'confirmed' && !i.mergedInto),
-    4: fashionCapsules(db).some((c) => Boolean(c.pieces)),
-    5: db.looks.length > 0,
-  };
+    4: Boolean(db.onboarding?.starterActivatedAt),
+  }), [db]);
 
   const finish = async () => {
-    await act(() => api('PATCH', '/api/onboarding', { complete: true }));
-    go('/home');
+    const ok = await act(() => api('PATCH', '/api/onboarding', { complete: true }));
+    if (ok) go('/home');
   };
+  const free = session?.plan === 'free' && session.onboardingGrant?.active;
+  // Leaving early keeps a free account's free setup for later; only «Відкрити гардероб» finishes it.
+  const leave = () => (free ? go('/wardrobe') : void finish());
 
   return (
     <div className="page setup-page">
       <div className="page-head">
         <div>
-          <span className="eyebrow-sm">{t('Налаштування гардероба')}</span>
-          <h1>{t('Крок {n} з 5', { n: step })}</h1>
+          <span className="eyebrow-sm">{free ? t('Безкоштовний старт') : t('Налаштування гардероба')}</span>
+          <h1>{t('Крок {n} з 4', { n: step })}</h1>
         </div>
         <div className="actions">
-          <button type="button" className="quiet-toggle" onClick={() => void finish()}>{t('Вийти в гардероб')}</button>
+          <button type="button" className="quiet-toggle" onClick={leave}>{t('Вийти в гардероб')}</button>
         </div>
       </div>
 
@@ -1006,6 +787,7 @@ export function SetupPage() {
             className={step === s.n ? 'on' : ''}
             aria-current={step === s.n ? 'step' : undefined}
             onClick={() => gotoStep(s.n)}
+            data-testid={`setup-step-${s.n}`}
           >
             {done[s.n] ? '✓ ' : `${s.n}. `}{t(s.label)}
           </button>
@@ -1013,10 +795,9 @@ export function SetupPage() {
       </nav>
 
       {step === 1 && <StepIdentity onNext={() => gotoStep(2)} />}
-      {step === 2 && <StepCapsules onNext={() => gotoStep(3)} />}
-      {step === 3 && <StepWardrobe onNext={() => gotoStep(4)} />}
-      {step === 4 && <StepMatch onNext={() => gotoStep(5)} />}
-      {step === 5 && <StepActivate onFinish={() => void finish()} />}
+      {step === 2 && <StepUpload onNext={() => gotoStep(3)} />}
+      {step === 3 && <StepTriage onNext={() => gotoStep(4)} />}
+      {step === 4 && <StepCapsules onFinish={() => void finish()} />}
     </div>
   );
 }

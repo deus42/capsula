@@ -89,7 +89,9 @@ export function tooClose(db: DB, a: Slots, b: Slots) {
   if (sameLookKeys(keysOf(db, a, SLOTS), keysOf(db, b, SLOTS))) return true;
   const ca = keysOf(db, a, CORE);
   const cb = keysOf(db, b, CORE);
-  if (ca.size >= 3 && cb.size >= 3 && pieceDifference(ca, cb) <= 1) return true;
+  // Accessories never count. A dress look has only two core pieces (dress and shoes): one of them changed, whatever
+  // the bag or belt, is still one core piece apart.
+  if (ca.size >= 2 && cb.size >= 2 && pieceDifference(ca, cb) <= 1) return true;
   const sa = coreSignature(db, a);
   return sa !== null && sa === coreSignature(db, b);
 }

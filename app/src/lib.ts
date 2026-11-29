@@ -1,9 +1,10 @@
-import type { Capsule, Category, DB, FitType, Item, Job, Look, MeasureKey, Need, Period, Result, Season, SlotKey, SlotRef, Wear } from './api.ts';
+import type { Capsule, Category, DB, FitType, Item, Job, Look, MeasureKey, Need, Period, Photo, Result, Season, SlotKey, SlotRef, Slots, Suggestion, SuggestionRender, Wear } from './api.ts';
 import { hiddenLookIds, isCapsuleHidden } from './rating.ts';
 import { compositionSlots, lookCompositions, sameVariantId, type LookView } from './look-variation.ts';
 import { itemCoverOptions } from './item-images.ts';
 import { tooClose } from './look-memory.ts';
-import { buysFitSet, capsulePieceRefs, combinationGains, fashionCapsules, inSavedSet, resolveSuggestionSlots } from './capsule-pieces.ts';
+import { buysFitSet, capsulePieceRefs, combinationGains, fashionCapsules, inSavedSet, matchingNeed, resolveSuggestionSlots } from './capsule-pieces.ts';
+import { matchesProfileIdentity } from './identity-match.ts';
 import { LOOKS, currentLanguage, plural, t } from './i18n.ts';
 
 export { compositionRedirect, compositionSlots, coveredLooks, findVariant, findVariantByAnyId, lookCompositions, variantView, variantsOf } from './look-variation.ts';
@@ -135,17 +136,7 @@ export function resultsForLook<R extends CoverResult>(db: CoverState<R>, lookId:
 function pendingForCurrentIdentity(db: CoverState, result: CoverResult) {
   if (result.hiddenAt || result.review !== 'pending') return false;
   const snapshot = db.jobs.find((job) => job.id === result.jobId)?.snapshot;
-  if (!snapshot) return false;
-  const identity = db.profile.identity;
-  if (identity) {
-    const frozen = snapshot.identity;
-    return Boolean(frozen && !identity.disabledReason && !frozen.disabledReason
-      && identity.face.sha256 === frozen.face.sha256 && identity.body.sha256 === frozen.body.sha256
-      && identity.hair?.crop.sha256 === frozen.hair?.crop.sha256
-      && identity.noGlasses === frozen.noGlasses && identity.preserveHeadAngle === frozen.preserveHeadAngle);
-  }
-  return !snapshot.identity && snapshot.basePhotoIds.length > 0 && snapshot.basePhotoIds.every((id) =>
-    db.profile.basePhotoIds.includes(id) && db.photos.some((photo) => photo.id === id && !photo.archivedAt && photo.source !== 'generated'));
+  return Boolean(snapshot && matchesProfileIdentity(db, snapshot));
 }
 
 /**
@@ -437,6 +428,110 @@ export function openSuggestions(db: DB) {
   const resolved = (s: NonNullable<DB['suggestions']>[number], l: NonNullable<DB['suggestions']>[number]['looks'][number]) =>
     resolveSuggestionSlots(db, l.slots, l.buy, s.kind === 'look' && s.capsuleId ? db.capsules.find((x) => x.id === s.capsuleId) : undefined);
   return (db.suggestions ?? []).filter((s) => s.status === 'open' && fitsSet(s) && (s.kind === 'capsule' || Boolean(s.capsuleId && parents.has(s.capsuleId))) && s.looks.every((l) => Object.values(l.slots).flat().every((r) => r.kind !== 'item' || active.has(r.id))) && !s.looks.some((l) => existing.some((x) => tooClose(db, resolved(s, l), x))));
+}
+
+/**
+ * The pictures a planned purchase can be rendered from, best first: its concept packshot, the chosen shop photo,
+ * then the best-scored shop photos (at most 4, each once). An unreadable first picture falls back to the next.
+ */
+export function needGarmentPhotos(db: Pick<DB, 'photos' | 'products'>, need: Need): Photo[] {
+  const usable = (id?: string) => {
+    const p = id ? db.photos.find((x) => x.id === id) : undefined;
+    return p && !p.archivedAt && !p.inspiration && !p.referenceRole && p.kind !== 'worn' && p.kind !== 'label' && p.kind !== 'base' ? p : undefined;
+  };
+  const shopPhoto = (p?: Photo) => (p && (p.kind === 'product' || (p.source === 'upload' && (p.kind === 'item' || p.kind === 'detail'))) ? p : undefined);
+  const shop = db.products
+    .filter((p) => p.needId === need.id && p.photoId)
+    .sort((a, b) => Number(b.status === 'chosen') - Number(a.status === 'chosen') || (b.matchScore ?? -1) - (a.matchScore ?? -1))
+    .map((p) => shopPhoto(usable(p.photoId)));
+  const out: Photo[] = [];
+  for (const p of [usable(need.conceptPhotoId), ...shop]) if (p && !out.some((x) => x.path === p.path)) out.push(p);
+  return out.slice(0, 4);
+}
+
+const COVER_SLOTS: SlotKey[] = ['top', 'layer', 'bottom', 'shoes', 'accessories'];
+
+/** Whether a piece has a garment picture a try-on can use (the same rules as the frozen try-on selection). */
+function pieceHasPicture(db: DB, ref: SlotRef): { title: string; ok: boolean } | null {
+  if (ref.kind === 'item') {
+    const item = db.items.find((i) => i.id === ref.id);
+    if (!item) return null;
+    const usable = item.photoIds.map((id) => db.photos.find((p) => p.id === id)).filter((p): p is Photo => Boolean(p && !p.archivedAt && !p.inspiration && p.kind !== 'label' && p.referenceRole !== 'face'));
+    const photos = usable.some((p) => p.source !== 'generated') ? usable : usable.filter((p) => p.kind === 'product');
+    return { title: item.title, ok: Boolean(item.tryonReference) || photos.length > 0 };
+  }
+  if (ref.kind === 'need') {
+    const need = db.needs.find((n) => n.id === ref.id);
+    return need ? { title: need.title, ok: needGarmentPhotos(db, need).length > 0 } : null;
+  }
+  const product = db.products.find((p) => p.id === ref.id);
+  if (!product) return null;
+  const photo = product.photoId ? db.photos.find((p) => p.id === product.photoId) : undefined;
+  const ok = Boolean(photo && !photo.inspiration && !photo.referenceRole && !photo.archivedAt && (photo.kind === 'product' || (photo.source === 'upload' && (photo.kind === 'item' || photo.kind === 'detail'))));
+  return { title: `${product.brand} ${product.model}`.trim(), ok };
+}
+
+/**
+ * A proposal's first look as it would be tried on: each piece to buy is the open purchase accepting would reuse.
+ * `missing` names the pieces without a garment picture yet (a purchase still to make counts as one); `empty` when
+ * nothing is left to wear. Eyewear the profile keeps out (no glasses, or eyewear not allowed) never enters the
+ * selection or blocks it — owned pieces and pieces to buy alike, the same rule every try-on of the look uses.
+ */
+export function suggestionCover(db: DB, s: Suggestion): { slots: Slots; missing: string[]; empty: boolean } {
+  const look = s.looks[0];
+  const slots = { top: [], layer: [], bottom: [], shoes: [], accessories: [] } as Slots;
+  const missing: string[] = [];
+  if (!look) return { slots, missing, empty: true };
+  const capsule = s.kind === 'look' && s.capsuleId ? db.capsules.find((c) => c.id === s.capsuleId) : undefined;
+  const noEyewear = eyewearBlocked(db) || Boolean(db.profile.identity?.noGlasses);
+  const keep = (title: string) => !(noEyewear && isEyewear(title));
+  for (const k of COVER_SLOTS) {
+    for (const ref of look.slots[k] ?? []) {
+      const piece = pieceHasPicture(db, ref);
+      if (!piece) missing.push(ref.id);
+      else if (keep(piece.title)) slots[k] = [...slots[k], ref];
+    }
+  }
+  for (const b of look.buy ?? []) {
+    if (!keep(b.title)) continue;
+    const need = matchingNeed(db, b, capsule);
+    if (need && keep(need.title) && needGarmentPhotos(db, need).length) slots[b.slot] = [...slots[b.slot], { kind: 'need', id: need.id }];
+    else if (!need || keep(need.title)) missing.push(b.title);
+  }
+  let worn = 0;
+  for (const k of COVER_SLOTS) {
+    for (const ref of slots[k]) {
+      const piece = pieceHasPicture(db, ref)!;
+      worn += 1;
+      if (!piece.ok) missing.push(piece.title);
+    }
+  }
+  return { slots, missing: [...new Set(missing)], empty: worn === 0 };
+}
+
+/** The proposal's own finished try-on, while it shows the person the profile shows now (the same rule as every try-on). */
+export function suggestionRender(db: DB, s: Suggestion): SuggestionRender | undefined {
+  const render = s.render;
+  if (!render) return undefined;
+  const job = db.jobs.find((j) => j.id === render.jobId);
+  return job && job.state === 'done' && job.suggestionId === s.id && matchesProfileIdentity(db, job.snapshot) ? render : undefined;
+}
+
+/** The proposal's try-on being made or waiting to start. */
+export const suggestionJob = (db: DB, suggestionId: string) =>
+  db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && j.suggestionId === suggestionId && (j.state === 'queued' || j.state === 'running')).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+
+/** Why the proposal's latest try-on stopped (failed or waiting), when it did. */
+export function suggestionJobNote(db: DB, suggestionId: string): string | undefined {
+  const last = db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && j.suggestionId === suggestionId).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  return last && (last.state === 'error' || last.state === 'needs_data') ? last.stateNote : undefined;
+}
+
+/** The proposal's first look can be tried on now: generation can run and every piece has a picture. */
+export function canRenderSuggestion(db: DB, s: Suggestion) {
+  if (s.status !== 'open' || db.profile.identity?.disabledReason || !db.profile.basePhotoIds.length) return false;
+  const cover = suggestionCover(db, s);
+  return !cover.missing.length && !cover.empty;
 }
 
 /** «Де шукати» (Profile → Магазини): the owner's shopping place; empty means online only. */

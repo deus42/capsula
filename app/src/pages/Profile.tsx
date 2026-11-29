@@ -440,6 +440,8 @@ interface AdminAccount {
   id: string; name: string; email: string; createdAt: string; lastSignIn: string | null; owner: boolean; test: boolean;
   wardrobe: { photos: number; items: number; looks: number; capsules: number } | null;
   ai: Record<QuotaKind, number> | null;
+  /** null for the owner, who has no plan. */
+  plan: 'free' | 'pro' | null;
 }
 interface Invite { code: string; expiresAt: string; usedBy: string | null; disabled: number }
 const ITEMS = { one: '{n} річ', few: '{n} речі', many: '{n} речей' };
@@ -472,6 +474,18 @@ function Admin() {
     toast(note);
   };
   const inviteLink = (code: string) => `${window.location.origin}/i/${code}`;
+  /** The plan by hand (until billing exists): one quiet word, Free or Pro, that switches it. */
+  const planToggle = (a: AdminAccount) => a.owner ? null : (
+    <button
+      type="button"
+      className={`quiet-toggle${a.plan === 'pro' ? ' on' : ''}`}
+      aria-label={t('Перемкнути план «{name}»', { name: a.name })}
+      data-testid="admin-plan-toggle"
+      onClick={() => void act(() => api('POST', `/api/admin/users/${encodeURIComponent(a.id)}/plan`, { plan: a.plan === 'pro' ? 'free' : 'pro' }), a.plan === 'pro' ? t('План: Free') : t('План: Pro')).then(loadAccounts)}
+    >
+      {a.plan === 'pro' ? 'Pro' : 'Free'}
+    </button>
+  );
   const SIGN_IN_COPIED = 'Посилання входу скопійовано: одноразове, 10 хв. Відкрий його в приватному вікні';
   const people = accounts.filter((a) => !a.test);
   const tests = accounts.filter((a) => a.test);
@@ -484,6 +498,7 @@ function Admin() {
           {people.map((a) => (
             <li key={a.id}>
               <span className="set-name">{a.name}{a.owner && <span className="buy"> · {t('адмін')}</span>}<br /><span className="buy">{accountLine(a, true)}</span></span>
+              {planToggle(a)}
             </li>
           ))}
         </ul>
@@ -514,6 +529,7 @@ function Admin() {
           {tests.map((a) => (
             <li key={a.id}>
               <span className="set-name">{a.name}{accountLine(a, false) && <><br /><span className="buy">{accountLine(a, false)}</span></>}</span>
+              {planToggle(a)}
               <button className="icon-btn" aria-label={t('Посилання входу')} onClick={() => void act(() => api<{ link: string }>('POST', `/api/admin/test-accounts/${encodeURIComponent(a.id)}/link`)).then((made) => { if (made) void copy(made.link, SIGN_IN_COPIED); })}><Link2 size={13} /></button>
               <ConfirmButton className="icon-btn" title={t('Видалити тестовий акаунт')} message={<>{t('Видалити «{name}» і все в ньому назавжди?', { name: a.name })}</>} onConfirm={async () => { await act(() => api('DELETE', `/api/admin/test-accounts/${encodeURIComponent(a.id)}`)); loadAccounts(); }}>
                 <X size={13} />

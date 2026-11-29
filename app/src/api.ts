@@ -1,8 +1,8 @@
 import type { DB } from '../server/schema.ts';
-import type { QuotaKind, QuotaStatus } from '../server/quota.ts';
+import type { OnboardingGrant, Plan, QuotaKind, QuotaStatus, StarterBucket } from '../server/quota.ts';
 import { t } from './i18n.ts';
 export type * from '../server/schema.ts';
-export type { QuotaKind, QuotaStatus };
+export type { OnboardingGrant, Plan, QuotaKind, QuotaStatus, StarterBucket };
 
 export interface RunnerState {
   running: boolean;
@@ -18,25 +18,54 @@ export interface AppState {
   dataDir: string;
 }
 
+/** `paywall`: a `free` account asked for what needs Capsula Pro (402); `bucket` names the used-up part of the free setup. */
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  paywall?: boolean;
+  code?: string;
+  bucket?: StarterBucket;
+  constructor(status: number, message: string, extra: { paywall?: boolean; code?: string; bucket?: StarterBucket } = {}) {
     super(message);
     this.status = status;
+    if (extra.paywall) this.paywall = true;
+    if (extra.code) this.code = extra.code;
+    if (extra.bucket) this.bucket = extra.bucket;
   }
 }
 
 async function parse<T>(res: Response): Promise<T> {
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new ApiError(res.status, t((data as { error?: string }).error || 'Помилка {status}', { status: res.status }));
+  if (!res.ok) {
+    const body = data as { error?: string; paywall?: boolean; code?: string; bucket?: StarterBucket };
+    throw new ApiError(res.status, t(body.error || 'Помилка {status}', { status: res.status }), { paywall: res.status === 402 && body.paywall === true, code: body.code, bucket: body.bucket });
+  }
   return data as T;
 }
 
 /** Accounts mode signs people in with Google; the owner's local site has no accounts. */
 /** `owner`: the site's owner, who is also its admin; `test`: one of the owner's test accounts. */
 export interface SessionUser { id: string; name: string; email: string; image: string | null; owner: boolean; test?: boolean }
-/** `invites: false` when only the owner may have an account. */
-export interface Session { mode: 'local' | 'accounts'; user: SessionUser | null; quota?: QuotaStatus | null; support?: string | null; invites?: boolean; aiEngine?: 'codex' | 'openai-api' }
+/**
+ * `invites: false` when only the owner may have an account. `plan` (null for the owner), `paywallRequired` (a `free`
+ * account whose free setup is over) and `onboardingGrant` (what is left of the free setup) exist in accounts mode only.
+ */
+export interface Session {
+  mode: 'local' | 'accounts';
+  user: SessionUser | null;
+  quota?: QuotaStatus | null;
+  plan?: Plan | null;
+  paywallRequired?: boolean;
+  onboardingGrant?: OnboardingGrant | null;
+  support?: string | null;
+  invites?: boolean;
+  aiEngine?: 'codex' | 'openai-api';
+}
+
+/** What is left of one bucket of the free setup, or null where the free setup does not apply (local site, owner, pro). */
+export function starterLeft(session: Session | null, bucket: StarterBucket): number | null {
+  const g = session?.onboardingGrant;
+  return session?.plan === 'free' && g?.active ? g.remaining[bucket] : null;
+}
 
 const QUOTA_OUT: Record<QuotaKind, string> = {
   tryon: 'Ліміт примірок на цей місяць вичерпано',
