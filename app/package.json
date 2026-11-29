@@ -15,7 +15,9 @@
     "build": "vite build",
     "typecheck": "tsc --noEmit -p .",
     "test": "node --test 'server/*.test.ts'",
-    "check": "npm run typecheck && npm test && npm run build"
+    "check": "npm run typecheck && npm test && npm run build",
+    "qa:gate": "node ../scripts/release-gate.ts",
+    "qa:release": "node ../scripts/release-gate.ts --live"
   },
   "dependencies": {
     "@fontsource-variable/geist": "^5.3.0",
@@ -31,6 +33,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "playwright-core": "1.64.1",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
   }

@@ -13,6 +13,9 @@ Guidance for people and coding agents working on Capsula, a capsule-wardrobe web
 
 - Run: `cd app && npm install && npm start` (http://127.0.0.1:4317). For UI work: `npm run dev:server` and `npm run dev:client`.
 - Before every commit: `cd app && npm run check` (typecheck, server tests, production build) and `git diff --check`.
+- Autonomous pre-release QA gate (mandatory after major features and before any stage/production release):
+  - `cd app && npm run qa:gate` — runs `npm run check`, `git diff --check`, `gitleaks` (if installed), and the full Chromium Playwright E2E + Vision structural suite (`scripts/e2e-agent.ts --mode mock`: 4-step onboarding, triage, paywall `402`, `pro` Batch 2 dedup & recalculation, «Нові» suggestion renders + carry-over + reject, all-routes UI sweep at 1440/390/320px, and 0px layout shift).
+  - `cd app && npm run qa:release` — adds the live AI + multimodal Vision Render Quality Judge (`identity`, `packshot`, `tryon`, `suggestion`) against real persona datasets in `.local/e2e-datasets/` (exits `0` PASS, `1` FAIL, `3` external provider quota limit). Run this whenever AI prompts, render pipelines, or major UI flows change.
 
 ## Two modes
 
