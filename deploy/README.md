@@ -68,9 +68,9 @@ right after pulling it. On the server, with `<tag>` the release's `sha-<commit>`
    sudo docker compose stop capsula
    ```
 
-3. Dry run with the new image. `/health` does not read any wardrobe, so this is the step that checks each one
-   against the new `validateDb` before it serves traffic. Every line must be `would-migrate` or `unchanged`, with no
-   `invalid` and no `refused`:
+3. Dry run with the new image. `/health` does not read any wardrobe (it checks only that the storage is readable),
+   so this is the step that checks each one against the new `validateDb` before it serves traffic. Every line must be
+   `would-migrate` or `unchanged`, with no `invalid` and no `refused`:
 
    ```sh
    sudo env CAPSULA_TAG=<tag> docker compose run --rm --no-deps capsula node /srv/capsula/scripts/migrate-variants.ts --data-dir /data --dry-run

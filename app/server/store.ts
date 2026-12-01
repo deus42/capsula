@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { DB } from './schema.ts';
 import { validateDb } from './schema.ts';
 import { hasLegacyVariants, migrateLookVariants } from './variants.ts';
@@ -24,6 +25,127 @@ export interface Store {
 
 const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+export const STORE_LOCK_FILE = 'db.lock.sqlite';
+const SQLITE_BUSY = 5, SQLITE_LOCKED = 6;
+const LOCK_WAIT_MS = 10_000;
+
+export interface StoreLock {
+  release(): void;
+  /** The lock file this holder locked is still the one in place (nobody removed or replaced it). */
+  intact(): boolean;
+}
+
+const unavailable = () => new HttpError(503, 'Сховище зайняте іншим процесом');
+const brokenLock = () => new HttpError(503, 'Замок сховища пошкоджений');
+
+/**
+ * Cross-process lock through the operating system: an exclusive SQLite transaction on an empty `db.lock.sqlite`
+ * (`node:sqlite`, built in; POSIX byte-range locks on macOS and Linux). The kernel releases it the moment its process
+ * exits or crashes, so there is no stale lock to detect, no pid to trust and no timeout after which a lock could be
+ * taken from a live writer: a frozen writer keeps it, and the others wait (503 after 10 s). Within one process every
+ * store on the same folder shares one queue (`inProcess`), so requests never contend for the file among themselves.
+ * The file is never written (it stays 0 bytes) and never removed while in use.
+ */
+function lockFileInode(file: string): number | null {
+  let st: fs.Stats;
+  try {
+    st = fs.lstatSync(file);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw brokenLock();
+    try {
+      fs.closeSync(fs.openSync(file, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW, 0o600));
+    } catch (e2) {
+      if ((e2 as NodeJS.ErrnoException).code === 'EEXIST') return null; // another process created it: look again
+      throw brokenLock();
+    }
+    st = fs.lstatSync(file);
+  }
+  // Never replace or unlink the lock path: a valid store lock is always an empty regular file.
+  // Symlinks, directories, devices, and non-empty files (e.g. corrupt/WAL databases) fail closed immediately.
+  if (!st.isFile() || st.size !== 0) throw brokenLock();
+  return st.ino;
+}
+
+/** One attempt; never blocks. */
+export function tryStoreLock(dataDir: string): StoreLock | null {
+  const file = path.join(dataDir, STORE_LOCK_FILE);
+  const ino = lockFileInode(file);
+  if (ino === null) return null;
+  let conn: DatabaseSync;
+  try {
+    conn = new DatabaseSync(file, { timeout: 0 });
+  } catch {
+    throw brokenLock();
+  }
+  try {
+    conn.exec('BEGIN EXCLUSIVE');
+  } catch (e) {
+    conn.close();
+    const code = (e as { errcode?: number }).errcode;
+    if (code === SQLITE_BUSY || code === SQLITE_LOCKED) return null;
+    throw brokenLock();
+  }
+  let held = true;
+  const release = () => {
+    if (!held) return;
+    held = false;
+    try {
+      conn.exec('ROLLBACK');
+    } finally {
+      conn.close();
+    }
+  };
+  const intact = () => {
+    try {
+      const st = fs.lstatSync(file);
+      return held && st.isFile() && st.size === 0 && st.ino === ino;
+    } catch {
+      return false;
+    }
+  };
+  // The name may have been swapped between the check and the open: only a lock on the file in place counts.
+  if (!intact()) {
+    release();
+    return null;
+  }
+  return { release, intact };
+}
+
+/** Waits for the lock without blocking the event loop (503 after 10 s). */
+export async function acquireStoreLock(dataDir: string, waitMs = LOCK_WAIT_MS): Promise<StoreLock> {
+  const started = Date.now();
+  for (;;) {
+    const lock = tryStoreLock(dataDir);
+    if (lock) return lock;
+    if (Date.now() - started > waitMs) throw unavailable();
+    await wait(25);
+  }
+}
+
+/** For one-off scripts (migrations): waits synchronously. */
+export function lockStoreSync(dataDir: string, waitMs = LOCK_WAIT_MS): StoreLock {
+  const started = Date.now();
+  for (;;) {
+    const lock = tryStoreLock(dataDir);
+    if (lock) return lock;
+    if (Date.now() - started > waitMs) throw unavailable();
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+}
+
+/** One write queue per folder for the whole process, however many stores are opened on it. */
+const inProcess = new Map<string, Promise<unknown>>();
+function serialize<T>(dataDir: string, job: () => Promise<T>): Promise<T> {
+  const key = path.resolve(dataDir);
+  const run = (inProcess.get(key) ?? Promise.resolve()).then(job);
+  const tail = run.catch(() => undefined);
+  inProcess.set(key, tail);
+  void tail.then(() => {
+    if (inProcess.get(key) === tail) inProcess.delete(key);
+  });
+  return run;
+}
+
 /**
  * File store: one JSON document, cross-process lock, atomic replace and a
  * previous-valid backup. Every mutation reloads from disk inside the lock, so
@@ -33,9 +155,10 @@ export function createStore(dataDir: string, seed: () => DB): Store {
   fs.mkdirSync(dataDir, { recursive: true });
   const file = path.join(dataDir, 'db.json');
   const prev = path.join(dataDir, 'db.prev.json');
-  const lockFile = path.join(dataDir, 'db.lock');
   let fellBack = false;
   let cache: { key: string; db: DB } | null = null;
+  /** The seed served before it could be saved, so unlocked reads stay the same until the first locked write. */
+  let unsaved: DB | null = null;
 
   function statKey(f: string): string | null {
     try {
@@ -57,7 +180,7 @@ export function createStore(dataDir: string, seed: () => DB): Store {
     }
   }
 
-  function writeAtomic(db: DB) {
+  function writeAtomic(db: DB, lock: StoreLock) {
     const tmp = `${file}.${process.pid}.tmp`;
     const fd = fs.openSync(tmp, 'w');
     try {
@@ -66,26 +189,60 @@ export function createStore(dataDir: string, seed: () => DB): Store {
     } finally {
       fs.closeSync(fd);
     }
-    const existingKey = statKey(file);
-    if (existingKey && ((cache && cache.key === existingKey) || parseValid(file))) fs.copyFileSync(file, prev);
-    fs.renameSync(tmp, file);
+    try {
+      const existingKey = statKey(file);
+      if (existingKey && ((cache && cache.key === existingKey) || parseValid(file))) fs.copyFileSync(file, prev);
+      // Fence immediately before publish: if the lock file was replaced or removed meanwhile, never rename over db.json.
+      if (!lock.intact()) throw unavailable();
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* temp file may already be gone */
+      }
+      throw e;
+    }
     const nextKey = statKey(file);
     cache = nextKey ? { key: nextKey, db: structuredClone(db) } : null;
   }
 
-  function load(): DB {
+  function freshSeed(): DB {
+    if (!unsaved) {
+      const db = seed();
+      const err = validateDb(db);
+      if (err) throw new Error(`Початкові дані невалідні: ${err}`);
+      unsaved = db;
+    }
+    return structuredClone(unsaved);
+  }
+
+  /** `lock`: when provided, the caller holds the store lock, so a missing database may be created. Unlocked loads never write. */
+  function load(lock: StoreLock | null): DB {
     const key = statKey(file);
     if (key && cache && cache.key === key) {
       fellBack = false;
       return structuredClone(cache.db);
     }
     if (!key && !fs.existsSync(prev)) {
-      const db = seed();
-      const err = validateDb(db);
-      if (err) throw new Error(`Початкові дані невалідні: ${err}`);
-      writeAtomic(db);
+      if (!lock) {
+        // Save the seed only under the lock; while another process holds it, serve the seed from memory.
+        const acquired = tryStoreLock(dataDir);
+        if (!acquired) {
+          fellBack = false;
+          return freshSeed();
+        }
+        try {
+          return load(acquired);
+        } finally {
+          acquired.release();
+        }
+      }
+      const db = freshSeed();
+      writeAtomic(db, lock);
+      unsaved = null;
       fellBack = false;
-      return structuredClone(db);
+      return db;
     }
     const current = key ? parseValid(file) : null;
     if (current) {
@@ -102,52 +259,27 @@ export function createStore(dataDir: string, seed: () => DB): Store {
     throw new Error('db.json пошкоджений і валідної резервної копії немає — дані не перезаписано');
   }
 
-  async function acquire(): Promise<() => void> {
-    const started = Date.now();
-    for (;;) {
-      try {
-        const fd = fs.openSync(lockFile, 'wx');
-        fs.writeSync(fd, String(process.pid));
-        fs.closeSync(fd);
-        return () => fs.rmSync(lockFile, { force: true });
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-        try {
-          if (Date.now() - fs.statSync(lockFile).mtimeMs > 15_000) fs.rmSync(lockFile, { force: true });
-        } catch {
-          /* lock vanished between checks */
-        }
-        if (Date.now() - started > 10_000) throw new HttpError(503, 'Сховище зайняте іншим процесом');
-        await wait(25);
-      }
-    }
-  }
-
-  let chain: Promise<unknown> = Promise.resolve();
-
   return {
     dataDir,
-    read: () => load(),
+    read: () => load(null),
     recovered: () => fellBack,
     mutate<T>(fn: (db: DB) => T): Promise<T> {
-      const run = chain.then(async () => {
-        const release = await acquire();
+      return serialize(dataDir, async () => {
+        const lock = await acquireStoreLock(dataDir);
         try {
-          const db = load();
+          const db = load(lock);
           const out = fn(db);
           db.revision += 1;
           db.updatedAt = new Date().toISOString();
           const err = validateDb(db);
           if (err) throw new HttpError(422, err);
-          writeAtomic(db);
+          writeAtomic(db, lock);
           fellBack = false;
           return out;
         } finally {
-          release();
+          lock.release();
         }
       });
-      chain = run.catch(() => undefined);
-      return run;
     },
   };
 }

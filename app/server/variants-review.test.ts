@@ -8,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import type { DB, Job, Look, LookVariant, Slots } from './schema.ts';
 import { SCHEMA_VERSION, emptySlots, validateDb } from './schema.ts';
-import { createStore } from './store.ts';
+import { createStore, tryStoreLock } from './store.ts';
 import { coverNeed, deleteVariant, dispatch, uncoverNeed } from './routes.ts';
 import { acceptSuggestion, applyAdvice, seenLookSlots, seenRevs } from './advisor.ts';
 import { lookToVariant, migrateLookVariants, promoteVariant, reparentVariant, variantToLook } from './variants.ts';
@@ -311,7 +311,9 @@ test('5: migrate-variants folds an implicit-only wardrobe with a backup, is idem
     const again = run();
     assert.match(again.stdout, /"file":"db.json","status":"unchanged"/);
     assert.equal(fs.readdirSync(dir).filter((f) => f.startsWith('db.json.pre-variants-')).length, 1, 'no second backup');
-    assert.equal(fs.existsSync(path.join(dir, 'db.lock')), false, 'the lock is released');
+    const free = tryStoreLock(dir);
+    assert.ok(free, 'the lock is released');
+    free.release();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

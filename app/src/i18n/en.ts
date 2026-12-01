@@ -710,6 +710,7 @@ export const en: Record<string, string> = {
   "Тут немає ні тебе, ні одягу": "There's neither you nor clothes here",
   "Нічого нового не знайдено": "Nothing new found",
   "Сховище зайняте іншим процесом": "Storage is busy with another process",
+  "Замок сховища пошкоджений": "The storage lock is damaged",
   "Стиль не знайдено": "Style not found",
   "Така капсула вже є": "This capsule already exists",
   "Невідома мова": "Unknown language",

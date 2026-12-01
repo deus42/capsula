@@ -118,6 +118,82 @@ function setLookSlots(look: Pick<Look, 'slots' | 'version' | 'versions'>, slots:
 
 export { needGarmentPhotos };
 
+export type StorageHealth = { status: 200; body: { ok: true } } | { status: 503; body: { ok: false; error: 'storage_unavailable' } };
+export const HEALTH_TIMEOUT_MS = 2_000;
+const HEALTHY = (): StorageHealth => ({ status: 200, body: { ok: true } });
+const UNAVAILABLE = (): StorageHealth => ({ status: 503, body: { ok: false, error: 'storage_unavailable' } });
+/** One underlying probe per folder at a time: stays registered until its filesystem work settles. */
+type InFlightHealthProbe = { work: Promise<StorageHealth>; expired: boolean };
+const healthProbes = new Map<string, InFlightHealthProbe>();
+
+/**
+ * `/health`, without sign-in: the storage root is a readable directory whose listing opens; `db.json`, where present,
+ * is a readable regular file and `users`, where present, a readable directory (symlinks must resolve). Nothing is
+ * written and no content is read; the answer never names a path, an account or any data. After the deadline no
+ * further filesystem call is made, and concurrent requests wait on the same underlying probe without starting another.
+ */
+export async function storageHealth(dataDir: string, timeoutMs = HEALTH_TIMEOUT_MS): Promise<StorageHealth> {
+  const key = path.resolve(dataDir);
+  let entry = healthProbes.get(key);
+  if (!entry) {
+    const state: InFlightHealthProbe = {
+      expired: false,
+      work: Promise.resolve(UNAVAILABLE()),
+    };
+    state.work = runStorageProbe(key, state)
+      .then(() => HEALTHY(), () => UNAVAILABLE())
+      .finally(() => {
+        if (healthProbes.get(key) === state) healthProbes.delete(key);
+      });
+    healthProbes.set(key, state);
+    entry = state;
+  }
+  if (entry.expired) return UNAVAILABLE();
+  let timer: NodeJS.Timeout | undefined;
+  const deadline = new Promise<StorageHealth>((resolve) => {
+    timer = setTimeout(() => {
+      entry.expired = true;
+      resolve(UNAVAILABLE());
+    }, timeoutMs);
+    timer.unref();
+  });
+  try {
+    return await Promise.race([entry.work, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runStorageProbe(dataDir: string, state: InFlightHealthProbe): Promise<void> {
+  const step = async <T>(call: () => Promise<T>): Promise<T> => {
+    if (state.expired) throw new Error('deadline');
+    return call();
+  };
+  /** Absent is fine; anything present must resolve to the right type and be readable. */
+  const optional = async (entry: string, kind: 'file' | 'dir') => {
+    try {
+      await step(() => fs.promises.lstat(entry));
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw e;
+    }
+    const st = await step(() => fs.promises.stat(entry)); // a dangling symlink fails here
+    if (kind === 'file' ? !st.isFile() : !st.isDirectory()) throw new Error('wrong type');
+    await step(() => fs.promises.access(entry, kind === 'file' ? fs.constants.R_OK : fs.constants.R_OK | fs.constants.X_OK));
+  };
+  const st = await step(() => fs.promises.stat(dataDir));
+  if (!st.isDirectory()) throw new Error('not a directory');
+  await step(() => fs.promises.access(dataDir, fs.constants.R_OK | fs.constants.X_OK));
+  const dir = await step(() => fs.promises.opendir(dataDir)); // opens the listing without reading every entry
+  try {
+    await step(() => dir.read());
+  } finally {
+    await dir.close();
+  }
+  await optional(path.join(dataDir, 'db.json'), 'file');
+  await optional(path.join(dataDir, 'users'), 'dir');
+}
+
 /** Freezes the exact selection, photos and texts at queue time. */
 export function snapshotSlots(db: DB, slots: Slots): SnapshotSlot[] {
   const out: SnapshotSlot[] = [];

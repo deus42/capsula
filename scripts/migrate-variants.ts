@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url';
 import type { DB } from '../app/server/schema.ts';
 import { validateDb } from '../app/server/schema.ts';
 import { hasLegacyVariants, migrateLookVariants } from '../app/server/variants.ts';
+import { lockStoreSync } from '../app/server/store.ts';
 
 export interface WardrobeReport {
   file: string;
@@ -32,26 +33,9 @@ export function wardrobeFiles(dataDir: string): string[] {
   return [...(fs.existsSync(own) ? [own] : []), ...accounts];
 }
 
-/** The store's own cross-process lock (db.lock beside db.json), so a running server never writes in between. */
-function lock(file: string): () => void {
-  const lockFile = path.join(path.dirname(file), 'db.lock');
-  const started = Date.now();
-  for (;;) {
-    try {
-      const fd = fs.openSync(lockFile, 'wx');
-      fs.writeSync(fd, String(process.pid));
-      fs.closeSync(fd);
-      return () => fs.rmSync(lockFile, { force: true });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      if (Date.now() - started > 10_000) throw new Error(`${lockFile} is held by another process`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-    }
-  }
-}
-
 export function migrateWardrobe(file: string, opts: { dryRun?: boolean; force?: boolean; stamp?: string } = {}): WardrobeReport {
-  const release = opts.dryRun ? () => undefined : lock(file);
+  // The store's own cross-process lock beside db.json, so a running server never writes in between.
+  const lock = opts.dryRun ? null : lockStoreSync(path.dirname(file));
   try {
     const db = JSON.parse(fs.readFileSync(file, 'utf8')) as DB;
     const running = (db.jobs ?? []).filter((j) => j.state === 'running');
@@ -74,10 +58,11 @@ export function migrateWardrobe(file: string, opts: { dryRun?: boolean; force?: 
     } finally {
       fs.closeSync(fd);
     }
+    if (lock && !lock.intact()) throw new Error(`${file}: the store lock was removed during the migration`);
     fs.renameSync(tmp, file);
     return { file, status: 'migrated', migrated, backup };
   } finally {
-    release();
+    lock?.release();
   }
 }
 

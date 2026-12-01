@@ -11,7 +11,7 @@ import { createOpenAIEngine, openAIConfigFromEnv } from './openai-engine.ts';
 import { createUsage, quotaConfigFromEnv } from './quota.ts';
 import { stateView } from './state-view.ts';
 import { RATE_LIMITED, RATE_RULES, clientAddress, createRateLimiter, type Rule } from './rate-limit.ts';
-import { decodeParam, dispatch, upload } from './routes.ts';
+import { decodeParam, dispatch, storageHealth, upload } from './routes.ts';
 import { CONTENT_TYPES, MAX_UPLOAD_BYTES, prewarm, resolveAllowed, snapWidth, thumbnail } from './media.ts';
 
 const APP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -308,8 +308,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     res.writeHead(301, { location: `${authConfig!.baseURL}${url.pathname}${url.search}`, 'cache-control': 'public, max-age=3600' });
     return void res.end();
   }
-  // Uptime checks and the container health check: no data, no sign-in.
-  if (url.pathname === '/health') return send(res, 200, { ok: true });
+  // Uptime checks and the container health check: no sign-in; storage must be readable, no data is returned.
+  if (url.pathname === '/health') {
+    const health = await storageHealth(DATA_DIR);
+    return send(res, health.status, health.body);
+  }
   if (!ACCOUNTS) {
     const denied = authorize(req);
     if (denied) return send(res, 403, { error: denied });

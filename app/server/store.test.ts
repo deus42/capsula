@@ -6,7 +6,9 @@ import path from 'node:path';
 import sharp from 'sharp';
 import type { DB, Job, Look } from './schema.ts';
 import { SCHEMA_VERSION, emptySlots, validateDb } from './schema.ts';
-import { createStore, HttpError } from './store.ts';
+import { STORE_LOCK_FILE, createStore, tryStoreLock, HttpError } from './store.ts';
+import { spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { stateView } from './state-view.ts';
 import { createJob, dispatch, packshotJob, queueMissingRenders, snapshotSlots, upload } from './routes.ts';
 import { sameIdentity, verifyReferenceFiles } from './identity.ts';
@@ -37,7 +39,7 @@ import { fetchProductImage, normalizeProductImage, pinnedLookup, privateAddress,
 import { sameVisualPhoto, saveUpload } from './media.ts';
 import { finishIntakeBurst, fullerSnapshot } from './runner.ts';
 import { keepItem, replacementHeld } from './advisor.ts';
-import { coverNeed, deleteCapsule, needGarmentPhotos, uncoverNeed } from './routes.ts';
+import { coverNeed, deleteCapsule, needGarmentPhotos, storageHealth, uncoverNeed } from './routes.ts';
 import { applyFitAnalysis, fitPhotoPath, queueFitAnalysis } from './fit.ts';
 import { visualDedupPrompt } from './analysis.ts';
 
@@ -4557,4 +4559,390 @@ test('advisor: a proposal within one piece of a variant is refused, and its own 
   assert.deepEqual(db.variants![0].slots.shoes, []);
   assert.equal(db.variants![0].version, 2);
   assert.equal(validateDb(db), null);
+});
+
+// ---- Cross-process lock: a second real Node process holds, crashes or races on the same store. ----
+
+const STORE_URL = pathToFileURL(path.join(import.meta.dirname, 'store.ts')).href;
+const CHILD_SRC = `
+import fs from 'node:fs';
+import path from 'node:path';
+const { createStore, tryStoreLock, STORE_LOCK_FILE } = await import(${JSON.stringify(STORE_URL)});
+const [mode, dir, arg] = process.argv.slice(1);
+const seed = () => { if (!arg || mode !== 'first') throw new Error('the parent seeds the store'); return JSON.parse(fs.readFileSync(arg, 'utf8')); };
+const say = (line) => fs.writeSync(1, line + '\\n');
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const addNeed = (db, id) => db.needs.push({ ...db.needs[0], id });
+if (mode === 'hold') {
+  const store = createStore(dir, seed);
+  await store.mutate((db) => {
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(path.join(dir, STORE_LOCK_FILE), old, old); // looks older than the old 15-second steal timeout
+    say('locked');
+    sleep(Number(arg));
+    addNeed(db, 'N-held');
+  });
+  say('done');
+} else if (mode === 'hold-empty') {
+  const lock = tryStoreLock(dir); // the lock alone, before any database exists
+  if (!lock) throw new Error('lock busy');
+  say('locked');
+  sleep(Number(arg));
+  lock.release();
+  say('done');
+} else if (mode === 'crash') {
+  const store = createStore(dir, seed);
+  await store.mutate((db) => {
+    addNeed(db, 'N-crashed');
+    say('locked');
+    process.kill(process.pid, 'SIGKILL'); // dies holding the lock, before the write
+  });
+} else if (mode === 'loop') {
+  const store = createStore(dir, seed);
+  say('ready');
+  for (let i = 0; i < Number(arg); i++) await store.mutate((db) => addNeed(db, 'N-child-' + i));
+  say('done');
+} else if (mode === 'first') {
+  say('ready');
+  const store = createStore(dir, seed);
+  store.read();
+  await store.mutate((db) => addNeed(db, 'N-child'));
+  say('done');
+}
+`;
+
+function storeChild(mode: 'hold' | 'hold-empty' | 'crash' | 'loop' | 'first', dir: string, arg = '') {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', CHILD_SRC, mode, dir, arg], { stdio: ['ignore', 'pipe', 'pipe'] });
+  let out = '', err = '';
+  const waiters: { text: string; resolve: () => void }[] = [];
+  child.stdout.on('data', (c: Buffer) => {
+    out += c;
+    for (const w of waiters.filter((w) => out.split('\n').includes(w.text))) w.resolve();
+  });
+  child.stderr.on('data', (c: Buffer) => void (err += c));
+  const exit = new Promise<number | string | null>((resolve) => child.on('exit', (code, signal) => resolve(code ?? signal)));
+  const line = (text: string) => new Promise<void>((resolve, reject) => {
+    if (out.split('\n').includes(text)) return resolve();
+    waiters.push({ text, resolve });
+    void exit.then((code) => reject(new Error(`child ${mode} exited ${code} before «${text}»: ${err}`)));
+  });
+  return { child, line, exit, stderr: () => err };
+}
+
+function lockDir() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capsula-lock-'));
+  const store = createStore(dir, fixture);
+  return { dir, store, revision: store.read().revision, lock: path.join(dir, STORE_LOCK_FILE) };
+}
+/** Anything a lock or a write could leave behind; the empty lock file itself stays by design. */
+const leftovers = (dir: string) => fs.readdirSync(dir).filter((f) => f !== STORE_LOCK_FILE && (f.startsWith('db.lock') || f.endsWith('.tmp')));
+const addNeed = (id: string) => (db: DB) => void db.needs.push({ ...db.needs[0], id });
+
+test('a live process keeps its lock however old it looks; the other process waits and both writes land', async () => {
+  const { dir, store, revision, lock } = lockDir();
+  try {
+    const holder = storeChild('hold', dir, '1500');
+    await holder.line('locked');
+    assert.ok(Date.now() - fs.statSync(lock).mtimeMs > 15_000, 'the held lock looks old');
+    assert.equal(tryStoreLock(dir), null, 'the lock is not available while its holder lives');
+    const started = Date.now();
+    await store.mutate(addNeed('N-parent'));
+    assert.ok(Date.now() - started >= 1000, 'the parent waited for the holder instead of taking its lock');
+    assert.equal(await holder.exit, 0, holder.stderr());
+    const db = store.read();
+    assert.deepEqual(db.needs.map((n) => n.id).sort(), ['N-1', 'N-held', 'N-parent']);
+    assert.equal(db.revision, revision + 2);
+    assert.equal(fs.statSync(lock).size, 0, 'the lock file is never written');
+    assert.deepEqual(leftovers(dir), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the lock of a process killed while holding it is free at once and nothing half-written lands', async () => {
+  const { dir, store, revision } = lockDir();
+  try {
+    const before = fs.readFileSync(path.join(dir, 'db.json'), 'utf8');
+    const crashed = storeChild('crash', dir);
+    await crashed.line('locked');
+    assert.equal(await crashed.exit, 'SIGKILL');
+    assert.equal(fs.readFileSync(path.join(dir, 'db.json'), 'utf8'), before);
+    const started = Date.now();
+    await store.mutate(addNeed('N-parent'));
+    assert.ok(Date.now() - started < 1000);
+    const db = store.read();
+    assert.equal(store.recovered(), false);
+    assert.equal(validateDb(db), null);
+    assert.deepEqual(db.needs.map((n) => n.id).sort(), ['N-1', 'N-parent']);
+    assert.equal(db.revision, revision + 1);
+    assert.deepEqual(leftovers(dir), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('two processes writing at once after a crashed holder lose no update', async () => {
+  const { dir, store, revision } = lockDir();
+  const N = 25;
+  try {
+    const crashed = storeChild('crash', dir);
+    await crashed.line('locked');
+    await crashed.exit;
+    const writer = storeChild('loop', dir, String(N));
+    await writer.line('ready');
+    for (let i = 0; i < N; i++) await store.mutate(addNeed(`N-parent-${i}`));
+    assert.equal(await writer.exit, 0, writer.stderr());
+    const db = store.read();
+    const ids = new Set(db.needs.map((n) => n.id));
+    for (let i = 0; i < N; i++) assert.ok(ids.has(`N-parent-${i}`) && ids.has(`N-child-${i}`), `update ${i} kept on both sides`);
+    assert.equal(db.needs.length, 1 + 2 * N);
+    assert.equal(db.revision, revision + 2 * N, 'every write built on the one before');
+    assert.equal(validateDb(db), null);
+    assert.deepEqual(leftovers(dir), []);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stores opened twice on one folder in one process share a queue and lose nothing', async () => {
+  const { dir, store, revision } = lockDir();
+  try {
+    const other = createStore(dir, fixture);
+    await Promise.all(Array.from({ length: 20 }, (_, i) => (i % 2 ? store : other).mutate(addNeed(`N-q-${i}`))));
+    assert.equal(store.read().revision, revision + 20);
+    assert.equal(other.read().needs.length, 21);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('first-time seeding: a read never writes db.json while another process holds the lock', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capsula-seed-'));
+  try {
+    const holder = storeChild('hold-empty', dir, '1200');
+    await holder.line('locked');
+    const store = createStore(dir, fixture);
+    const first = store.read();
+    assert.equal(validateDb(first), null);
+    assert.deepEqual(store.read(), first, 'the unsaved seed stays the same between reads');
+    assert.equal(fs.existsSync(path.join(dir, 'db.json')), false, 'no unlocked write');
+    await store.mutate(addNeed('N-first'));
+    assert.equal(await holder.exit, 0, holder.stderr());
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, 'db.json'), 'utf8')) as DB;
+    assert.deepEqual(saved.needs.map((n) => n.id), ['N-1', 'N-first']);
+    assert.equal(saved.revision, first.revision + 1);
+    // Uncontended, a read still saves the seed at once, under the lock.
+    const fresh = fs.mkdtempSync(path.join(os.tmpdir(), 'capsula-seed-'));
+    createStore(fresh, fixture).read();
+    assert.equal(fs.existsSync(path.join(fresh, 'db.json')), true);
+    fs.rmSync(fresh, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('first-time seeding: two processes starting on an empty folder never lose the first commit', async () => {
+  const seedFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'capsula-seedfile-')), 'seed.json');
+  fs.writeFileSync(seedFile, JSON.stringify(fixture()));
+  try {
+    for (let round = 0; round < 6; round++) {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capsula-first-'));
+      try {
+        const child = storeChild('first', dir, seedFile);
+        await child.line('ready');
+        const store = createStore(dir, fixture);
+        store.read();
+        await store.mutate(addNeed('N-parent'));
+        assert.equal(await child.exit, 0, child.stderr());
+        const db = createStore(dir, fixture).read();
+        assert.deepEqual(db.needs.map((n) => n.id).sort(), ['N-1', 'N-child', 'N-parent'], `round ${round}`);
+        assert.equal(db.revision, fixture().revision + 2, `round ${round}`);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    fs.rmSync(path.dirname(seedFile), { recursive: true, force: true });
+  }
+});
+
+test('abnormal lock entries fail closed at once without mutating or following them; old db.lock is ignored', async () => {
+  const { dir, store, revision, lock } = lockDir();
+  const outside = `${dir}-target`;
+  const expectBroken = async (label: string) => {
+    const started = Date.now();
+    await assert.rejects(store.mutate(addNeed('N-never')), { status: 503 }, label);
+    assert.ok(Date.now() - started < 1000, `${label}: no 10-second wait`);
+  };
+  try {
+    // Old db.lock name (even a dangling symlink) is ignored completely.
+    fs.symlinkSync(path.join(dir, 'nowhere'), path.join(dir, 'db.lock'));
+    await store.mutate(() => undefined);
+    assert.equal(store.read().revision, revision + 1);
+
+    // Dangling symlink at db.lock.sqlite fails closed without following or removing it.
+    fs.rmSync(lock);
+    fs.symlinkSync(outside, lock);
+    await expectBroken('dangling symlink at lock');
+    assert.equal(fs.existsSync(outside), false, 'symlink is never followed');
+    assert.ok(fs.lstatSync(lock).isSymbolicLink(), 'lock entry is not renamed or removed');
+
+    // Non-empty / garbage file fails closed (enforces 0-byte invariant).
+    fs.rmSync(lock);
+    fs.writeFileSync(lock, 'not a database, left by something else');
+    await expectBroken('non-empty garbage lock file');
+
+    // Existing WAL-mode SQLite database at lock path fails closed without creating -wal/-shm sidecars.
+    fs.rmSync(lock);
+    const { DatabaseSync } = await import('node:sqlite');
+    const walDb = new DatabaseSync(lock);
+    walDb.exec('PRAGMA journal_mode=WAL; CREATE TABLE t(x);');
+    walDb.close();
+    fs.rmSync(`${lock}-wal`, { force: true });
+    fs.rmSync(`${lock}-shm`, { force: true });
+    await expectBroken('WAL-mode SQLite database at lock');
+    assert.equal(fs.existsSync(`${lock}-wal`), false, 'no -wal sidecar created');
+    assert.equal(fs.existsSync(`${lock}-shm`), false, 'no -shm sidecar created');
+
+    // Directory at lock path fails closed immediately.
+    fs.rmSync(lock);
+    fs.mkdirSync(lock);
+    await expectBroken('directory at lock');
+    assert.equal(store.read().revision, revision + 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outside, { force: true });
+  }
+});
+
+test('a write whose lock file was replaced meanwhile is refused and changes nothing', async () => {
+  const { dir, store, revision, lock } = lockDir();
+  try {
+    await assert.rejects(store.mutate((db) => {
+      fs.rmSync(lock);
+      fs.writeFileSync(lock, '');
+      db.needs.push({ ...db.needs[0], id: 'N-lost' });
+    }), { status: 503 });
+    assert.equal(store.read().revision, revision);
+    await store.mutate(addNeed('N-after'));
+    assert.equal(store.read().revision, revision + 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('/health answers 200 only while storage is readable and of the right kind, 503 with nothing private otherwise', async () => {
+  const { dir } = lockDir();
+  const ok = { status: 200, body: { ok: true } };
+  const unavailable = { status: 503, body: { ok: false, error: 'storage_unavailable' } };
+  const db = path.join(dir, 'db.json'), users = path.join(dir, 'users');
+  try {
+    assert.deepEqual(await storageHealth(dir), ok);
+    const before = fs.readdirSync(dir).sort();
+    await storageHealth(dir);
+    assert.deepEqual(fs.readdirSync(dir).sort(), before, 'the check writes nothing');
+    assert.deepEqual(await storageHealth(path.join(dir, 'missing')), unavailable);
+    assert.deepEqual(await storageHealth(db), unavailable, 'a file is not a storage root');
+
+    fs.mkdirSync(users);
+    assert.deepEqual(await storageHealth(dir), ok, 'an accounts folder');
+    fs.rmSync(users, { recursive: true });
+    fs.writeFileSync(users, '');
+    fs.chmodSync(users, 0o755);
+    assert.deepEqual(await storageHealth(dir), unavailable, 'an executable regular file at users');
+    fs.rmSync(users);
+    fs.symlinkSync(path.join(dir, 'gone'), users);
+    assert.deepEqual(await storageHealth(dir), unavailable, 'a dangling symlink at users');
+    fs.rmSync(users);
+
+    const saved = fs.readFileSync(db);
+    fs.rmSync(db);
+    assert.deepEqual(await storageHealth(dir), ok, 'no wardrobe yet');
+    fs.mkdirSync(db);
+    assert.deepEqual(await storageHealth(dir), unavailable, 'a directory at db.json');
+    fs.rmdirSync(db);
+    fs.symlinkSync(path.join(dir, 'gone.json'), db);
+    assert.deepEqual(await storageHealth(dir), unavailable, 'a dangling symlink at db.json');
+    fs.rmSync(db);
+    fs.writeFileSync(db, saved);
+
+    if (process.getuid?.() !== 0) {
+      fs.chmodSync(db, 0o000);
+      const locked = await storageHealth(dir);
+      assert.deepEqual(locked, unavailable);
+      assert.doesNotMatch(JSON.stringify(locked), new RegExp(path.basename(dir)));
+      fs.chmodSync(db, 0o600);
+      fs.mkdirSync(users);
+      fs.chmodSync(users, 0o000);
+      assert.deepEqual(await storageHealth(dir), unavailable, 'an unreadable accounts folder');
+      fs.chmodSync(users, 0o700);
+      fs.chmodSync(dir, 0o000);
+      assert.deepEqual(await storageHealth(dir), unavailable, 'an unreadable storage root');
+      fs.chmodSync(dir, 0o700);
+    }
+    assert.deepEqual(await storageHealth(dir), ok);
+  } finally {
+    fs.chmodSync(dir, 0o700);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('/health: a burst shares one probe, timeouts do not overlap probes, and no I/O runs after deadline', async () => {
+  const { dir } = lockDir();
+  const real = { stat: fs.promises.stat, lstat: fs.promises.lstat, access: fs.promises.access, opendir: fs.promises.opendir };
+  try {
+    let statCount = 0;
+    fs.promises.stat = ((...a: Parameters<typeof real.stat>) => (statCount += 1, real.stat(...a))) as typeof real.stat;
+    const burst = await Promise.all(Array.from({ length: 20 }, () => storageHealth(dir)));
+    assert.deepEqual(burst.map((r) => r.status), Array(20).fill(200));
+    assert.equal(statCount, 2, 'one shared probe (root stat + db.json stat) for 20 concurrent checks');
+
+    // Hung stat: timeout returns 503, second request while still pending does NOT start a second probe,
+    // and once the hung call settles no further filesystem steps run and a subsequent probe succeeds.
+    let releaseStat!: () => void;
+    let rootStatCalls = 0;
+    const calls: string[] = [];
+    fs.promises.stat = ((...a: Parameters<typeof real.stat>) => {
+      rootStatCalls += 1;
+      return new Promise((resolve) => (releaseStat = () => resolve(real.stat(...a))));
+    }) as typeof real.stat;
+    fs.promises.lstat = ((...a: Parameters<typeof real.lstat>) => (calls.push('lstat'), real.lstat(...a))) as typeof real.lstat;
+    fs.promises.access = ((...a: Parameters<typeof real.access>) => (calls.push('access'), real.access(...a))) as typeof real.access;
+    fs.promises.opendir = ((...a: Parameters<typeof real.opendir>) => (calls.push('opendir'), real.opendir(...a))) as typeof real.opendir;
+
+    const started = Date.now();
+    assert.deepEqual(await storageHealth(dir, 50), { status: 503, body: { ok: false, error: 'storage_unavailable' } });
+    assert.ok(Date.now() - started < 1000);
+    // While the first probe's stat is still pending, another /health call must not spawn an overlapping probe.
+    assert.deepEqual(await storageHealth(dir, 50), { status: 503, body: { ok: false, error: 'storage_unavailable' } });
+    assert.equal(rootStatCalls, 1, 'no overlapping probe started while underlying work is pending');
+    releaseStat();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(calls, [], 'the hung step resolved late, but nothing ran after the deadline');
+
+    // Hung opendir: once opendir resolves after deadline, dir.read() is NOT called and dir.close() IS called.
+    Object.assign(fs.promises, real);
+    let releaseOpendir!: () => void;
+    let dirReadCalled = false;
+    let dirClosed = false;
+    fs.promises.opendir = ((...a: Parameters<typeof real.opendir>) => new Promise((resolve) => {
+      releaseOpendir = () => resolve(real.opendir(...a).then((d) => ({
+        ...d,
+        read: () => { dirReadCalled = true; return d.read(); },
+        close: () => { dirClosed = true; return d.close(); },
+      }) as unknown as fs.Dir));
+    })) as typeof real.opendir;
+    assert.deepEqual(await storageHealth(dir, 50), { status: 503, body: { ok: false, error: 'storage_unavailable' } });
+    releaseOpendir();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(dirReadCalled, false, 'dir.read() must not run after deadline');
+    assert.equal(dirClosed, true, 'dir.close() must still run to avoid FD leaks');
+
+    // After underlying work settles, the next check probes fresh and succeeds.
+    Object.assign(fs.promises, real);
+    assert.equal((await storageHealth(dir)).status, 200);
+  } finally {
+    Object.assign(fs.promises, real);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
