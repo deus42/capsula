@@ -725,6 +725,7 @@ export function queueStarterLooks(db: DB, capsuleIds: string[]): Job {
     origin: 'site',
     createdAt: now(),
   };
+  job.starter = true;
   db.jobs.push(job);
   return job;
 }
@@ -866,8 +867,13 @@ export function applyStarterLooks(db: DB, job: Job, reply: StarterLooksReply, ma
       }
     }
   }
-  const tryonJobIds = render && picked.length && !rendersPaused(db) ? render(db, picked).filter((j) => j.state === 'queued' || j.state === 'needs_data').map((j) => j.id) : [];
+  const starterJobs = render && picked.length && !rendersPaused(db) ? render(db, picked).filter((j) => j.state === 'queued' || j.state === 'needs_data') : [];
+  // The first try-ons and the rating are the setup's own (job.starter): they may still finish after an early exit.
+  for (const j of starterJobs) j.starter = true;
+  const tryonJobIds = starterJobs.map((j) => j.id);
   const advice = looks.length || variants.length ? queueAdvice(db, 'Перші образи') : null;
+  const rating = advice ?? (looks.length || variants.length ? db.jobs.find((j) => j.kind === 'advise' && j.state === 'queued') : undefined);
+  if (rating) rating.starter = true;
   db.onboarding ??= {};
   db.onboarding.starterActivatedAt ??= now();
   const note = looks.length || variants.length

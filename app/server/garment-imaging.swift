@@ -133,16 +133,124 @@ struct BodyCrop: Decodable {
     let destination: String
 }
 
-func bodyCrop(_ entry: BodyCrop) throws -> Bool {
-    guard let image = uprightImage(entry.source), image.width >= 48, image.height >= 64 else { return false }
+struct BodyCropResult: Encodable {
+    let ok: Bool
+    /// nil when nothing in the photo can tell (no face and no body pose): never certified as full length by guess.
+    let fullBody: Bool?
+    let bodyFrac: Double
+
+    enum CodingKeys: String, CodingKey { case ok, fullBody, bodyFrac }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ok, forKey: .ok)
+        if let fullBody { try c.encode(fullBody, forKey: .fullBody) } else { try c.encodeNil(forKey: .fullBody) }
+        try c.encode(bodyFrac, forKey: .bodyFrac)
+    }
+}
+
+let landmarkConfidence: Float = 0.3
+
+/// Every body pose Vision finds on the photo (empty when it finds nobody or fails).
+func bodyPoses(in image: CGImage) -> [VNHumanBodyPoseObservation] {
+    let request = VNDetectHumanBodyPoseRequest()
+    do {
+        try VNImageRequestHandler(cgImage: image, orientation: .up).perform([request])
+    } catch {
+        return []
+    }
+    return request.results ?? []
+}
+
+/// A pose's confident points in image space (origin top-left, 0…1).
+func confidentPoints(_ pose: VNHumanBodyPoseObservation) -> [CGPoint] {
+    guard let points = try? pose.recognizedPoints(.all) else { return [] }
+    return points.values.filter { $0.confidence >= landmarkConfidence }.map { CGPoint(x: $0.location.x, y: 1 - $0.location.y) }
+}
+
+/// Which body pose is the person the photo is of.
+enum PosePick {
+    case matched(VNHumanBodyPoseObservation)
+    /// Poses were found but none agrees unambiguously with the face: full length stays unknown.
+    case ambiguous
+    /// No pose at all.
+    case none
+}
+
+let headJoints: [VNHumanBodyPoseObservation.JointName] = [.nose, .leftEye, .rightEye, .leftEar, .rightEar, .neck]
+
+/// Confident head landmarks of a pose (nose, eyes, ears, neck) in image space (origin top-left, 0…1).
+func headPoints(_ pose: VNHumanBodyPoseObservation) -> [(VNHumanBodyPoseObservation.JointName, CGPoint)] {
+    headJoints.compactMap { joint in
+        guard let p = try? pose.recognizedPoint(joint), p.confidence >= landmarkConfidence else { return nil }
+        return (joint, CGPoint(x: p.location.x, y: 1 - p.location.y))
+    }
+}
+
+/// How many of a pose's head landmarks fall inside the face box or right next to it (the neck just below the chin).
+func headAgreement(_ pose: VNHumanBodyPoseObservation, face: CGRect) -> Int {
+    let near = face.insetBy(dx: -face.width * 0.35, dy: -face.height * 0.35)
+    let neck = CGRect(x: near.minX, y: near.minY, width: near.width, height: near.height + face.height * 0.75)
+    return headPoints(pose).filter { joint, point in (joint == .neck ? neck : near).contains(point) }.count
+}
+
+/// The person the photo is of. With a face: the one pose whose head landmarks sit on that face (a tie or no match is
+/// ambiguous, never a guess from the body's mean position). Without a face: the pose spanning the most of the frame.
+func primaryPose(_ poses: [VNHumanBodyPoseObservation], face: CGRect?) -> PosePick {
+    let measured = poses.compactMap { pose -> (VNHumanBodyPoseObservation, [CGPoint])? in
+        let pts = confidentPoints(pose)
+        return pts.isEmpty ? nil : (pose, pts)
+    }
+    guard !measured.isEmpty else { return .none }
+    if let face {
+        let scored = measured.map { ($0.0, headAgreement($0.0, face: face)) }.filter { $0.1 > 0 }.sorted { $0.1 > $1.1 }
+        guard let best = scored.first else { return .ambiguous }
+        if scored.count > 1 && scored[1].1 == best.1 { return .ambiguous }
+        return .matched(best.0)
+    }
+    func span(_ pts: [CGPoint]) -> Double {
+        let xs = pts.map { $0.x }, ys = pts.map { $0.y }
+        return (xs.max()! - xs.min()!) * (ys.max()! - ys.min()!)
+    }
+    guard let widest = measured.max(by: { span($0.1) < span($1.1) })?.0 else { return .none }
+    return .matched(widest)
+}
+
+/// Knees or ankles of that person, confidently seen and strictly inside the kept part of the photo (cropTop…1).
+func lowerBodyInside(_ pose: VNHumanBodyPoseObservation, cropTop: Double) -> Bool {
+    let joints: [VNHumanBodyPoseObservation.JointName] = [.leftKnee, .rightKnee, .leftAnkle, .rightAnkle]
+    for joint in joints {
+        guard let point = try? pose.recognizedPoint(joint), point.confidence >= landmarkConfidence else { continue }
+        let y = 1 - Double(point.location.y)
+        if y > cropTop && y < 1.0 { return true }
+    }
+    return false
+}
+
+func bodyCrop(_ entry: BodyCrop) throws -> BodyCropResult {
+    let failed = BodyCropResult(ok: false, fullBody: nil, bodyFrac: 0)
+    guard let image = uprightImage(entry.source), image.width >= 48, image.height >= 64 else { return failed }
     let detected = try faces(in: image)
+    let largestFace = detected.max(by: { $0.width * $0.height < $1.width * $1.height })
+    let pose = primaryPose(bodyPoses(in: image), face: largestFace)
     let startY: Double
     if detected.isEmpty {
         startY = 0
     } else {
-        let maxBottom = detected.map { Double($0.maxY) }.max() ?? 0.22
-        let maxH = detected.map { Double($0.height) }.max() ?? 0.12
-        startY = min(0.62, max(0.12, maxBottom + maxH * 0.28))
+        let maxBottom = detected.map { Double($0.maxY) }.max() ?? 0
+        let maxH = detected.map { Double($0.height) }.max() ?? 0
+        // Leave enough margin below tilted chins/jaws; when the person's neck landmark is confidently below that,
+        // start at the suprasternal notch so no chin tip ever peeks into the headless build crop.
+        var topFrac = min(0.62, max(0.12, maxBottom + maxH * 0.42))
+        if case .matched(let person) = pose,
+           let neck = try? person.recognizedPoint(.neck),
+           neck.confidence >= landmarkConfidence {
+            let neckY = 1 - Double(neck.location.y)
+            if neckY > topFrac && neckY <= min(0.62, maxBottom + maxH * 0.95) {
+                topFrac = neckY
+            }
+        }
+        startY = topFrac
     }
     let w = image.width, h = image.height
     for shift in [0.0, 0.06, 0.12] {
@@ -151,9 +259,26 @@ func bodyCrop(_ entry: BodyCrop) throws -> Bool {
         guard cropH >= 64 else { continue }
         let rect = CGRect(x: 0, y: top, width: w, height: cropH)
         guard let piece = image.cropping(to: rect), try faces(in: piece).isEmpty else { continue }
-        return saveImage(downscale(piece, maxEdge: 1536), to: entry.destination)
+        guard saveImage(downscale(piece, maxEdge: 1536), to: entry.destination) else { return failed }
+        // The primary person's knees or ankles inside the crop decide; without any pose, the crop's height against a
+        // detected face (a full-length photo is about 7–8 heads tall) stands in; with neither, it stays unknown.
+        let cropTop = Double(top) / Double(h)
+        let fullBody: Bool?
+        switch pose {
+        case .matched(let person):
+            fullBody = lowerBodyInside(person, cropTop: cropTop)
+        case .ambiguous:
+            fullBody = nil
+        case .none:
+            if let face = largestFace, face.height > 0 {
+                fullBody = Double(cropH) / (Double(face.height) * Double(h)) >= 5.2
+            } else {
+                fullBody = nil
+            }
+        }
+        return BodyCropResult(ok: true, fullBody: fullBody, bodyFrac: Double(cropH) / Double(h))
     }
-    return false
+    return failed
 }
 
 let command = CommandLine.arguments[1]
@@ -183,8 +308,8 @@ if command == "crop" {
 } else if command == "sheet" {
     try makeSheet(JSONDecoder().decode(Sheet.self, from: data))
 } else if command == "bodycrop" {
-    let ok = try bodyCrop(JSONDecoder().decode(BodyCrop.self, from: data))
-    print(ok ? "{\"ok\":true}" : "{\"ok\":false}")
+    let result = try bodyCrop(JSONDecoder().decode(BodyCrop.self, from: data))
+    print(String(decoding: try JSONEncoder().encode(result), as: UTF8.self))
 } else {
     throw CocoaError(.featureUnsupported)
 }

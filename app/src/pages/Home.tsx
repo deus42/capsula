@@ -8,6 +8,7 @@ import { STYLE_CATALOGUE, stylePieces, type CatalogueStyle } from '../style-cata
 import { LOOKS, currentLanguage, plural, t } from '../i18n.ts';
 import type { DB, Look } from '../api.ts';
 import { isCapsuleHidden, type CapsuleView } from '../rating.ts';
+import { starterPendingStage, starterTryonProgress } from '../starter-activation.ts';
 
 /** A tile's looks: a hidden capsule still shows its looks (never empty); the automatic ones keep their own order. */
 const tileLooks = (db: DB, c: CapsuleView) => (isCapsuleHidden(db, c) || isAutoCapsule(c.id) ? capsuleLooks(db, c.lookIds) : distinctLooks(db, capsuleLooks(db, c.lookIds)));
@@ -137,7 +138,18 @@ export function HomePage() {
 
   const fresh = openSuggestions(db).length;
   const next = purchaseRanking(db)[0];
-  const needsSetup = !db.onboarding?.completedAt && (!db.profile.identity || capsules.length === 0);
+  const needsSetup = !db.onboarding?.completedAt && !db.onboarding?.earlyExitedAt && (!db.profile.identity || capsules.length === 0);
+  // Opened early from the setup: what of the starter work still runs (identity, photos, try-ons or only the ratings),
+  // by the same rule as Step 4.
+  const stage = db.onboarding?.earlyExitedAt ? starterPendingStage(db) : null;
+  const starter = stage === 'tryons' ? starterTryonProgress(db) : null;
+  const status = stage === 'identity'
+    ? t('Готуємо опору зовнішності…')
+    : stage === 'photos'
+    ? t('Розпізнаємо речі та готуємо фото…')
+    : stage === 'tryons'
+      ? t('Готуємо стартові примірки: {ready} з {total}…', { ready: starter!.ready, total: starter!.total })
+      : stage === 'ratings' ? t('Завершуємо стартові оцінки…') : '';
   // Capsula is about capsules (owner, 20.11): the question and the composer in the centre, two small chips,
   // then the capsules as tiles, the best rated first, left to right — like app.fashn.ai.
   return (
@@ -153,6 +165,17 @@ export function HomePage() {
           </div>
         )}
       </section>
+      {/* A reserved slot of fixed height: the line comes and goes without moving the capsule tiles. */}
+      <div className="home-status" role="status" aria-live="polite" data-testid="home-status-slot">
+        {stage && (
+          <span className="home-status-line" data-testid="home-starter-status">
+            {starter
+              ? <span className="busy-bar det"><i style={{ width: `${(starter.total ? starter.ready / starter.total : 0) * 100}%` }} /></span>
+              : <span className="busy-bar" />}
+            <span>{status}</span>
+          </span>
+        )}
+      </div>
       <div className="home-caps">
         {capsules.map((c) => <CapsuleTile key={c.id} c={c} cover={covers.get(c.id)} />)}
         {catalogueStyles(db, capsules.length).map((s) => <StyleTile key={s.id} s={s} />)}

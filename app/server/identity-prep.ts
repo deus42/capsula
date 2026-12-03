@@ -22,25 +22,57 @@ const sha256 = (file: string) => createHash('sha256').update(fs.readFileSync(fil
 export const HEAD_BOUNDS_SCHEMA = {
   type: 'object',
   additionalProperties: false,
-  required: ['hasPerson', 'headBottom'],
+  required: ['hasPerson', 'headBottom', 'fullBody'],
   properties: {
     hasPerson: { type: 'boolean' },
     headBottom: { type: 'number' },
+    fullBody: { type: 'boolean' },
   },
 } as const;
 
 export const HEAD_BOUNDS_PROMPT = [
-  'Analyze the attached photo of a person. Return JSON only: {"hasPerson": boolean, "headBottom": number}.',
+  'Analyze the attached photo of a person. Return JSON only: {"hasPerson": boolean, "headBottom": number, "fullBody": boolean}.',
   'headBottom is the vertical fraction (0.0 = top edge, 1.0 = bottom edge) of the upright image right below the person\'s chin and neck, so cropping from headBottom to 1.0 keeps shoulders, torso, arms and legs while excluding ALL of the face, chin, ears and head.',
-  'If no face/head is visible (already headless), set headBottom to 0. If there is no person, set hasPerson to false and headBottom to 0. Analysis only.',
+  'fullBody is true only when the knees or lower legs are visible in the photo (a full-length photo); false for a waist-up or thigh-up framing.',
+  'If no face/head is visible (already headless), set headBottom to 0. If there is no person, set hasPerson to false, headBottom to 0 and fullBody to false. Analysis only.',
 ].join('\n');
 
-async function bodyCropSwift(dir: string, source: string, destination: string): Promise<boolean> {
+/** What the body crop learned about the photo: whether the lower legs are in frame (undefined: nothing can tell). */
+export interface BodyCropMeta { fullBody?: boolean }
+
+/** Our own identity-setup checks, written for the person (Ukrainian): shown as they are, unlike provider errors. */
+export class IdentityPrepError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'IdentityPrepError';
+  }
+}
+
+/** User-facing Ukrainian messages produced by our own identity validation and localization layer. */
+export const SAFE_IDENTITY_ERRORS = new Set([
+  'Не вдалося вирізати фігуру без обличчя — завантаж чітке фото в повний зріст без дзеркала',
+  'Фото занадто мале для опори статури',
+  'На фото статури не видно людину — завантаж фото в повний зріст',
+  'Немає перевірки обличчя для опори статури',
+  'Не вдалося вирізати фігуру без обличчя — завантаж чітке фото в повний зріст',
+  'Сервіс зображень тимчасово недоступний — спробуй ще раз за хвилину',
+  'Не вдалося підготувати опору — спробуй ще раз або вибери інше фото',
+]);
+
+/** Sanitizes persisted identity_prep error notes before client projection so legacy raw provider text never leaks. */
+export function publicIdentityError(note?: string): string {
+  if (note && SAFE_IDENTITY_ERRORS.has(note)) return note;
+  return 'Не вдалося підготувати опору — спробуй ще раз або вибери інше фото';
+}
+
+async function bodyCropSwift(dir: string, source: string, destination: string): Promise<{ ok: boolean; fullBody?: boolean }> {
   const input = path.join(dir, `bodycrop-${Date.now().toString(36)}.json`);
   fs.writeFileSync(input, JSON.stringify({ source, destination }), { mode: 0o600 });
   try {
     const { stdout } = await exec('/usr/bin/swift', [imageTool, 'bodycrop', input], { timeout: 90_000 });
-    return Boolean(stdout.trim() && (JSON.parse(stdout) as { ok?: boolean }).ok);
+    if (!stdout.trim()) return { ok: false };
+    const out = JSON.parse(stdout) as { ok?: boolean; fullBody?: unknown };
+    return { ok: Boolean(out.ok), ...(typeof out.fullBody === 'boolean' ? { fullBody: out.fullBody } : {}) };
   } finally {
     fs.rmSync(input, { force: true });
   }
@@ -54,18 +86,18 @@ export async function prepareBodyCrop(opts: {
   sourceAbs: string;
   destAbs: string;
   jobDir: string;
-  locateHead?: (previewFile: string) => Promise<{ hasPerson?: boolean; headBottom?: number } | null>;
+  locateHead?: (previewFile: string) => Promise<{ hasPerson?: boolean; headBottom?: number; fullBody?: boolean } | null>;
   faceCheck?: FaceCheck;
   preferSharp?: boolean;
-}): Promise<void> {
+}): Promise<BodyCropMeta> {
   const { sourceAbs, destAbs, jobDir, locateHead, faceCheck, preferSharp } = opts;
   fs.mkdirSync(path.dirname(destAbs), { recursive: true, mode: 0o700 });
 
   if (hasSwift && !preferSharp && process.env.CAPSULA_NO_SWIFT !== '1') {
-    const ok = await bodyCropSwift(jobDir, sourceAbs, destAbs);
-    if (ok && fs.existsSync(destAbs)) return;
+    const out = await bodyCropSwift(jobDir, sourceAbs, destAbs);
+    if (out.ok && fs.existsSync(destAbs)) return { fullBody: out.fullBody };
     fs.rmSync(destAbs, { force: true });
-    throw new Error('Не вдалося вирізати фігуру без обличчя — завантаж чітке фото в повний зріст без дзеркала');
+    throw new IdentityPrepError('Не вдалося вирізати фігуру без обличчя — завантаж чітке фото в повний зріст без дзеркала');
   }
 
   const { data, info } = await sharp(sourceAbs).rotate().toBuffer({ resolveWithObject: true });
@@ -73,7 +105,7 @@ export async function prepareBodyCrop(opts: {
   const extractAt = async (topFrac: number) => {
     const top = Math.max(0, Math.min(info.height - 64, Math.round(topFrac * info.height)));
     const height = info.height - top;
-    if (height < 64 || info.width < 48) throw new Error('Фото занадто мале для опори статури');
+    if (height < 64 || info.width < 48) throw new IdentityPrepError('Фото занадто мале для опори статури');
     await sharp(data)
       .extract({ left: 0, top, width: info.width, height })
       .resize({ width: 1536, height: 1536, fit: 'inside', withoutEnlargement: true })
@@ -82,25 +114,31 @@ export async function prepareBodyCrop(opts: {
   };
 
   let startY = 0.22;
+  let fullBody: boolean | undefined;
   // Non-macOS path (Linux container): locate chin/neck on upright preview, crop, and require faceCheck === [false].
   if (locateHead) {
     const preview = path.join(jobDir, 'body-preview.jpg');
     await sharp(data).resize({ width: 1280, height: 1280, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 85 }).toFile(preview);
     const ans = await locateHead(preview);
     fs.rmSync(preview, { force: true });
-    if (ans && ans.hasPerson === false) throw new Error('На фото статури не видно людину — завантаж фото в повний зріст');
-    const hb = Number(ans?.headBottom);
-    if (Number.isFinite(hb) && hb >= 0 && hb <= 0.65) startY = hb === 0 ? 0 : Math.min(0.65, hb + 0.03);
+    // Only a clear answer crops: a person found, with an in-range head bottom (0..0.65). A missing, null, non-finite
+    // or out-of-range answer never crops a blank or unreadable photo by guess.
+    if (ans?.hasPerson !== true || typeof ans.headBottom !== 'number' || !Number.isFinite(ans.headBottom) || ans.headBottom < 0 || ans.headBottom > 0.65) {
+      throw new IdentityPrepError('На фото статури не видно людину — завантаж фото в повний зріст');
+    }
+    if (typeof ans.fullBody === 'boolean') fullBody = ans.fullBody;
+    const hb = ans.headBottom;
+    startY = hb === 0 ? 0 : Math.min(0.65, hb + 0.05);
   }
-  if (!faceCheck) throw new Error('Немає перевірки обличчя для опори статури');
+  if (!faceCheck) throw new IdentityPrepError('Немає перевірки обличчя для опори статури');
   for (const shift of [0, 0.08, 0.16]) {
     const y = Math.min(0.68, startY + shift);
     await extractAt(y);
     const faces = await faceCheck([destAbs]).catch(() => [true]);
-    if (faces.length === 1 && faces[0] === false) return;
+    if (faces.length === 1 && faces[0] === false) return { fullBody };
   }
   fs.rmSync(destAbs, { force: true });
-  throw new Error('Не вдалося вирізати фігуру без обличчя — завантаж чітке фото в повний зріст');
+  throw new IdentityPrepError('Не вдалося вирізати фігуру без обличчя — завантаж чітке фото в повний зріст');
 }
 
 const REPLY_RULES = [
@@ -185,7 +223,7 @@ export function queueIdentityPrep(
 export function applyIdentityDraft(
   db: DB,
   job: Job,
-  files: { faceRel: string; bodyRel: string; projectRoot: string; dataDir: string; notes?: string },
+  files: { faceRel: string; bodyRel: string; projectRoot: string; dataDir: string; notes?: string; bodyFullLength?: boolean },
 ): IdentityDraft {
   const inp = job.identityInput!;
   const facePhoto = assertOwnedOriginal(db, inp.facePhotoId, 'Фото обличчя');
@@ -201,7 +239,9 @@ export function applyIdentityDraft(
     face: hashed(files.faceRel),
     noGlasses: inp.noGlasses,
     ...(inp.hairstyle ? { hairstyle: inp.hairstyle } : {}),
+    // The model's own note stays in the data for the logs; the review screen never shows it.
     ...(files.notes ? { notes: files.notes } : {}),
+    ...(typeof files.bodyFullLength === 'boolean' ? { bodyFullLength: files.bodyFullLength } : {}),
     createdAt: now(),
   };
   db.onboarding ??= {};

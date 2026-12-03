@@ -564,7 +564,13 @@ test('e2e-agent --mode mock --seed 42: Phase 1, the 402 paywall and Phase 2 pass
   assert.match(md, /### Phase 2 — pass[^\n]*judged [1-9][\s\S]*?\| tryon \|/, 'Phase 2 judges a try-on');
   assert.match(md, /### Phase 3 — New looks — pass[\s\S]*?\| suggestion \|/, 'Phase 3 judges the rendered «Нові» cover');
   assert.match(md, /«Додати» carried the rendered proposal cover into the new look without re-rendering \| pass/);
-  assert.match(md, /Zero horizontal overflow across all primary routes at 1440px, 390px and 320px «Нові» \| pass/);
+  assert.match(md, /Zero horizontal overflow across all swept routes at 1440px, 390px and 320px \| pass/);
+  assert.match(md, /Every control on every swept route has a clipped, unobstructed ≥44 px hit box it owns \(elementFromPoint\) at 390px and 320px \| pass/);
+  assert.match(md, /All primary routes, the setup and a look and item page load every visible image cleanly/);
+  // MEDIUM 5 / LOW 1: the real early exit with the starter rating held open, and no worker note on Step 1.
+  assert.match(md, /Early exit: «Відкрити гардероб» with the starter rating held open → Home background line → 402 on a new upload → release → completedAt stamped, ledger closed, 0px shift \| pass/);
+  assert.match(md, /The Step 1 «Це я\?» review shows no raw English worker note \| pass/);
+  assert.match(md, /The Step 1 «Це я\?» review shows no raw English worker note \| pass/);
   assert.match(md, /0 px layout shift between the main slide and its variants at 1440×900 and 390×844 \| pass/);
   assert.match(md, /test account \S+ \(deleted\)/, 'cleanup removed exactly the run\'s test account');
   assert.match(html, /<img src="data:image\/png;base64,/, 'screenshots are inlined');
@@ -614,4 +620,93 @@ test('release-gate: parses options, picks diverse men/women/mixed personas and c
     { id: 'a', label: 'a', status: 'fail', ms: 1, details: [] },
     { id: 'b', label: 'b', status: 'blocked_quota', ms: 1, details: [] },
   ]), { status: 'FAIL', exitCode: 1 });
+});
+
+test('2.12 E2E: the Step 1 check catches raw English worker notes, not the Ukrainian hint; the sweep covers every route, the setup and detail pages at 320px', async () => {
+  const { DEBUG_NOTE_PATTERNS } = await import('../../scripts/e2e/flow.ts');
+  const { sweepRoutes, SWEEP_ROUTES } = await import('../../scripts/e2e/assertions.ts');
+  const { MOCK_PORTRAIT_NOTE } = await import('../../scripts/e2e/mock-openai.ts');
+  const leaks = (text: string) => DEBUG_NOTE_PATTERNS.some((re) => re.test(text));
+  for (const note of ['Exact facial fidelity preserved; minor lighting change.', 'Hair appears slightly darker than the original.', 'No visible deviations.', MOCK_PORTRAIT_NOTE]) assert.ok(leaks(note), note);
+  for (const shown of ['Твоє фото Базовий портрет Статура (без обличчя) Це я? Так, зберегти опору', 'На фото не видно ніг у повний зріст — для точніших пропорцій краще фото від голови до взуття.']) assert.ok(!leaks(shown), shown);
+  const flow = fs.readFileSync(path.join(ROOT, 'scripts', 'e2e', 'flow.ts'), 'utf8');
+  assert.match(flow, /pass\('step1-no-debug-note'/);
+  assert.match(flow, /fetch\('\/api\/state'\)/, 'the Step 1 check reads the browser\'s own state too');
+  assert.match(flow, /the mock portrait note never reached the saved draft/, 'a vacuous check (no injected note) fails');
+  // MEDIUM 5: the real early exit with the starter rating held open.
+  assert.match(flow, /const held = cfg\.hold\?\.\('advise'\);/);
+  assert.match(flow, /pass\('early-exit'/);
+  assert.match(flow, /held\.release\(\);/);
+  // Every swept route: the primary ones, the setup, and one look and one item page.
+  assert.deepEqual(sweepRoutes({ lookId: 'L-1', itemId: 'W-1' }), [...SWEEP_ROUTES, '/setup', '/looks/L-1', '/wardrobe/W-1']);
+  assert.deepEqual(sweepRoutes(), [...SWEEP_ROUTES, '/setup']);
+  const sweep = fs.readFileSync(path.join(ROOT, 'scripts', 'e2e', 'assertions.ts'), 'utf8');
+  assert.match(sweep, /\{ name: 'narrow', width: 320, height: 568, routes \}/);
+  assert.match(sweep, /check\('routes-touch'/);
+  assert.match(flow, /verifyAllRoutesUi\(page, cfg\.baseUrl, \{ lookId: sweepLook, itemId: sweepItem \}\)/);
+  const css = fs.readFileSync(path.join(ROOT, 'app', 'src', 'styles.css'), 'utf8');
+  assert.match(css, /\.composer-send::after \{ content: ''; position: absolute; inset: -6px;/, 'the small round send button keeps its look and gets a 44 px hit area');
+  assert.match(css, /\.filters button \{ min-height: 44px; \}/);
+});
+
+test('2.12 E2E mock: a held request waits until released (the early-exit scenario holds the starter rating open)', async () => {
+  const { createMockEngine } = await import('../../scripts/e2e/mock-openai.ts');
+  const engine = createMockEngine({ readDb: () => null });
+  await engine.gate('advise');
+  const held = engine.hold('advise');
+  assert.equal(held.arrived(), false);
+  let passed = false;
+  const waiting = engine.gate('advise').then(() => { passed = true; });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(held.arrived(), true, 'the held request reached the mock');
+  assert.equal(passed, false, 'and waits');
+  await engine.gate('intake');
+  held.release();
+  await waiting;
+  assert.equal(passed, true);
+  await engine.gate('advise');
+});
+
+test('2.12 E2E touch probe in Chromium: clipped hit boxes, stolen centres and overlapping controls fail; real 44 px boxes pass', async (t) => {
+  const { touchTargetProblems } = await import('../../scripts/e2e/assertions.ts');
+  let launched: Awaited<ReturnType<typeof launchBrowser>>;
+  try {
+    launched = await launchBrowser();
+  } catch (e) {
+    t.skip(`no Chromium: ${(e as Error).message.split('\n')[0]}`);
+    return;
+  }
+  const { browser } = launched;
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  const probe = async (html: string) => {
+    await page.setContent(`<!doctype html><style>body{margin:16px;font:14px sans-serif} button{font:inherit}</style>${html}`);
+    return page.evaluate(touchTargetProblems);
+  };
+  // The old upload-stage remove: a 26 px button whose ::after reaches outside a tile that clips it.
+  const oldRemove = await probe(`<figure style="position:relative;margin:0;width:120px;height:160px;overflow:hidden"><button aria-label="Прибрати" style="position:absolute;top:6px;right:6px;width:26px;height:26px;border:0;padding:0"></button></figure><style>figure button::after{content:'';position:absolute;inset:-9px}</style>`);
+  assert.equal(oldRemove.length, 1, oldRemove.join('; '));
+  assert.match(oldRemove[0], /«Прибрати» \d+×41 \(clipped by figure\)/, 'the old 44 px area is cut to 41 px by the tile');
+  // The new one: a 44 px box inside the corner.
+  assert.deepEqual(await probe(`<figure style="position:relative;margin:0;width:120px;height:160px;overflow:hidden"><button aria-label="Прибрати" style="position:absolute;top:0;right:0;width:44px;height:44px;border:0"></button></figure>`), []);
+  // The old «База» star: its widened area lies over the piece toggle under it.
+  const oldAnchor = await probe(`<div style="position:relative;width:110px"><button style="display:block;width:110px;height:110px">piece</button><button class="a" aria-label="База" style="position:absolute;top:4px;right:4px;width:24px;height:24px;border:0;padding:0"></button></div><style>.a::after{content:'';position:absolute;inset:-10px}</style>`);
+  assert.ok(oldAnchor.some((p) => /overlaps .*«База»|«База».* overlaps/.test(p)), oldAnchor.join('; '));
+  // An overlay that takes the centre of a control.
+  const covered = await probe(`<button style="width:200px;height:48px">Далі</button><div style="position:absolute;left:0;top:0;width:300px;height:100px"></div>`);
+  assert.ok(covered.some((p) => /«Далі».*its centre is taken by div/.test(p)), covered.join('; '));
+  // The new «База» beside the name and a plain 44 px row pass.
+  assert.deepEqual(await probe(`<div style="display:grid;grid-template-columns:66px 44px;width:110px"><button style="grid-column:1/-1;height:110px">piece</button><span>Tee</span><button aria-label="База" style="width:44px;height:44px;border:0"></button></div>`), []);
+  // Pass 2 (M5): a 32 px button whose 44 px ::after takes no taps (pointer-events: none) has a 32 px hit box: it fails.
+  const inert = await probe(`<button class="i" aria-label="Зірка" style="position:relative;width:32px;height:32px;border:0;padding:0"></button><style>.i::after{content:'';position:absolute;inset:-6px;pointer-events:none}</style>`);
+  assert.equal(inert.length, 1, inert.join('; '));
+  assert.match(inert[0], /«Зірка» 32×32/);
+  // The same widening that does take taps passes (the claimed 44 px region is owned at its centre and edges).
+  assert.deepEqual(await probe(`<button class="i" aria-label="Зірка" style="position:relative;width:32px;height:32px;border:0;padding:0;margin:8px"></button><style>.i::after{content:'';position:absolute;inset:-6px}</style>`), []);
+  // A claimed 44 px region whose edge a neighbour's overlay covers fails at that edge, though its centre is free.
+  const edge = await probe(`<div style="position:relative;margin-top:30px"><button aria-label="Ок" style="width:44px;height:44px;border:0"></button><div style="position:absolute;left:0;top:0;width:44px;height:6px"></div></div>`);
+  assert.ok(edge.some((p) => /«Ок».*its top edge is taken by div/.test(p)), edge.join('; '));
+  // A control that takes no taps at all is named.
+  const off = await probe(`<button aria-label="Ні" style="width:44px;height:44px;pointer-events:none"></button>`);
+  assert.ok(off.some((p) => /«Ні».*pointer-events: none/.test(p)), off.join('; '));
 });

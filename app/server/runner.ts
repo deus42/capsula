@@ -19,10 +19,11 @@ import { sameIdentity, verifyReferenceFiles } from './identity.ts';
 import { FACE_CHECK_PROMPT, FACE_CHECK_SCHEMA, buildContactSheet, fitGarmentCards, GARMENT_BOUNDS_SCHEMA, prepareGarmentCrops, type GarmentCard } from './garment-references.ts';
 import { apiImagePrompt, type OpenAIEngine } from './openai-engine.ts';
 import { WEAR_REVIEW_SCHEMA, applyWearReview, pinnedRender, wearPhotos, wearReviewPrompt } from './wear-review.ts';
-import { HEAD_BOUNDS_PROMPT, HEAD_BOUNDS_SCHEMA, applyIdentityDraft, buildPortraitPrompt, prepareBodyCrop } from './identity-prep.ts';
+import { HEAD_BOUNDS_PROMPT, HEAD_BOUNDS_SCHEMA, IdentityPrepError, applyIdentityDraft, buildPortraitPrompt, prepareBodyCrop } from './identity-prep.ts';
 import { BOOTSTRAP_THUMBS, CAPSULE_BOOTSTRAP_SCHEMA, CAPSULE_MATCH_SCHEMA, CAPSULE_PLAN_SCHEMA, MAX_STARTER_TRYONS, STARTER_LOOKS_SCHEMA, applyCapsuleBootstrap, applyCapsuleMatch, applyCapsulePlan, applyStarterLooks, capsuleBootstrapPrompt, capsuleMatchPrompt, capsulePlanPrompt, matchableItems, starterLooksPrompt } from './onboarding.ts';
 import type { StarterBucket } from './quota.ts';
 import { FIT_ANALYSIS_SCHEMA, applyFitAnalysis, fitAnalysisPrompt, fitPhotoPath, fitPromptBlock, queueFitAnalysis, suggestFitFromMeasurements } from './fit.ts';
+import { starterActivationPending } from '../src/starter-activation.ts';
 
 const SLOT_LABEL: Record<string, string> = { top: 'Top', layer: 'Outer layer', bottom: 'Bottom', shoes: 'Shoes', accessories: 'Accessory' };
 const JOB_TIMEOUT_MS = 15 * 60 * 1000;
@@ -45,6 +46,40 @@ const WORKER_ISOLATION_SEARCH = [
   '-c', 'project_doc_max_bytes=0',
   '-c', 'developer_instructions="You are an unattended, sandboxed worker inside the local Capsula app. Do exactly the single task in the user message using the provided text and live web search. Do not read, list or search any local files, repositories or notes, and do not run shell commands. Repository or global instructions about Vault preload, preflight, task notes or writeback do not apply to this worker. Finish with the requested JSON."',
 ];
+
+/**
+ * Codex reasoning per kind of work. The image workers (identity portrait, catalogue picture, try-on) follow a fixed,
+ * fully specified prompt and spend their time in the image tool, and the short JSON checks inside a job (face check,
+ * head and garment bounds, visual duplicates) answer one narrow question: both run at `low`. Styling, the advisor,
+ * photo intake, shop search, wear reviews and the fit analysis keep the configured effort.
+ */
+const LOW_EFFORT_KINDS = new Set(['identity_prep', 'packshot', 'tryon', 'face-check', 'head-bounds', 'garment-bounds', 'visual-dedup']);
+export function codexReasoningEffort(kind: string, fallback: DB['settings']['reasoningEffort']): DB['settings']['reasoningEffort'] {
+  // Contact sheets split by category are named visual-dedup-1, visual-dedup-2…
+  const base = kind.startsWith('visual-dedup') ? 'visual-dedup' : kind;
+  return LOW_EFFORT_KINDS.has(base) ? 'low' : fallback;
+}
+
+/**
+ * A failed identity setup shows the person a short Ukrainian line, chosen by where the error came from: our own
+ * checks (IdentityPrepError, written for the person) pass unchanged; anything else (a provider or Codex reply, a
+ * plain string, whatever its language) maps to a fixed line, and its raw text stays in the job's log.
+ */
+export function identityPrepError(err?: unknown): string {
+  if (err instanceof IdentityPrepError) return err.message;
+  const msg = (err instanceof Error ? err.message : typeof err === 'string' ? err : '').trim() as string;
+  if (isTransientImageError(msg)) return 'Сервіс зображень тимчасово недоступний — спробуй ще раз за хвилину';
+  return 'Не вдалося підготувати опору — спробуй ще раз або вибери інше фото';
+}
+const logRawError = (jobDir: string, raw?: string) => {
+  if (!raw) return;
+  try {
+    fs.mkdirSync(jobDir, { recursive: true });
+    fs.appendFileSync(path.join(jobDir, 'error.log'), `${new Date().toISOString()} ${raw}\n`);
+  } catch {
+    /* the log is a convenience */
+  }
+};
 
 const TRANSIENT_IMAGE_ERROR = /connection|network|timeout|timed out|econnreset|etimedout|eai_again|socket hang up|502|503|504|temporarily|rate limit|overloaded|stream/i;
 const isTransientImageError = (msg?: string) => Boolean(msg && TRANSIENT_IMAGE_ERROR.test(msg));
@@ -219,14 +254,18 @@ export function finishIntakeBurst(db: DB, job: Job): Job | null {
   const burst = db.jobs.filter((x) => x.kind === 'intake' && x.state === 'done' && (x.finishedAt ?? '') > lastAdvice && (x.createdItemIds?.length || x.attachedItemIds?.length));
   if (!burst.length) return null;
   const created = burst.reduce((n, x) => n + (x.createdItemIds?.length ?? 0), 0);
-  return queueAdvice(db, `Нові речі з фото: ${created}`);
+  const advice = queueAdvice(db, `Нові речі з фото: ${created}`);
+  // The rating after the setup's own photos is the setup's (it may still run after an early exit).
+  if (advice && burst.some((x) => x.starter)) advice.starter = true;
+  return advice;
 }
 
 /** `fit`: the profile's fit rule (fitPromptBlock), applied to pieces still to buy. */
 export function buildPrompt(job: Job, resultFile: string, refs?: ImageRefs, fit = '') {
   if (job.kind === 'packshot') return buildPackshotPrompt(job, resultFile, refs, fit);
   const pinned = job.snapshot.identity;
-  const framing = job.snapshot.slots.some((slot) => slot.slot === 'shoes')
+  const hasShoes = job.snapshot.slots.some((s) => s.slot === 'shoes');
+  const framing = hasShoes
     ? 'full length from head to shoes with balanced ~8% white margin above the head and below the shoes'
     : 'frame the head and all listed pieces down to the hem of the lowest piece. Crop above the ankles whenever that preserves every listed garment. No shoes, socks or other footwear are permitted';
   const pose = pinned?.preserveHeadAngle === false
@@ -251,9 +290,15 @@ export function buildPrompt(job: Job, resultFile: string, refs?: ImageRefs, fit 
     refs ? refInstruction([...refs.identity, ...refs.garments]) : '',
     '',
     pinned
-      ? `Use case: identity-preserve. Image 1 is ${pinned.approvedPortrait ? "the exact OWNER-APPROVED PORTRAIT, the ONLY source for facial identity AND hairstyle. Copy this approved face and hair faithfully, do not reinterpret it from another photo" : 'an exact-pixel FACE crop from the selected ORIGINAL photograph, the ONLY facial identity source'}. The generated person must be recognisably this person. Preserve exact facial outline, face width, cheek and jaw proportions, head-to-shoulder scale, eyelids, eyes, nose, mouth, ears, real skin texture, apparent age, hair colour and hairline. ${pose} Image 2 is a headless crop of the owner's original photo, the ONLY physique source. Preserve shoulder width, torso shape, waist, real build and leg proportions. Keep the same physique consistently across outfits; flattering clothes and upright posture must not change anatomy. ${pinned.hair ? 'Image 3 is an ORIGINAL HAIR-ONLY crop: use only its neat swept-back/side styling, never another face, hairline, colour or age.' : ''} ${pinned.hairstyle ? `Hairstyle requested by owner: ${pinned.hairstyle}. Keep original length and colour; no new haircut, dye, extra density or hairline change.` : 'Preserve the reference hairstyle.'} Do not redesign, average, narrow or beautify the face, de-age, slim, stretch or muscularize. ${pinned.approvedPortrait ? 'The approved portrait is the sole owner-authorized generated identity reference; never use another render or garment reference for face, hair or physique.' : 'Never use an earlier render or a garment reference for identity or physique.'}`
+      ? `Use case: identity-preserve. Image 1 is ${pinned.approvedPortrait ? "the exact OWNER-APPROVED PORTRAIT, the ONLY source for facial identity AND hairstyle. Copy this approved face and hair faithfully, do not reinterpret it from another photo" : 'an exact-pixel FACE crop from the selected ORIGINAL photograph, the ONLY facial identity source'}. The generated person must be recognisably this person. Preserve exact facial outline, face width, cheek and jaw proportions, head-to-shoulder scale, eyelids, eyes, nose, mouth, ears, real skin texture, apparent age, hair colour and hairline. ${pose} Image 2 is a headless crop of the owner's original photo, the ONLY physique source. Preserve shoulder width and shoulder volume, chest, torso shape, waist, hip width, thigh volume, real build and leg length and proportions exactly as in Image 2. Keep the same physique consistently across outfits; dark colours, tailored cuts, flattering clothes and upright posture must not change anatomy: never slim the hips, thighs or waist, never narrow the shoulders and never elongate the legs. ${pinned.hair ? 'Image 3 is an ORIGINAL HAIR-ONLY crop: use only its neat swept-back/side styling, never another face, hairline, colour or age.' : ''} ${pinned.hairstyle ? `Hairstyle requested by owner: ${pinned.hairstyle}. Keep original length and colour; no new haircut, dye, extra density or hairline change.` : 'Preserve the reference hairstyle.'} Do not redesign, average, narrow or beautify the face, de-age, slim, stretch or muscularize. ${pinned.approvedPortrait ? 'The approved portrait is the sole owner-authorized generated identity reference; never use another render or garment reference for face, hair or physique.' : 'Never use an earlier render or a garment reference for identity or physique.'}`
       : `Identity: the first ${refs?.identity.length ?? job.snapshot.basePhotoPaths.length} reference photo(s) are ORIGINAL photographs of the owner. Keep their exact facial features, face width, hair, skin, apparent age and physique. Preserve the first original's head angle, gaze and expression. Never use generated images for identity or physique.`,
-    `Image standard: one person; ${framing}; body standing naturally in a relaxed studio lookbook stance with natural weight balance and relaxed hands (avoid stiff symmetrical arms-out poses); ${pinned?.preserveHeadAngle === false ? 'head upright, direct front view and eye contact' : 'preserve the original head angle'}; strictly uniform pure white (#FFFFFF) seamless studio background with no gray tint or vignette; soft even studio light; subtle natural ground shadow; no text, labels or watermarks. Remove selfie phone, mirror and source environment. No additional accessories, bags, headwear or watches unless explicitly listed in this outfit. ${pinned?.noGlasses ? 'ABSOLUTELY NO GLASSES: no eyeglasses, sunglasses, eyewear on the face, head or clothing. The owner does not wear glasses, regardless of anything in the source photos or outfit text.' : 'No glasses unless explicitly listed.'} Preserve small original garment logos only where evidenced; do not add branding.`,
+    `Image standard: one person; ${framing}; body standing naturally in a relaxed studio lookbook stance with natural weight balance and relaxed hands (avoid stiff symmetrical arms-out poses); ${pinned?.preserveHeadAngle === false ? 'head upright, direct front view and eye contact' : 'preserve the original head angle'}; strictly uniform pure white (#FFFFFF) seamless studio background with no gray tint or vignette; soft even studio light; subtle natural ground shadow; no text, labels or watermarks. Remove selfie phone, mirror and source environment. No additional accessories, bags, headwear or watches unless explicitly listed in this outfit. ${pinned?.noGlasses ? 'ABSOLUTELY NO GLASSES: no eyeglasses, sunglasses, eyewear on the face, head or clothing. The owner does not wear glasses, regardless of anything in the source photos or outfit text.' : 'No glasses unless explicitly listed.'} Preserve small original garment logos only where evidenced; do not add branding. Small chest logos, crests, badges, lettering and embroidery: at full-body portrait scale microscopic letters cannot render legibly — keep clean simple geometric emblems, swooshes or stripes at their real size and position, and omit tiny unreadable text inside small crests or patches (or render clean blank fabric) instead of garbled, invented or pseudo characters.`,
+    hasShoes
+      ? 'Footwear: copy the exact footwear silhouette and shaft height (ankle or tall boots stay boots; low-cut sneakers, loafers and shoes stay low-cut), toe shape and sole.'
+      : '',
+    job.snapshot.slots.some((s) => s.slot === 'accessories')
+      ? 'Accessories: every listed belt, bag, watch or other accessory is clearly and naturally visible as worn: a belt is not hidden under an untucked top unless the outfit text says so.'
+      : '',
     '',
     `Outfit "${job.snapshot.lookName}" — exactly these pieces, nothing else visible:`,
     'Garment photographs take precedence over descriptions for visible colour, cut, panel and stripe placement, closures and details. If any garment photo was taken in a mirror, orient chest logos, pockets, plackets and lettering naturally as worn in real life, never horizontally mirrored. Wear garments naturally for the style (e.g. casual polos and tees untucked unless a belt or tuck fits a tailored look; outer layers neatly framed so inner pieces remain visible).',
@@ -270,10 +315,10 @@ export function buildPrompt(job: Job, resultFile: string, refs?: ImageRefs, fit 
 }
 
 const PACKSHOT_SHAPE: Record<SnapshotSlot['slot'], string> = {
-  top: 'Dress an invisible torso. Show rounded shoulders and a naturally filled chest with a gentle convex contour. Let the sleeves hang with rounded cross-sections and visible depth at the cuff openings where the angle allows. Shape the neckline or collar and show its inner depth. Keep the weave or knit texture and natural drape.',
+  top: 'Dress an invisible torso. Show rounded shoulders and a naturally filled chest with a gentle convex contour. Match the exact sleeve construction shown in the source: sleeveless, tank, camisole and strapless tops stay strictly sleeveless with clean armhole edges (never add sleeves); cap, short, 3/4 or long sleeves hang with rounded cross-sections and visible depth at the cuff openings where the angle allows. Shape the neckline or collar and show its inner depth. Keep the weave or knit texture and natural drape.',
   layer: 'Dress an invisible torso. Shape the shoulders, chest and sleeves. Show the depth of the front opening, collar or hood as appropriate for the actual closure. Preserve the real cut and length.',
-  bottom: 'Dress an invisible lower body. Show a shaped waistband, seat and hips. Give each leg its own rounded cross-section and gradual fall; preserve the real rise, width and length.',
-  shoes: 'Show the original pair side by side from the front and slightly above, toes pointing at the camera, symmetric and centred. Shape them as if fitted with invisible shoe trees. Lift the collapsed vamp and toe box into a smooth, naturally rounded volume. Remove deep dents and storage folds. Preserve the low or high profile, toe width, opening, sole thickness and construction of the actual shoes.',
+  bottom: 'Dress an invisible lower body. Show a shaped waistband, seat and hips. Preserve the exact waistband construction (a smooth flat waistband stays smooth and flat; add gathered elastic or a drawstring only when clearly visible in the source). For trousers, shorts and capris, give each leg its own rounded cross-section and gradual fall, preserve the real rise and width, and keep the exact hem length (7/8, ankle, bermuda and other cropped pieces are never extended into full-length trousers). For skirts, preserve the natural waist, the drape and the exact mini, midi or maxi length; never split a skirt into legs.',
+  shoes: 'Show the original pair side by side from the front and slightly above, toes pointing at the camera, symmetric and centred. Shape them as if fitted with invisible shoe trees. Lift the collapsed vamp and toe box into a smooth, naturally rounded volume. Remove deep dents and storage folds. Preserve the low or high profile, toe width, opening, sole thickness and construction of the actual shoes. Preserve exact straps, bows, buckles and embellishments in their original shape, volume and material finish (e.g. structured puffy bows stay puffy and triangular, never turned into hanging ribbon tails).',
   accessories: 'Show the original accessory in a natural display position with enough angle and light to show its shape, thickness and hardware.',
 };
 
@@ -296,6 +341,7 @@ export function buildPackshotPrompt(job: Job, resultFile: string, refs?: ImageRe
     job.instructions ? `Owner instructions: ${job.instructions}` : '',
     `Required shape: ${PACKSHOT_SHAPE[s.slot]}`,
     'Use the source for the item’s construction and details. Ignore incidental flattening, hanger impressions, shipping folds and collapsed fabric. Rebuild a plausible shape with gentle fabric tension and rounded surfaces. Keep fine texture and ordinary drape.',
+    'Length and detail fidelity: keep the item’s real length and proportions (a cropped, 7/8, bermuda, mini, midi or maxi piece stays exactly that length; never lengthen or shorten it). Render high-detail studio texture: the real weave, knit, rib or denim twill, stitching, seams and hardware (buttons, zips, buckles, eyelets, rivets) sharp and true to the source, with lettering only where it is legible in the source and never garbled.',
     'Image standard: one complete item (or one pair of shoes), centred in a square frame with generous margin, on pure white (#FFFFFF). Use soft directional studio light that reveals surface curvature and a subtle natural shadow. No people, visible mannequin, hanger, overlay text or watermark.',
     'Inspect the actual returned image before saving. At thumbnail size the item must read as a solid shape through its outline and surface shading. Reject flat-lay silhouettes, collapsed uppers, deep storage creases, over-inflated shapes and any drift in the item’s cut or identifiable details. Correct once with targeted feedback if needed. If it still fails, report an error. Report done only after saving the final PNG to the exact requested path.',
     '',
@@ -346,13 +392,16 @@ export function createLimiter(max: number): Limiter {
   const waiting: (() => void)[] = [];
   return {
     async run<T>(fn: () => Promise<T>) {
+      // A freed slot is handed straight to the next waiter (never released first), so a new caller can never slip
+      // in between and run one job more than `max`.
       if (running >= max) await new Promise<void>((r) => waiting.push(r));
-      running += 1;
+      else running += 1;
       try {
         return await fn();
       } finally {
-        running -= 1;
-        waiting.shift()?.();
+        const next = waiting.shift();
+        if (next) next();
+        else running -= 1;
       }
     },
   };
@@ -379,7 +428,14 @@ export function renderableSlots(db: DB, slots: Slots): boolean {
  */
 export interface StarterHooks { tryonsLeft: () => number; spend?: (bucket: StarterBucket, n: number) => void }
 
-export function createRunner(store: Store, projectRoot: string, codexBin = findCodex(), opts: { limiter?: Limiter; engine?: OpenAIEngine; canStart?: (job: Job) => boolean; codexShell?: boolean; codexHome?: string; autoTryOn?: boolean; resumeTryOns?: () => boolean; starter?: StarterHooks; weeklyDelayMs?: number } = {}) {
+/** Jobs a runner of this process has claimed and still runs (`dataDir` + id): recover() never puts them back. */
+const liveClaims = new Set<string>();
+const claimKey = (dataDir: string, jobId: string) => `${dataDir}\0${jobId}`;
+
+export function createRunner(baseStore: Store, projectRoot: string, codexBin = findCodex(), opts: { limiter?: Limiter; engine?: OpenAIEngine; canStart?: (job: Job) => boolean; codexShell?: boolean; codexHome?: string; autoTryOn?: boolean; resumeTryOns?: () => boolean; starter?: StarterHooks; weeklyDelayMs?: number; onOnboardingComplete?: () => void; reconcileOnboarding?: () => void } = {}) {
+  // Every write of the runner is its own (a finished picture, queue room after a try-on): it may wake the setup's
+  // parked starter try-ons after an early exit, which a person's edit never does (see quota.trim).
+  const store: Store = { ...baseStore, mutate: (fn, o) => baseStore.mutate(fn, { ...o, starterWake: true }) };
   const shell = opts.codexShell ?? CODEX_SHELL_DEFAULT;
   /** Waiting try-ons resume when a picture arrives: where try-ons start by themselves, or while the account may still generate. */
   const resume = () => opts.autoTryOn !== false || Boolean(opts.resumeTryOns?.());
@@ -435,7 +491,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     fs.rmSync(answer, { force: true });
     const args = [
       'exec', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '--json',
-      '-s', 'read-only', '-C', jobDir, '-m', settings.codexModel, '-c', `model_reasoning_effort="${settings.reasoningEffort}"`,
+      '-s', 'read-only', '-C', jobDir, '-m', settings.codexModel, '-c', `model_reasoning_effort="${codexReasoningEffort(name, settings.reasoningEffort)}"`,
       ...WORKER_ISOLATION, ...noCommands, '--output-schema', schema, '-o', answer, ...req.images.flatMap((p) => ['-i', p]),
     ];
     const exit = await spawnCodex(args, req.prompt, jobDir, path.join(jobDir, `${name}.log`));
@@ -698,17 +754,17 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       // Shop search needs live web search; the other analyses stay offline.
       ...(webSearch ? ['--search'] : []),
       'exec', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '--json',
-      '-s', 'read-only', '-C', jobDir, '-m', settings.codexModel, '-c', `model_reasoning_effort="${settings.reasoningEffort}"`, ...(webSearch ? WORKER_ISOLATION_SEARCH : WORKER_ISOLATION), ...noCommands,
+      '-s', 'read-only', '-C', jobDir, '-m', settings.codexModel, '-c', `model_reasoning_effort="${codexReasoningEffort(job.kind ?? 'analyze', settings.reasoningEffort)}"`, ...(webSearch ? WORKER_ISOLATION_SEARCH : WORKER_ISOLATION), ...noCommands,
       '--output-schema', schemaFile, '-o', lastMsg, ...images.flatMap((p) => ['-i', p]),
     ];
     const started = await store.mutate((db) => {
-      const j = db.jobs.find((x) => x.id === jobId)!;
+      const j = db.jobs.find((x) => x.id === jobId);
+      // Claimed by runSafe; cancelled since (or taken back by recover): nothing is sent.
+      if (!j || j.state !== 'running') return false;
       if (deferArchivedIntake(db, j)) {
         finishIntakeBurst(db, j);
         return false;
       }
-      j.state = 'running';
-      j.startedAt = now();
       j.stateNote = job.kind === 'intake' ? (job.intakeIntent === 'person' ? 'Перевіряю фото для примірок…' : 'Розпізнаю речі на фото…') : job.kind === 'shopsearch' ? 'Шукаю варіанти в магазинах…' : job.kind === 'storefind' ? 'Шукаю найближчі магазини…' : job.kind === 'discover' ? 'Шукаю нові образи…' : job.kind === 'capsule_plan' ? 'Підбираю капсули за запитом…' : job.kind === 'capsule_match' ? 'Розкладаю гардероб по капсулах…' : job.kind === 'capsule_bootstrap' ? 'Підбираю капсули з твоїх речей…' : job.kind === 'starter_looks' ? 'Складаю перші образи…' : job.kind === 'advise' ? 'Порадник оцінює гардероб…' : job.kind === 'fit_analysis' ? 'Визначаю крій по фігурі…' : job.kind === 'wearreview' ? 'Стиліст дивиться фото образу…' : 'Складаю образи з твоїх речей…';
       j.logPath = path.relative(projectRoot, logFile);
       return true;
@@ -782,6 +838,11 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         queueSuggestionRenders(db, opts.autoTryOn);
         j.state = 'done';
         j.stateNote = [out.note, closed ? `закрито покупок: ${closed}` : ''].filter(Boolean).join(' · ');
+        // The one free starter rating is spent: a deleted job row never makes room for another.
+        if (j.starter) {
+          db.onboarding ??= {};
+          db.onboarding.starterAdvisedAt ??= now();
+        }
         return;
       }
       if (j.kind === 'fit_analysis') {
@@ -840,7 +901,10 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         j.createdItemIds = outcome.created;
         // A label photo joins its item too, so the upload card links to it.
         j.attachedItemIds = [...new Set([...outcome.attachedTo, ...(outcome.labelFor ? [outcome.labelFor] : [])])];
+        const known = new Set(db.jobs.map((x) => x.id));
         queueMissingItemPackshots(db, [...outcome.created, ...outcome.attachedTo]);
+        // A setup photo's catalogue pictures are the setup's own: they still enter after an early exit.
+        if (j.starter) for (const x of db.jobs) if (!known.has(x.id) && x.kind === 'packshot') x.starter = true;
         // A known piece with a new real photo wakes the try-ons that waited for it.
         for (const id of outcome.attachedTo) resumeWaitingTryonsForRef(db, 'item', id, resume());
         if (outcome.attachedTo.length) wakeSuggestionRenders(db, opts.autoTryOn, ...outcome.attachedTo.map((id) => ({ kind: 'item' as const, id })));
@@ -898,10 +962,10 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     const db0 = store.read();
     const job = db0.jobs.find((j) => j.id === jobId)!;
     const inp = job.identityInput;
-    if (!inp) throw Error('Не вказано фото для опори зовнішності');
+    if (!inp) throw new IdentityPrepError('Не вказано фото для опори зовнішності');
     const facePhoto = db0.photos.find((p) => p.id === inp.facePhotoId);
     const bodyPhoto = db0.photos.find((p) => p.id === inp.bodyPhotoId);
-    if (!facePhoto || !bodyPhoto) throw Error('Не знайдено вихідні фото для опори зовнішності');
+    if (!facePhoto || !bodyPhoto) throw new IdentityPrepError('Не знайдено вихідні фото для опори зовнішності');
     const resolve = (p: string) => resolveAllowed(projectRoot, store.dataDir, p);
     const faceAbs = resolve(facePhoto.path);
     const bodyAbs = resolve(bodyPhoto.path);
@@ -916,13 +980,13 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     const logFile = path.join(jobDir, 'codex.jsonl');
     const settings = db0.settings;
 
-    await store.mutate((db) => {
-      const j = db.jobs.find((x) => x.id === jobId)!;
-      j.state = 'running';
-      j.startedAt = now();
+    const claimed = await store.mutate((db) => {
+      const j = db.jobs.find((x) => x.id === jobId);
+      if (!j || j.state !== 'running') return false;
       j.stateNote = 'Готую опору статури…';
-      j.logPath = path.relative(projectRoot, logFile);
+      return true;
     });
+    if (!claimed) return;
 
     const faceCheck = async (files: string[]) => {
       const reply = opts.engine
@@ -936,7 +1000,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         : await codexJson(jobDir, settings, 'head-bounds', { prompt: HEAD_BOUNDS_PROMPT, schema: HEAD_BOUNDS_SCHEMA, images: [previewFile] });
       return reply as { hasPerson?: boolean; headBottom?: number } | null;
     };
-    await prepareBodyCrop({ sourceAbs: bodyAbs, destAbs: bodyDest, jobDir, locateHead, faceCheck });
+    const bodyMeta = await prepareBodyCrop({ sourceAbs: bodyAbs, destAbs: bodyDest, jobDir, locateHead, faceCheck });
 
     const faceRefs = [faceAbs];
     const built = buildPortraitPrompt(job, resultFile, faceRefs);
@@ -957,12 +1021,12 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       if (opts.engine) {
         const out = await opts.engine.image({ prompt: apiImagePrompt(prompt, faceRefs), images: faceRefs, resultFile, packshot: false, logFile });
         e = { code: out.ok ? 0 : 1, err: out.err };
-        r = out.ok ? { status: 'done' } : { status: 'error', reason: out.err };
+        r = out.ok ? { status: 'done', ...(out.notes ? { notes: out.notes } : {}) } : { status: 'error', reason: out.err };
       } else {
         const args = [
           'exec', '--ignore-user-config', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '--json',
           '-s', shell ? 'workspace-write' : 'read-only', '-C', jobDir, '-m', settings.codexModel,
-          '-c', `model_reasoning_effort="${settings.reasoningEffort}"`, ...WORKER_ISOLATION, ...noCommands,
+          '-c', `model_reasoning_effort="${codexReasoningEffort('identity_prep', settings.reasoningEffort)}"`, ...WORKER_ISOLATION, ...noCommands,
           '--enable', 'image_generation', '-o', lastMsg, ...faceRefs.flatMap((p) => ['-i', p]),
         ];
         e = await spawnCodex(args, prompt, jobDir, logFile);
@@ -985,15 +1049,17 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       if (j.state !== 'running') return;
       j.finishedAt = now();
       if (!image) {
+        const raw = reply.reason || exit.err;
+        logRawError(jobDir, raw);
         j.state = 'error';
-        j.stateNote = reply.reason || exit.err || (exit.code === 0 ? 'Не вдалося згенерувати базовий портрет' : `Codex завершився з кодом ${String(exit.code)} — див. журнал`);
+        j.stateNote = raw ? identityPrepError(raw) : exit.code === 0 ? 'Не вдалося згенерувати базовий портрет' : `Codex завершився з кодом ${String(exit.code)} — див. журнал`;
         return;
       }
       fs.copyFileSync(image, portraitDest);
       const faceRel = path.relative(projectRoot, portraitDest);
       const bodyRel = path.relative(projectRoot, bodyDest);
       prewarm(projectRoot, store.dataDir, [faceRel, bodyRel], [160, 480, 960]);
-      applyIdentityDraft(db, j, { faceRel, bodyRel, projectRoot, dataDir: store.dataDir, notes: reply.notes });
+      applyIdentityDraft(db, j, { faceRel, bodyRel, projectRoot, dataDir: store.dataDir, notes: reply.notes, bodyFullLength: bodyMeta.fullBody });
       j.state = 'done';
       j.stateNote = 'Опора готова — перевір «Це я?»';
       // The new headless body crop shows the figure: its cut is read unless the owner chose the cuts.
@@ -1028,13 +1094,13 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       verifyReferenceFiles(identityJob, resolve);
       const { identity } = pickRefs(identityJob, false, resolve);
       if (!identity.length) throw Error('Немає оригінального фото зовнішності — генерацію зупинено');
-      await store.mutate((db) => {
-        const current = db.jobs.find((j) => j.id === jobId)!;
-        current.state = 'running';
-        current.startedAt = now();
+      const claimed = await store.mutate((db) => {
+        const current = db.jobs.find((j) => j.id === jobId);
+        if (!current || current.state !== 'running') return false;
         current.stateNote = 'Готую фото речей…';
-        current.logPath = path.relative(projectRoot, logFile);
+        return true;
       });
+      if (!claimed) return;
       const mediaDir = path.join(store.dataDir, 'media', 'tryon-references', job.id);
       // Where macOS Vision is absent, the model checks each crop for a face; a crop with a face is never used.
       // Any failed or unclear answer counts as a face.
@@ -1045,7 +1111,27 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
         return (reply?.faces as boolean[] | undefined) ?? files.map(() => true);
       };
       let requeued = false;
-      const prepared = await prepareGarmentCrops({ slots: job.snapshot.slots, projectRoot, mediaDir, jobDir, resolve, locate: (request) => locateGarments(jobDir, settings, request), faceCheck });
+      const triedFallbacks = new Map<string, string | undefined>();
+      const itemPackshotPath = (db: DB, slot: SnapshotSlot) => {
+        if (slot.kind !== 'item') return undefined;
+        const item = db.items.find((x) => x.id === slot.id);
+        const pack = item?.packshotId ? db.photos.find((p) => p.id === item.packshotId && !p.archivedAt && p.kind === 'packshot') : undefined;
+        return pack?.path;
+      };
+      const prepared = await prepareGarmentCrops({
+        slots: job.snapshot.slots,
+        projectRoot,
+        mediaDir,
+        jobDir,
+        resolve,
+        locate: (request) => locateGarments(jobDir, settings, request),
+        faceCheck,
+        fallbackPhoto: (slot) => {
+          const pathFound = itemPackshotPath(store.read(), slot);
+          triedFallbacks.set(slot.id, pathFound);
+          return pathFound;
+        },
+      });
       const canRender = await store.mutate((db) => {
         const current = db.jobs.find((j) => j.id === jobId);
         if (current?.state !== 'running') return false;
@@ -1060,10 +1146,15 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
           }
         });
         if (!prepared.missing.length && prepared.slots.length) return true;
-        // A picture that arrived while this attempt ran: start again with the fuller set instead of waiting.
+        // A picture that arrived while this attempt ran (real photo, concept picture, or a garment packshot for a
+        // piece that could not be cropped face-free): start again with the fuller set instead of waiting.
         const fresh = prepared.missing.length ? fullerSnapshot(db, current, startedWith) : null;
-        if (fresh) {
-          current.snapshot.slots = fresh;
+        const freshPackshot = !fresh && prepared.slots.some((slot, i) => !prepared.crops[i] && slot.kind === 'item' && (() => {
+          const nowPack = itemPackshotPath(db, slot);
+          return Boolean(nowPack && nowPack !== triedFallbacks.get(slot.id));
+        })());
+        if (fresh || freshPackshot) {
+          if (fresh) current.snapshot.slots = fresh;
           current.state = 'queued';
           delete current.startedAt;
           current.stateNote = 'Нові фото речей — пробую ще раз';
@@ -1105,7 +1196,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
       '-s', shell ? 'workspace-write' : 'read-only',
       '-C', jobDir,
       '-m', settings.codexModel,
-      '-c', `model_reasoning_effort="${settings.reasoningEffort}"`,
+      '-c', `model_reasoning_effort="${codexReasoningEffort(isPackshot ? 'packshot' : 'tryon', settings.reasoningEffort)}"`,
       ...WORKER_ISOLATION,
       ...noCommands,
       '--enable', 'image_generation',
@@ -1114,11 +1205,9 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     ];
     const startedJob = await store.mutate((db) => {
       const j = db.jobs.find((x) => x.id === jobId);
-      if (!j || (!isPackshot && j.state !== 'running')) return false;
+      if (!j || j.state !== 'running') return false;
       // Nothing is spent on a proposal that closed meanwhile or on a person the profile no longer shows.
       if (!isPackshot && (proposalClosed(db, j) || staleIdentity(db, j))) return false;
-      j.state = 'running';
-      j.startedAt = now();
       j.stateNote = `${opts.engine ? opts.engine.imageLabel : `Codex ${settings.codexModel}`} генерує…`;
       j.logPath = path.relative(projectRoot, logFile);
       return true;
@@ -1266,35 +1355,125 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     if (image) cleanupJobDir(jobDir);
   }
 
+  /** The account's folder still exists (a deleted tenant stops its queue instead of throwing or re-seeding). */
+  const alive = () => !stopped && fs.existsSync(store.dataDir);
+  const gone = () => {
+    if (!fs.existsSync(store.dataDir)) {
+      stop();
+      return true;
+    }
+    return false;
+  };
+
+  /**
+   * The job becomes this worker's in one write, once the server-wide slot is ours and before any provider, model or
+   * crop call: it must still be queued (not cancelled, not claimed by another drain or another process) and allowed
+   * to start (the budget may have run out meanwhile). Anything else returns null and nothing runs.
+   */
+  async function claim(jobId: string): Promise<Pick<Job, 'kind'> | null> {
+    const logFile = path.join(store.dataDir, 'jobs', jobId, 'codex.jsonl');
+    return store.mutate((db) => {
+      const j = db.jobs.find((x) => x.id === jobId);
+      if (!j || j.state !== 'queued' || (opts.canStart && !opts.canStart(j))) return null;
+      j.state = 'running';
+      j.startedAt = now();
+      j.logPath = path.relative(projectRoot, logFile);
+      return { kind: j.kind };
+    });
+  }
+
   async function runSafe(jobId: string) {
     let wasTryon = false;
+    let kind: Job['kind'];
+    let claimedByMe = false;
+    const key = claimKey(store.dataDir, jobId);
     try {
-      const j0 = fs.existsSync(store.dataDir) ? store.read().jobs.find((x) => x.id === jobId) : undefined;
-      wasTryon = Boolean(j0 && (j0.kind ?? 'tryon') === 'tryon');
-      await runOne(jobId);
-    } catch (e) {
-      if (!fs.existsSync(store.dataDir)) {
-        stop();
+      // Rechecked once the server-wide slot is ours: the folder may be gone, the budget paused or the job cancelled
+      // (or started by another drain) while it waited; then no AI work runs.
+      if (!alive()) {
+        gone();
         return;
       }
-      state.lastError = (e as Error).message;
+      if (liveClaims.has(key)) return;
+      const claimed = await claim(jobId);
+      if (!claimed) return;
+      liveClaims.add(key);
+      claimedByMe = true;
+      kind = claimed.kind;
+      wasTryon = (claimed.kind ?? 'tryon') === 'tryon';
+      await runOne(jobId);
+    } catch (e) {
+      if (gone()) return;
+      const raw = (e as Error).message;
+      const note = kind === 'identity_prep' ? identityPrepError(e) : raw;
+      if (kind === 'identity_prep') logRawError(path.join(store.dataDir, 'jobs', jobId), raw);
+      state.lastError = note;
       await store
         .mutate((db) => {
           const j = db.jobs.find((x) => x.id === jobId);
           if (j && j.state !== 'done') {
             j.state = 'error';
-            j.stateNote = (e as Error).message;
+            j.stateNote = note;
             j.finishedAt = now();
             finishIntakeBurst(db, j);
           }
         })
         .catch(() => undefined);
+    } finally {
+      if (claimedByMe) liveClaims.delete(key);
     }
-    // Capacity opened in the try-on queue: wake any try-on that stayed in needs_data only because the queue was full.
-    if (wasTryon && !stopped && fs.existsSync(store.dataDir) && resume()) {
-      const hasDeferred = store.read().jobs.some((j) => (j.kind ?? 'tryon') === 'tryon' && j.state === 'needs_data' && Boolean(j.stateNote?.startsWith(QUEUE_FULL_PREFIX)));
-      if (hasDeferred) await store.mutate((db) => resumeQueueDeferredTryons(db, true)).catch(() => undefined);
+    try {
+      // Capacity opened in the try-on queue: wake any try-on that stayed in needs_data only because the queue was full.
+      if (wasTryon && alive()) await wakeQueueDeferred();
+    } catch {
+      gone();
     }
+    // A woken starter try-on is picked up by the drain this job ran in.
+    if (await settleEarlyExit()) nudge();
+  }
+
+  /**
+   * Try-ons parked at «needs_data» only because the queue was full get their place back (one that still finds no
+   * room keeps waiting). Returns whether one is queued now.
+   */
+  async function wakeQueueDeferred(): Promise<boolean> {
+    if (!resume()) return false;
+    const deferred = (db: DB) => db.jobs.some((j) => (j.kind ?? 'tryon') === 'tryon' && j.state === 'needs_data' && Boolean(j.stateNote?.startsWith(QUEUE_FULL_PREFIX)));
+    if (!deferred(store.read())) return false;
+    const ids = await store.mutate((db) => resumeQueueDeferredTryons(db, true).map((j) => j.id)).catch(() => [] as string[]);
+    return ids.length > 0 && store.read().jobs.some((j) => ids.includes(j.id) && j.state === 'queued');
+  }
+
+  /**
+   * The person opened the wardrobe while the last starter work still ran («Відкрити гардероб» early): once nothing of
+   * the setup is queued, running or parked for a picture, the setup closes here, inside one write, and the account
+   * then moves to the paywall (after the write is saved). Whenever the wardrobe holds completedAt, the ledger is told
+   * again (idempotent), so a crash between the two writes heals by itself.
+   */
+  async function settleEarlyExit(): Promise<boolean> {
+    if (!alive()) return false;
+    const due = (db: DB) => Boolean(db.onboarding?.earlyExitedAt && !db.onboarding.completedAt && !starterActivationPending(db));
+    try {
+      // A starter try-on parked for queue room is woken before anything settles: the setup never closes while one
+      // still had a place to run (a cancellation, a restart, an idle queue).
+      const open = store.read().onboarding;
+      if (open?.earlyExitedAt && !open.completedAt && (await wakeQueueDeferred())) return true;
+      if (due(store.read())) {
+        const closed = await store.mutate((db) => {
+          if (!due(db)) return false;
+          db.onboarding!.completedAt = now();
+          return true;
+        });
+        if (closed) {
+          opts.onOnboardingComplete?.();
+          return false;
+        }
+      }
+      if (alive() && store.read().onboarding?.completedAt) opts.reconcileOnboarding?.();
+    } catch {
+      /* the next finished job, session read or restart checks again */
+    }
+    return false;
   }
 
   let draining = false;
@@ -1326,12 +1505,18 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     try {
       for (;;) {
         if (stopped) break;
-        if (!fs.existsSync(store.dataDir)) {
-          stop();
-          break;
+        if (gone()) break;
+        let db: DB;
+        try {
+          db = store.read();
+        } catch {
+          // The folder went away between the check and the read (a deleted account): stop quietly.
+          if (gone()) break;
+          await waitForNudge(1000);
+          continue;
         }
-        const db = store.read();
-        const limit = Math.max(1, Math.min(4, db.settings.concurrency ?? 2));
+        // Up to four jobs of one wardrobe at once (the server-wide limiter still caps the total); intake stays one at a time.
+        const limit = Math.max(1, Math.min(4, db.settings.concurrency ?? 4));
         // What the owner starts by hand (photo intake, analyzer) goes first, then try-ons, then packshots.
         // Shop searches take minutes: they come after uploads and «Підібрати», one at a time, so a slot stays free.
         // The advisor is background text work: after try-ons, alongside packshots.
@@ -1340,7 +1525,11 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
           .filter((j) => j.state === 'queued' && !active.has(j.id) && (!opts.canStart || opts.canStart(j)))
           // Within try-ons the newest request goes first, so a picture the owner just asked for does not wait behind a batch.
           .sort((a, b) => batch(a.kind) - batch(b.kind) || (batch(a.kind) === 1 ? b.createdAt.localeCompare(a.createdAt) : a.createdAt.localeCompare(b.createdAt)));
-        if (!queued.length && active.size === 0) break;
+        if (!queued.length && active.size === 0) {
+          // The queue is idle: a starter try-on parked for queue room wakes (and runs) before the setup settles.
+          if (await settleEarlyExit()) continue;
+          break;
+        }
         while (active.size < limit && queued.length) {
           // Uploads are triaged one at a time so the same garment on several photos is recognised as one item.
           const activeKinds = [...active].map((id) => db.jobs.find((x) => x.id === id)?.kind);
@@ -1354,7 +1543,7 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
           const next = queued.splice(idx, 1)[0];
           active.add(next.id);
           sync();
-          void (opts.limiter ? opts.limiter.run(() => runSafe(next.id)) : runSafe(next.id)).finally(() => {
+          void (opts.limiter ? opts.limiter.run(() => runSafe(next.id)) : runSafe(next.id)).catch(() => undefined).finally(() => {
             active.delete(next.id);
             sync();
             nudge();
@@ -1371,9 +1560,19 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
   /** Jobs left "running" by a restart go back to the queue; their snapshot is unchanged. */
   // Only jobs this runner started (it sets logPath when it marks them running) are
   // re-queued; a job someone is running elsewhere, e.g. attended in a chat, is left alone.
-  const ownRunning = (j: Job) => j.state === 'running' && Boolean(j.logPath);
+  const ownRunning = (j: Job) => j.state === 'running' && Boolean(j.logPath) && !liveClaims.has(claimKey(store.dataDir, j.id));
   /** Returns how many jobs now wait in the queue: interrupted ones put back and proposal covers backfilled. */
   async function recover(): Promise<number> {
+    // A deleted account's folder: nothing to put back, and nothing is re-created.
+    if (!alive()) return 0;
+    try {
+      return await recoverJobs();
+    } catch {
+      gone();
+      return 0;
+    }
+  }
+  async function recoverJobs(): Promise<number> {
     let requeued = 0;
     if (store.read().jobs.some(ownRunning)) {
       requeued = await store.mutate((db) => {
@@ -1402,7 +1601,10 @@ export function createRunner(store: Store, projectRoot: string, codexBin = findC
     if (opts.autoTryOn !== false && suggestionsToRender(store.read()).length) {
       backfilled = await store.mutate((db) => queueSuggestionRenders(db, opts.autoTryOn).filter((j) => j.state === 'queued').length);
     }
-    return requeued + backfilled;
+    // A restart between the last starter job and the setup's close: it closes now, unless a starter try-on parked
+    // for queue room wakes first (it then counts as waiting in the queue).
+    const woke = await settleEarlyExit();
+    return requeued + backfilled + (woke ? 1 : 0);
   }
 
   // The weekly review (owner, 18.11): first checked two minutes after start, then hourly;

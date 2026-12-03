@@ -15,10 +15,16 @@ export class HttpError extends Error {
   }
 }
 
+/**
+ * `starterWake`: this write may wake a starter try-on parked for its picture or for queue room after an early exit
+ * (the runner's own writes and a cancellation that opens queue room). Writes from a person's edits never do.
+ */
+export interface MutateOpts { starterWake?: boolean }
+
 export interface Store {
   dataDir: string;
   read(): DB;
-  mutate<T>(fn: (db: DB) => T): Promise<T>;
+  mutate<T>(fn: (db: DB) => T, opts?: MutateOpts): Promise<T>;
   /** True when the last load fell back to the previous valid copy. */
   recovered(): boolean;
 }

@@ -12,7 +12,7 @@ import { resolveAllowed } from '../../app/server/media.ts';
 import { capsuleLimits, pieceCategory, pieceGroup, pieceKey } from '../../app/src/capsule-pieces.ts';
 import { sameComposition, tooClose } from '../../app/src/look-memory.ts';
 import { canRenderSuggestion, needGarmentPhotos, openSuggestions, suggestionRender } from '../../app/src/lib.ts';
-import { activeCapsules, activeItems, evaluateWardrobeInvariants, stem, verifyAllRoutesUi, verifyCapsuleUiInvariants, visibleMains, type AssertionResult } from './assertions.ts';
+import { activeCapsules, activeItems, evaluateWardrobeInvariants, stem, touchTargetProblems, verifyAllRoutesUi, verifyCapsuleUiInvariants, visibleMains, type AssertionResult } from './assertions.ts';
 import { launchBrowser } from './browser.ts';
 import type { Browser, BrowserContext, Page } from './deps.ts';
 import { readTenantDb } from './mock-openai.ts';
@@ -35,6 +35,8 @@ export interface RunConfig {
   /** Mock mode: tells the stub engine whose wardrobe to read. */
   setUser?: (userId: string) => void;
   engineStats?: () => unknown;
+  /** Mock mode: holds the next structured request of a kind open (e.g. the starter rating) until released. */
+  hold?: (kind: 'advise') => { release: () => void; arrived: () => boolean };
   serverLog?: string;
   visionMax?: number;
   log: (line: string) => void;
@@ -51,6 +53,8 @@ const tryonResultsSince = (d: DB, since: string) => d.results.filter((r) => !r.h
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** Chrome logs every 4xx/5xx response as a console error; the paywall's own 402 is the expected one. */
 const expectedConsole = (text: string) => /status of 402/.test(text);
+/** English phrases of the portrait worker's note («visible deviations») that must never reach the review screen. */
+export const DEBUG_NOTE_PATTERNS = [/exact facial fidelity/i, /hair appears/i, /\bvisible deviations?\b/i, /\bfidelity\b/i];
 
 function testAccountCli(cfg: Pick<RunConfig, 'dataDir' | 'baseUrl'>, args: string[]): string {
   const out = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'test-account.ts'), ...args], {
@@ -124,6 +128,29 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
       errors.push(`screenshot «${name}»: ${(e as Error).message}`);
     }
   };
+  /**
+   * The touch probe at 390px and 320px on what the page shows right now (a setup step's own controls exist only while
+   * that step is open); the viewport and scroll are put back after. `mustSee` proves the measured controls were there.
+   */
+  const phoneTouchProblems = async (where: string, mustSee: string): Promise<string[]> => {
+    if (!page) return [`${where}: no page`];
+    const initial = page.viewportSize();
+    const out: string[] = [];
+    // A toast is a passing message (a few seconds), not part of the step's layout: measured once it is gone.
+    await page.waitForFunction(() => !document.querySelector('.toast'), undefined, { timeout: 10_000 }).catch(() => undefined);
+    try {
+      for (const [width, height] of [[390, 844], [320, 568]] as const) {
+        await page.setViewportSize({ width, height });
+        await page.waitForTimeout(120);
+        if (!(await page.locator(mustSee).count())) out.push(`[${where} ${width}px] no ${mustSee} mounted (the check would be vacuous)`);
+        for (const p of await page.evaluate(touchTargetProblems)) out.push(`[${where} ${width}px] ${p}`);
+      }
+    } finally {
+      if (initial) await page.setViewportSize(initial).catch(() => undefined);
+      await page.evaluate(() => window.scrollTo(0, 0)).catch(() => undefined);
+    }
+    return [...new Set(out)];
+  };
   const describeJobs = (d: DB) => {
     const waiting = pending(d).map((j) => `${j.kind ?? 'tryon'}:${j.state}`);
     const failed = d.jobs.filter((j) => j.state === 'error').map((j) => `${j.kind ?? 'tryon'}: ${j.stateNote ?? ''}`);
@@ -151,6 +178,20 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
       const d = db();
       if (ok(d)) return d;
       stalled(d);
+      if (Date.now() > deadline) throw new Error(`${label}: timed out after ${Math.round(seconds * scale)} s — ${describeJobs(d)}`);
+      await sleep(400);
+    }
+  };
+  /** Only the held job is left (and it has reached the mock): everything else drained, on two reads well apart. */
+  const waitIdleExcept = async (label: string, held: { arrived: () => boolean }, keep: (j: DB['jobs'][number]) => boolean, seconds = 120) => {
+    const deadline = Date.now() + seconds * 1000 * scale;
+    let quietSince = 0;
+    for (;;) {
+      const d = db();
+      if (held.arrived() && pending(d).every(keep)) {
+        quietSince ||= Date.now();
+        if (Date.now() - quietSince >= 1500) return d;
+      } else quietSince = 0;
       if (Date.now() > deadline) throw new Error(`${label}: timed out after ${Math.round(seconds * scale)} s — ${describeJobs(d)}`);
       await sleep(400);
     }
@@ -331,6 +372,19 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
     }, 120);
     await page.getByTestId('identity-approve-btn').waitFor();
     await shot('Step 1 — «Це я?» review');
+    // The worker's own English note on the portrait stays in the data: the review screen shows none of it.
+    const draftNote = db().onboarding?.identityDraft?.notes?.trim();
+    const reviewText = await page.locator('.setup-review-box').innerText();
+    // The browser's own state never carries it either (the state view strips it on the server).
+    const browserState = await page.evaluate(() => fetch('/api/state').then((r) => r.text()));
+    const leaked = [
+      ...DEBUG_NOTE_PATTERNS.filter((re) => re.test(reviewText)).map((re) => `review screen ${String(re)}`),
+      ...(draftNote && reviewText.includes(draftNote) ? [`worker note «${draftNote.slice(0, 60)}»`] : []),
+      ...[/exact facial fidelity/i, /visible deviations/i, /hair appears/i].filter((re) => re.test(browserState)).map((re) => `/api/state ${String(re)}`),
+      // Mock runs inject a known English note: it must be in the saved draft, or the check proves nothing.
+      ...(cfg.mode === 'mock' && !(draftNote && /exact facial fidelity/i.test(draftNote)) ? ['the mock portrait note never reached the saved draft (check would be vacuous)'] : []),
+    ];
+    phase1Flow.push(pass('step1-no-debug-note', 'The Step 1 «Це я?» review shows no raw English worker note', leaked.map((x) => `leaked: ${x}`)));
     await page.getByTestId('identity-approve-btn').click();
     await waitDb('Step 1: approved identity', (d) => Boolean(d.profile.identity?.approvedPortrait), 30);
     await page.getByTestId('upload-input').waitFor({ state: 'attached' });
@@ -345,6 +399,8 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
       await tiles.filter({ has: page.locator(`img[alt="${plan.stagedExtra.name}"]`) }).locator('.upload-stage-remove').click();
       await page.waitForFunction((n) => document.querySelectorAll('[data-testid="upload-stage-grid"] .upload-stage-tile').length === n, plan.batch1.length);
     }
+    // The staged tiles' «Прибрати» controls exist only now: their touch targets are measured here on phones.
+    phase1Flow.push(pass('step2-touch', 'Step 2: with the staged tiles mounted, every control has an owned ≥44 px hit box at 390px and 320px', await phoneTouchProblems('Step 2 staged', '.upload-stage-remove')));
     const stagedCount = await tiles.count();
     await shot('Step 2 — staged batch');
     await page.getByTestId('upload-approve-btn').click();
@@ -412,15 +468,20 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
       return Boolean(d.onboarding?.bootstrapDrafts?.length) && !d.jobs.some((j) => j.kind === 'capsule_bootstrap' && (j.state === 'queued' || j.state === 'running'));
     }, 180);
     await page.getByTestId('bootstrap-card').first().waitFor();
+    // The «База» stars exist only on the proposals: their touch targets are measured here on phones.
+    phase1Flow.push(pass('step4-touch', 'Step 4: with the proposals\' «База» stars mounted, every control has an owned ≥44 px hit box at 390px and 320px', await phoneTouchProblems('Step 4 proposals', '.bootstrap-anchor')));
     const proposed = await page.getByTestId('bootstrap-card').count();
     await shot('Step 4 — proposed capsules');
+    // Mock runs hold the starter rating open, so the person can go in early while it still runs (checked below).
+    const held = cfg.hold?.('advise');
+    const heldAdvise = (j: DB['jobs'][number]) => j.kind === 'advise';
     await page.getByTestId('bootstrap-approve-btn').click();
     await waitDb('Step 4: starter looks', (d) => {
       const err = d.jobs.find((j) => j.kind === 'starter_looks' && j.state === 'error');
       if (err) throw new Error(`Step 4: starter_looks failed — ${err.stateNote ?? 'error'}`);
       return Boolean(d.onboarding?.starterActivatedAt) && d.jobs.some((j) => j.kind === 'starter_looks' && j.state === 'done');
     }, 240);
-    let d4 = await waitIdle('Step 4: starter try-ons and ratings', 600);
+    let d4 = held ? await waitIdleExcept('Step 4: starter try-ons (starter rating held open)', held, heldAdvise, 600) : await waitIdle('Step 4: starter try-ons and ratings', 600);
     await page.getByTestId('starter-capsule').first().waitFor();
     // «Це я?» on every starter try-on.
     for (let i = 0; i < 24; i++) {
@@ -436,7 +497,50 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
       const status = await page.evaluate((rid) => fetch(`/api/results/${rid}/review`, { method: 'POST', headers: { 'x-capsula': '1', 'content-type': 'application/json' }, body: JSON.stringify({ decision: 'accepted' }) }).then((x) => x.status), r.id);
       if (status !== 200) throw new Error(`Step 4: «Це я?» for the variant render ${r.id} answered ${status}`);
     }
-    d4 = await waitIdle('Step 4: after «Це я?»', 120);
+    d4 = held ? await waitIdleExcept('Step 4: after «Це я?» (starter rating held open)', held, heldAdvise, 120) : await waitIdle('Step 4: after «Це я?»', 120);
+    if (held) {
+      // ── Early exit: «Відкрити гардероб» while the starter rating is still running ──
+      const early: string[] = [];
+      await page.goto(`${cfg.baseUrl}/setup`, { waitUntil: 'networkidle' });
+      await page.waitForFunction(() => !(document.querySelector('[data-testid="setup-finish-btn"]') as HTMLButtonElement | null)?.disabled, undefined, { timeout: 60_000 * scale });
+      const waitLine = (await page.getByTestId('setup-finish-wait').innerText().catch(() => '')).trim();
+      // Only the starter rating is still at work (held): Step 4 names the ratings, never try-ons, by Home's own rule.
+      if (waitLine !== 'Стартові оцінки добіжать у фоні') early.push(`Step 4 line «${waitLine}»`);
+      await page.getByTestId('setup-finish-btn').click();
+      await page.waitForURL(/\/home$/);
+      const exited = db();
+      if (!exited.onboarding?.earlyExitedAt || exited.onboarding.completedAt) early.push(`after the click: earlyExitedAt ${exited.onboarding?.earlyExitedAt}, completedAt ${exited.onboarding?.completedAt}`);
+      const line = page.getByTestId('home-starter-status');
+      await line.waitFor({ timeout: 15_000 * scale });
+      const lineText = (await line.innerText()).trim();
+      if (lineText !== 'Завершуємо стартові оцінки…') early.push(`Home status «${lineText}»`);
+      await shot('Early exit — Home finishes the starter rating in the background');
+      // Unrounded: a subpixel shift is a shift too (0.5 px tolerance for float noise only).
+      const capsTop = async () => page!.locator('.home-caps').evaluate((el) => el.getBoundingClientRect().top + window.scrollY);
+      const topWith = await capsTop();
+      const beforeProbe = db();
+      const probe = await page.evaluate(async () => {
+        const r = await fetch('/api/upload?kind=intake&intent=garments', { method: 'POST', headers: { 'x-capsula': '1', 'x-filename': 'early.png', 'content-type': 'image/png' }, body: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]) });
+        return { status: r.status, body: await r.json().catch(() => ({})) as { paywall?: boolean; code?: string } };
+      });
+      if (probe.status !== 402 || probe.body.code !== 'subscription_required') early.push(`a new upload answered ${probe.status} ${JSON.stringify(probe.body)}`);
+      const afterProbe = db();
+      if (afterProbe.photos.length !== beforeProbe.photos.length) early.push(`the refused upload saved a photo (${beforeProbe.photos.length} → ${afterProbe.photos.length})`);
+      const heldSession = await page.evaluate(() => fetch('/api/session').then((r) => r.json())) as { paywallRequired?: boolean; onboardingGrant?: { completed?: boolean } };
+      if (!heldSession.paywallRequired) early.push('the session does not ask for Capsula Pro after the early exit');
+      // The held rating finishes: the setup closes by itself and the ledger with it.
+      held.release();
+      const closed = await waitDb('Early exit: the setup closes by itself once the starter rating is in', (d) => Boolean(d.onboarding?.completedAt), 120);
+      if (!closed.onboarding?.starterAdvisedAt) early.push('the finished starter rating did not stamp starterAdvisedAt');
+      await line.waitFor({ state: 'detached', timeout: 30_000 * scale });
+      const topWithout = await capsTop();
+      if (Math.abs(topWith - topWithout) > 0.5) early.push(`the capsule tiles moved by ${(topWithout - topWith).toFixed(2)}px when the status line went`);
+      const closedSession = await page.evaluate(() => fetch('/api/session').then((r) => r.json())) as { paywallRequired?: boolean; onboardingGrant?: { completed?: boolean } };
+      if (!closedSession.paywallRequired || !closedSession.onboardingGrant?.completed) early.push(`after the close: ${JSON.stringify(closedSession)}`);
+      phase1Flow.push(pass('early-exit', 'Early exit: «Відкрити гардероб» with the starter rating held open → Home background line → 402 on a new upload → release → completedAt stamped, ledger closed, 0px shift', early));
+      d4 = await waitIdle('Step 4: after the early exit', 120);
+      await page.goto(`${cfg.baseUrl}/setup`, { waitUntil: 'networkidle' });
+    }
     await shot('Step 4 — capsules, looks, try-ons and ratings');
     phase1Flow.push(pass('step4-bootstrap', 'Step 4 proposed 2–3 capsules from the confirmed wardrobe', proposed >= 2 && proposed <= 3 ? [] : [`${proposed} proposals`]));
     const tryonResults = d4.results.filter((r) => d4.jobs.some((j) => j.id === r.jobId && (j.kind ?? 'tryon') === 'tryon'));
@@ -452,11 +556,13 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
     const vis1 = await judge('Phase 1', visionTargets(d4, undefined, undefined, true));
     const ui1 = await verifyCapsuleUiInvariants(page, cfg.baseUrl, d4);
     timed('Phase 1 — invariants, vision judge, UI checks');
-    await page.goto(`${cfg.baseUrl}/setup`, { waitUntil: 'networkidle' });
-    // «Відкрити гардероб» opens only once the starter activation has settled.
-    await page.waitForFunction(() => !(document.querySelector('[data-testid="setup-finish-btn"]') as HTMLButtonElement | null)?.disabled, undefined, { timeout: 120_000 * scale });
-    await page.getByTestId('setup-finish-btn').click();
-    await page.waitForURL(/\/home$/);
+    if (!db().onboarding?.completedAt) {
+      await page.goto(`${cfg.baseUrl}/setup`, { waitUntil: 'networkidle' });
+      // «Відкрити гардероб» opens only once the starter activation has settled.
+      await page.waitForFunction(() => !(document.querySelector('[data-testid="setup-finish-btn"]') as HTMLButtonElement | null)?.disabled, undefined, { timeout: 120_000 * scale });
+      await page.getByTestId('setup-finish-btn').click();
+      await page.waitForURL(/\/home$/);
+    } else await page.goto(`${cfg.baseUrl}/home`, { waitUntil: 'networkidle' });
     await waitDb('Finish: setup completed', (d) => Boolean(d.onboarding?.completedAt), 30);
     phases.push({ name: 'Phase 1 — zero to value', checks: [...phase1Flow, ...inv1.checks, vis1, ...ui1, pass('console-1', 'No console or page errors during Phase 1', consoleSince(0))] });
     const consoleMark = consoleErrors.length;
@@ -565,7 +671,11 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
             if (look.slots[slot].length !== 1) continue;
             const slots: Slots = { ...structuredClone(look.slots), [slot]: [{ kind: 'item', id: item.id }] };
             if (allActiveComps.some((comp) => sameComposition(d5, slots, comp.slots))) continue;
-            if (mains.some((other) => other.id !== look.id && tooClose(d5, slots, other.slots))) continue;
+            // Match server closeLook(): too close to ANY other main look OR any of its variants would fold this look.
+            if (mains.some((other) => other.id !== look.id && (
+              tooClose(d5, slots, other.slots)
+              || (d5.variants ?? []).filter((v) => v.lookId === other.id).some((v) => tooClose(d5, slots, v.slots))
+            ))) continue;
             const lookVariants = (d5.variants ?? []).filter((v) => v.lookId === look.id);
             if (lookVariants.some((v) => !tooClose(d5, slots, v.slots) || sameComposition(d5, slots, v.slots))) continue;
             let replaceCapsulePiece: string | undefined;
@@ -588,12 +698,20 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
       }
       candidates.sort((a, b) => Number(a.hasVariants) - Number(b.hasVariants) || Number(Boolean(a.replaceCapsulePiece)) - Number(Boolean(b.replaceCapsulePiece)));
       for (const { item, c, look, slots, replaceCapsulePiece } of candidates) {
+        const cur = db();
+        const liveLook = cur.looks.find((l) => l.id === look.id);
+        const liveCap = cur.capsules.find((x) => x.id === c.id);
+        if (!liveLook || !liveCap) continue;
         const patched = await page!.evaluate(async ({ lookId, body }) => {
           const r = await fetch(`/api/looks/${lookId}`, { method: 'PATCH', headers: { 'x-capsula': '1', 'content-type': 'application/json' }, body: JSON.stringify(body) });
           return { status: r.status, body: await r.json().catch(() => ({})) as { version?: number; variant?: { id: string }; error?: string } };
-        }, { lookId: look.id, body: { rev: look.rev, slots, ...(c.pieces?.some((r) => r.kind === 'item' && r.id === item.id) ? {} : { capsuleRev: c.rev, ...(replaceCapsulePiece ? { replaceCapsulePiece } : {}) }) } });
-        if (patched.status !== 200 || patched.body.variant || !(typeof patched.body.version === 'number' && patched.body.version > look.version)) continue;
-        return { problems: [], lookId: look.id, prevVersion: look.version, nextVersion: patched.body.version, itemId: item.id };
+        }, { lookId: liveLook.id, body: { rev: liveLook.rev, slots, ...(liveCap.pieces?.some((r) => r.kind === 'item' && r.id === item.id) ? {} : { capsuleRev: liveCap.rev, ...(replaceCapsulePiece ? { replaceCapsulePiece } : {}) }) } });
+        if (patched.status === 200 && patched.body.variant) {
+          await waitIdle('Phase 2: after unexpected fold', 120);
+          continue;
+        }
+        if (patched.status !== 200 || !(typeof patched.body.version === 'number' && patched.body.version > liveLook.version)) continue;
+        return { problems: [], lookId: liveLook.id, prevVersion: liveLook.version, nextVersion: patched.body.version, itemId: item.id };
       }
       return { problems: [`no visible look could be updated cleanly with a Batch 2 piece (${fresh.length} new pieces)`] };
     })();
@@ -651,7 +769,9 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
     // New catalogue pictures and every try-on made in Phase 2 (the recalculated variant's among them).
     const vis2 = await judge('Phase 2', visionTargets(d5, newItems, phase2Start));
     const ui2 = await verifyCapsuleUiInvariants(page, cfg.baseUrl, d5);
-    const routesUi = await verifyAllRoutesUi(page, cfg.baseUrl);
+    const sweepLook = activeCapsules(d5).flatMap((c) => visibleMains(d5, c))[0]?.id;
+    const sweepItem = activeItems(d5)[0]?.id;
+    const routesUi = await verifyAllRoutesUi(page, cfg.baseUrl, { lookId: sweepLook, itemId: sweepItem });
     phases.push({ name: 'Phase 2 — pro, Batch 2 and recalculation', checks: [...phase2Flow, ...inv2.checks, vis2, ...ui2, ...routesUi, pass('console-2', 'No console or page errors during the paywall and Phase 2', consoleSince(consoleMark))] });
     timed('Phase 2 — invariants, vision judge, UI checks');
 
@@ -670,7 +790,8 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
     const sortedProposals = [...openSuggestions(dNew)].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     const renderableProposals = sortedProposals.filter((s) => canRenderSuggestion(dNew, s));
     if (renderableProposals.length) {
-      const targetProp = renderableProposals[0];
+      // Prefer a single-look proposal when available; a new-capsule proposal navigates to /capsules/:id and carries the cover into its first look.
+      const targetProp = renderableProposals.find((s) => s.kind !== 'capsule') ?? renderableProposals[0];
       const targetCard = page.locator('.new-card').filter({ has: page.locator('h4', { hasText: targetProp.name }) }).first();
       const alreadyRendered = Boolean(suggestionRender(dNew, targetProp));
       if (!alreadyRendered) {
@@ -702,18 +823,25 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
       // Accept the rendered proposal via «Додати»: verify render carries over into db.results with zero duplicate try-on.
       const jobsBeforeAccept = new Set(dNew.jobs.map((j) => j.id));
       await targetCard.locator('button.primary').click();
-      await page.waitForURL(/\/looks\//, { timeout: 30_000 });
+      await page.waitForURL(targetProp.kind === 'capsule' ? /\/capsules\// : /\/looks\//, { timeout: 30_000 });
       await waitIdle('Phase 3: after accepting proposal', 120);
       const afterAccept = db();
       const acceptedUrl = new URL(page.url());
-      const acceptedLookId = acceptedUrl.pathname.split('/looks/')[1];
-      const acceptedVariantId = acceptedUrl.searchParams.get('v') ?? undefined;
-      const carried = afterAccept.results.find((r) => r.lookId === acceptedLookId && (r.variantId ?? undefined) === acceptedVariantId && r.imagePath === coverPath && r.review === 'pending');
-      const dupTryons = afterAccept.jobs.filter((j) => !jobsBeforeAccept.has(j.id) && (j.kind ?? 'tryon') === 'tryon' && j.lookId === acceptedLookId && (j.variantId ?? undefined) === acceptedVariantId);
+      const acceptedCapsuleId = targetProp.kind === 'capsule' ? acceptedUrl.pathname.split('/capsules/')[1] : undefined;
+      const acceptedLookId = acceptedCapsuleId
+        ? afterAccept.capsules.find((c) => c.id === acceptedCapsuleId)?.lookIds[0]
+        : acceptedUrl.pathname.split('/looks/')[1];
+      const acceptedVariantId = acceptedCapsuleId ? undefined : (acceptedUrl.searchParams.get('v') ?? undefined);
+      const carried = acceptedLookId
+        ? afterAccept.results.find((r) => r.lookId === acceptedLookId && (r.variantId ?? undefined) === acceptedVariantId && r.imagePath === coverPath && r.review === 'pending')
+        : undefined;
+      const dupTryons = acceptedLookId
+        ? afterAccept.jobs.filter((j) => !jobsBeforeAccept.has(j.id) && (j.kind ?? 'tryon') === 'tryon' && j.lookId === acceptedLookId && (j.variantId ?? undefined) === acceptedVariantId)
+        : [];
       await shot('Phase 3 — Accepted proposal look with carried-over render');
       newLooksChecks.push(
         pass('new-carryover', '«Додати» carried the rendered proposal cover into the new look without re-rendering', carried && dupTryons.length === 0 ? [] : [
-          ...(carried ? [] : [`no pending Result with imagePath=${coverPath} on ${acceptedLookId}${acceptedVariantId ? `?v=${acceptedVariantId}` : ''}`]),
+          ...(carried ? [] : [`no pending Result with imagePath=${coverPath} on ${acceptedLookId ?? acceptedCapsuleId ?? 'unknown'}${acceptedVariantId ? `?v=${acceptedVariantId}` : ''}`]),
           ...(dupTryons.length ? [`${dupTryons.length} duplicate try-on job(s) queued`] : []),
         ]),
       );

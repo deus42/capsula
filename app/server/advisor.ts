@@ -74,6 +74,10 @@ export interface AdviceOutcome {
  * bottom 30 % 5 or lower; 9+ only for looks wearable today. Ratings made with an older scale are redone once.
  */
 export { SCORE_SCALE };
+/** Below this many shown looks the wardrobe is too small for a rank quota: scores follow an absolute scale instead. */
+export const SMALL_WARDROBE_LOOK_THRESHOLD = 12;
+/** The calibrated starter scale: a new account's few cohesive looks are not pushed down to fill a bottom quota. */
+const SMALL_SCALE_RULE = 'This wardrobe is still small (fewer than 12 looks), so do NOT rank by percentile and do NOT force any share of low scores. Score on an honest ABSOLUTE scale of harmony and versatility: cohesive, wearable looks and pieces that combine well score 7.5–9.0; a look with any TO BUY piece is still at most 8.0; 6.0 or lower ONLY for a genuine clash of colour, silhouette, season or formality, or for clearly poor versatility. Be honest: redundant near-duplicates, loud logos or prints and style mismatches still score low.';
 const SCALE_RULE = 'Score by RANK against the whole set (current scores of the others are shown as "rated N" / "score N"): top 10 % → 9–10, next 20 % → 8, middle 40 % → 6–7, bottom 30 % → 5 or lower, so the median is about 7. Be honest: redundant near-duplicates, loud logos or prints, poor versatility and style mismatches score low.';
 
 /** Items whose rating is missing, older than the item itself or made with an older scale: the agent looks at them (with photos). */
@@ -124,6 +128,9 @@ export function adviceDue(db: DB, at = Date.now()) {
 const piecesLine = (db: DB, slots: Slots) =>
   SLOT_KEYS.flatMap((k) => slots[k].map((r) => (r.kind === 'item' ? `${k}:${r.id}` : `${k}:${r.kind === 'need' ? 'TO BUY ' + (db.needs.find((n) => n.id === r.id)?.title ?? r.id) : r.id}`))).join(', ');
 
+/** The scoring rule for the advisor: the rank scale once the wardrobe has enough looks, the absolute starter scale before. */
+export const scaleRule = (lookCount: number) => (lookCount < SMALL_WARDROBE_LOOK_THRESHOLD ? SMALL_SCALE_RULE : SCALE_RULE);
+
 export function advisePrompt(db: DB, job: Job, attached: string[]) {
   const items = advisable(db);
   const prefs = db.profile.preferences;
@@ -142,6 +149,9 @@ export function advisePrompt(db: DB, job: Job, attached: string[]) {
   // So-so pieces (score under 6 or «варто замінити») are not built into new outfits (owner, 19.11).
   const weak = items.filter(weakPiece).map((i) => i.id);
   const unused = items.filter((i) => itemUsage(db, i.id).looks === 0 && !refused.has(i.id) && !weakPiece(i)).map((i) => i.id);
+  // Only scoreable looks count (an empty manual draft is no look to rank); crossing the threshold changes the rule for
+  // the looks scored from then on, while current-version scores stay as they are (looksToScore never redoes them).
+  const scale = scaleRule(looks.filter(hasPieces).length);
   return [
     `You are the Capsula wardrobe advisor running unattended. Answer with JSON only (schema enforced). Write every text in ${replyLanguage(db)}, short.`,
     focusLine(db),
@@ -149,11 +159,11 @@ export function advisePrompt(db: DB, job: Job, attached: string[]) {
     fitPromptBlock(db),
     job.instructions ? `What changed: ${job.instructions}` : '',
     '',
-    `1. items — rate ONLY these ids now: ${toRate.join(', ') || 'none'}. score 0–10 for style, how well it combines with the rest of the wardrobe, fit to the preferences and to the seasons of the capsules. ${SCALE_RULE} note: one sentence why. replace: a reason ONLY for a concrete conflict — a large logo or print against the minimal-branding preference, no capsule style it can fit, or wear/damage that the item's own notes state; colour or pattern alone is NEVER a reason (the owner chose them); never invent condition, material or fit; otherwise empty. replaceWith: when replace is set, a short title of what to buy instead (e.g. «Темно-синє трикотажне поло»), else empty.`,
+    `1. items — rate ONLY these ids now: ${toRate.join(', ') || 'none'}. score 0–10 for style, how well it combines with the rest of the wardrobe, fit to the preferences and to the seasons of the capsules. ${scale} note: one sentence why. replace: a reason ONLY for a concrete conflict — a large logo or print against the minimal-branding preference, no capsule style it can fit, or wear/damage that the item's own notes state; colour or pattern alone is NEVER a reason (the owner chose them); never invent condition, material or fit; otherwise empty. replaceWith: when replace is set, a short title of what to buy instead (e.g. «Темно-синє трикотажне поло»), else empty.`,
     attached.length ? `Pictures of the items to rate are attached, named by item id (${attached.length} files). They are generated catalogue reconstructions, NOT photos of the real garment: use them for colour and shape only; never read wear, stains, fading, material or condition from them.` : '',
     kept.length ? `The owner keeps and likes these items — never suggest replacing them, and do not score them down for taste: ${kept.join(', ')}.` : '',
     chosen.length ? `The owner chose these pieces himself (added by hand or bought) — never suggest replacing them: ${chosen.join(', ')}.` : '',
-    `2. looks — score ONLY these look ids now: ${toScore.join(', ') || 'none'} (the others are listed with their current score for comparison): 0–10 with ONE decimal for harmony of colours, silhouette, formality and season. ${SCALE_RULE} A look with any TO BUY piece is at most 8; 9+ only for looks that can be worn today; a near-duplicate of a stronger look scores low. weakItem: an item id in that look that clearly weakens it, and swapTo: an owned item id for the same slot that is clearly better and not already in the look; both empty if nothing is clearly better. why: one sentence.`,
+    `2. looks — score ONLY these look ids now: ${toScore.join(', ') || 'none'} (the others are listed with their current score for comparison): 0–10 with ONE decimal for harmony of colours, silhouette, formality and season. ${scale} A look with any TO BUY piece is at most 8; 9+ only for looks that can be worn today; a near-duplicate of a stronger look scores low. weakItem: an item id in that look that clearly weakens it, and swapTo: an owned item id for the same slot that is clearly better and not already in the look; both empty if nothing is clearly better. why: one sentence.`,
     `3. newLooks — up to 3 new outfits from owned item ids only. First, every item with no shown look yet (${unused.join(', ') || 'none'}) that fits a listed capsule gets one outfit; then items rated 7+ with 0–1 shown looks. Every outfit requires the id of a listed capsule whose style and season fits. If none fits, propose a new capsule in newCapsules. Each needs a bottom and shoes; at most one item per slot except accessories (max 2). why: which owned pieces it brings into use and why it works.`,
     `5. newNeeds — at most 2: a piece to BUY when a listed capsule clearly lacks something for its style and season (e.g. no warm layer, no fitting shoes) and no owned item can fill it. capsuleId, title (short ${replyLanguage(db)} name of the piece), category (${CATEGORIES.join(' | ')}), why (one sentence). Never repeat the open purchases or the declined purchases listed below. Usually empty.`,
     '4. newCapsules — at most 1, only when 3 or more strong outfits of one style and season are not covered by any listed capsule: a name, season (all | warm | transitional | cold), why and 3–5 looks (same rules). Usually empty.',

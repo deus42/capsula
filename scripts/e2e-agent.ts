@@ -160,6 +160,7 @@ async function main(): Promise<number> {
         replay,
         setUser: stack ? (id) => stack!.setUser(id) : undefined,
         engineStats: stack ? () => stack!.engine.stats : undefined,
+        hold: stack ? (kind) => stack!.engine.hold(kind) : undefined,
         serverLog: stack?.logFile,
         visionMax: args.visionMax,
         log,

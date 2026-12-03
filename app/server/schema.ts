@@ -405,6 +405,14 @@ export interface Job {
   startedAt?: string;
   finishedAt?: string;
   logPath?: string;
+  /**
+   * Provenance: queued by the free setup itself before any early exit (a setup photo's recognition and the catalogue
+   * pictures it makes, the approved purchases' pictures, the first looks, their try-ons and the one starter rating).
+   * Only such jobs may still enter after «Відкрити гардероб» early; everything else waits for Capsula Pro.
+   */
+  starter?: boolean;
+  /** The free-setup bucket this job was charged to (saved with the job; the ledger keeps one receipt per job). */
+  starterCharge?: 'identity' | 'identityRedo' | 'starterPhotos' | 'triageRerender' | 'capsuleBootstrap' | 'starterTryon';
 }
 
 export interface Result {
@@ -585,7 +593,10 @@ export interface IdentityDraft {
   face: HashedFile;
   noGlasses: boolean;
   hairstyle?: string;
+  /** The worker's own note on the portrait: kept for the logs, never shown on the review screen. */
   notes?: string;
+  /** The body photo shows the knees or lower legs (false: a hint asks for a head-to-shoe photo). */
+  bodyFullLength?: boolean;
   createdAt: string;
 }
 
@@ -635,11 +646,22 @@ export interface BootstrapCapsuleDraft {
   selected: boolean;
 }
 
+/** The free setup's buckets (accounts mode); quota.ts holds their caps. */
+export type StarterBucket = 'identity' | 'identityRedo' | 'starterPhotos' | 'triageRerender' | 'capsuleBootstrap' | 'starterTryon';
+export const STARTER_BUCKETS: StarterBucket[] = ['identity', 'identityRedo', 'starterPhotos', 'triageRerender', 'capsuleBootstrap', 'starterTryon'];
+/** A starter charge saved with the wardrobe until the ledger has its receipt: deleting the job never erases it. */
+export interface PendingStarterCharge { jobId: string; bucket: StarterBucket; amount: number }
+
 /** Resumable step-by-step onboarding state; proposals stay here until explicitly approved by the person. */
 export interface OnboardingState {
   /** Four steps since 29.11; 5 is the last step of the older five-step setup. */
   step?: 1 | 2 | 3 | 4 | 5;
   completedAt?: string;
+  /**
+   * «Відкрити гардероб» while the last starter try-ons and ratings still run: the person is in the wardrobe, new
+   * AI work waits for Capsula Pro, and the setup closes by itself (completedAt) once the starter work settles.
+   */
+  earlyExitedAt?: string;
   identityDraft?: IdentityDraft;
   capsulePrompt?: string;
   capsuleDrafts?: CapsuleDraft[];
@@ -651,6 +673,10 @@ export interface OnboardingState {
   /** Step 4: capsules approved and starter looks, try-ons and ratings started. */
   starterActivatedAt?: string;
   starterCapsuleIds?: string[];
+  /** The one starter rating finished: later edits never start another free one. */
+  starterAdvisedAt?: string;
+  /** Starter charges kept until the ledger receipts them (accounts mode); never sent to the browser. */
+  pendingCharges?: PendingStarterCharge[];
 }
 
 export interface DB {
@@ -858,6 +884,8 @@ export function validateDb(db: unknown): string | null {
     if (j.capsuleId && !has('capsules', j.capsuleId)) return `Завдання ${j.id}: немає підбірки`;
     for (const id of j.requiredItemIds ?? []) if (!has('items', id)) return `Завдання ${j.id}: немає речі ${id}`;
     if (j.retryOf && !has('jobs', j.retryOf)) return `Завдання ${j.id}: немає попередньої спроби`;
+    if (j.starter !== undefined && typeof j.starter !== 'boolean') return `Завдання ${j.id}: некоректна ознака стартового завдання`;
+    if (j.starterCharge !== undefined && !['identity', 'identityRedo', 'starterPhotos', 'triageRerender', 'capsuleBootstrap', 'starterTryon'].includes(j.starterCharge)) return `Завдання ${j.id}: невідомий стартовий ліміт`;
     if (j.resultId && !has('results', j.resultId)) return `Завдання ${j.id}: немає результату`;
     if (j.snapshot.identity && !validIdentity(j.snapshot.identity)) return `Завдання ${j.id}: некоректний оригінал зовнішності`;
   }
@@ -920,7 +948,11 @@ export function validateDb(db: unknown): string | null {
     if (o.step !== undefined && ![1, 2, 3, 4, 5].includes(o.step)) return 'Налаштування: невідомий крок';
     const strings = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === 'string');
     if (o.starterActivatedAt !== undefined && typeof o.starterActivatedAt !== 'string') return 'Налаштування: некоректна дата запуску';
+    if (o.earlyExitedAt !== undefined && (typeof o.earlyExitedAt !== 'string' || !Number.isFinite(Date.parse(o.earlyExitedAt)))) return 'Налаштування: некоректна дата виходу';
+    if (o.starterAdvisedAt !== undefined && (typeof o.starterAdvisedAt !== 'string' || !Number.isFinite(Date.parse(o.starterAdvisedAt)))) return 'Налаштування: некоректна дата стартової оцінки';
     if (o.starterCapsuleIds !== undefined && !strings(o.starterCapsuleIds)) return 'Налаштування: некоректні стартові капсули';
+    if (o.pendingCharges !== undefined && (!Array.isArray(o.pendingCharges) || o.pendingCharges.some((c) => !c || typeof c.jobId !== 'string' || !c.jobId
+      || !STARTER_BUCKETS.includes(c.bucket) || !Number.isInteger(c.amount) || c.amount < 1))) return 'Налаштування: некоректні стартові списання';
     if (o.bootstrapNote !== undefined && typeof o.bootstrapNote !== 'string') return 'Налаштування: некоректне побажання';
     if (o.bootstrapDrafts !== undefined) {
       if (!Array.isArray(o.bootstrapDrafts)) return 'Налаштування: пошкоджені пропозиції капсул';
@@ -940,6 +972,7 @@ export function validateDb(db: unknown): string | null {
     if (!fp || !bp || fp.source === 'generated' || bp.source === 'generated' || fp.kind === 'worn' || bp.kind === 'worn') return 'Чернетка опори повинна походити з власних оригіналів';
     if (![draft.original, draft.bodyOriginal, draft.body, draft.face].every(validHashedFile)) return 'Чернетка опори: некоректний файл';
     if (draft.original.path !== fp.path || draft.bodyOriginal.path !== bp.path) return 'Чернетка опори: шлях оригіналу не збігається';
+    if (draft.bodyFullLength !== undefined && typeof draft.bodyFullLength !== 'boolean') return 'Чернетка опори: некоректна ознака повного зросту';
   }
   if (!d.settings?.codexModel) return 'Налаштування: немає моделі Codex';
   return null;

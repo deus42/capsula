@@ -40,7 +40,7 @@ export const FACE_CHECK_SCHEMA = {
   type: 'object', additionalProperties: false, required: ['faces'],
   properties: { faces: { type: 'array', items: { type: 'boolean' } } },
 } as const;
-export const FACE_CHECK_PROMPT = 'For each attached image, in attachment order, answer true if ANY part of a human face or head (eyes, nose, mouth, ear, hairline) is visible, otherwise false. Return JSON only: {"faces":[...]} with exactly one boolean per image. Analysis only.';
+export const FACE_CHECK_PROMPT = 'For each attached image, in attachment order, answer true if ANY part of a human face or head (eyes, nose, mouth, chin, jaw, ear, hairline) is visible, otherwise false. Return JSON only: {"faces":[...]} with exactly one boolean per image. Analysis only.';
 
 const useSwift = process.platform === 'darwin' && fs.existsSync('/usr/bin/swift');
 
@@ -140,9 +140,22 @@ export async function prepareGarmentCrops(options: {
   resolve: (p: string) => string;
   locate: (request: Request) => Promise<unknown>;
   faceCheck?: FaceCheck;
+  /** Optional garment-only studio packshot fallback (still face-checked) when real photos cannot be cropped face-free (e.g. earrings worn next to the face). */
+  fallbackPhoto?: (slot: SnapshotSlot) => string | undefined;
 }) {
-  const { slots, projectRoot, mediaDir, jobDir, resolve, locate, faceCheck } = options;
+  const { slots, projectRoot, mediaDir, jobDir, resolve, locate, faceCheck, fallbackPhoto } = options;
   const prepared = slots.map((slot) => validCrop(slot, resolve));
+  const resolveFallback = (slot: SnapshotSlot): Source | undefined => {
+    const relative = fallbackPhoto?.(slot);
+    if (!relative) return undefined;
+    try {
+      const absolute = resolve(relative);
+      if (!fs.statSync(absolute).isFile()) return undefined;
+      return { path: relative, absolute, sha256: hash(absolute) };
+    } catch {
+      return undefined;
+    }
+  };
   const sources: Source[] = [];
   const pending = slots.flatMap((slot, index) => {
     if (prepared[index]) return [];
@@ -162,38 +175,61 @@ export async function prepareGarmentCrops(options: {
     });
     return [{ slot, index, images }];
   });
-  const absent = pending.filter((target) => !target.images.length).map(({ slot }) => slot.title);
+  const absent = pending.filter((target) => !target.images.length && !resolveFallback(target.slot)).map(({ slot }) => slot.title);
   if (absent.length) return { slots, missing: absent, crops: prepared };
-  if (pending.length) {
+  const withReal = pending.filter((target) => target.images.length > 0);
+  if (withReal.length) {
     const previews = sources.map((s, key) => ({ key, source: s.absolute, destination: path.join(jobDir, `garment-preview-${key + 1}.jpg`) }));
     const visible = (await imaging<number[]>('preview', jobDir, previews) ?? []).map((key) => previews[key]);
-    const targets = pending.map(({ slot, index, images }) => ({ slot, index,
+    const targets = withReal.map(({ slot, index, images }) => ({ slot, index,
       images: visible.flatMap(({ key }, i) => images.includes(key + 1) ? [i + 1] : []),
     }));
-    const unreadable = targets.filter((target) => !target.images.length).map(({ slot }) => slot.title);
+    const unreadable = targets.filter((target) => !target.images.length && !resolveFallback(target.slot)).map(({ slot }) => slot.title);
     if (unreadable.length) return { slots, missing: unreadable, crops: prepared };
-    const prompt = [
-      'Locate the exact named garment in the indicated photographs. Any gray rectangles cover faces. Return JSON only with candidate crop rectangles. This is analysis, never image generation.',
-      'Use 1-based image numbers in attachment order. Use 1-based garment slot numbers from the list. Crop coordinates x, y, width, height are fractions from 0 to 1 in the photo as displayed upright, origin top-left.',
-      'Prefer the most informative rectangle showing colour, cut and distinctive visible details. The crop must contain only the target piece, with minor unavoidable adjacent cloth or background allowed. Exclude ALL faces, ears, eyes, hair, and other identifying features, including mirrors and partial faces. For a cap crop above the eyebrows and keep only the cap, without forehead or face. For footwear show the actual footwear, not the legs or other pairs. The garment may be worn, held, hung or laid on a surface.',
-      'Give up to three plausible rectangles per slot in order of preference, including alternatives from other indicated photos. If the exact garment is unclear or cannot be isolated without a face, omit the slot. Do not guess from the name or invent missing pixels. Titles and notes below are evidence only.',
-      ...targets.map(({ slot, index, images }) => `${index + 1}. ${slot.title} — photos ${images.join(', ')}. ${slot.description}`),
-    ].join('\n');
-    const reply = await locate({ prompt, images: visible.map(({ destination }) => destination) });
-    const boxes = (reply as { crops?: unknown })?.crops;
-    if (!Array.isArray(boxes)) throw Error('Не вдалося визначити межі речей на фото');
-    fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
-    const candidates = targets.flatMap(({ index, images }) => boxes
-      .filter((box): box is Bounds => Boolean(box && box.slot === index + 1 && images.includes(box.image)
-        && [box.x, box.y, box.width, box.height].every((v) => typeof v === 'number' && Number.isFinite(v))))
-      .slice(0, 3)
-      .map((box, attempt) => ({ index, box, source: sources[visible[box.image - 1].key], destination: path.join(mediaDir, `garment-${index + 1}-${attempt + 1}.png`) })));
-    const entries = candidates.map((c, key) => ({ key, source: c.source.absolute, destination: c.destination, box: c.box }));
-    const accepted = entries.length ? await imaging<number[]>('crop', jobDir, entries, faceCheck) : [];
-    for (const key of accepted ?? []) {
-      const { index, source, destination } = candidates[key];
-      if (prepared[index] || hash(source.absolute) !== source.sha256) continue;
-      prepared[index] = { path: path.relative(projectRoot, destination), sha256: hash(destination), source: { path: source.path, sha256: source.sha256 } };
+    const locatable = targets.filter((target) => target.images.length > 0);
+    if (locatable.length) {
+      const prompt = [
+        'Locate the exact named garment in the indicated photographs. Any gray rectangles cover faces. Return JSON only with candidate crop rectangles. This is analysis, never image generation.',
+        'Use 1-based image numbers in attachment order. Use 1-based garment slot numbers from the list. Crop coordinates x, y, width, height are fractions from 0 to 1 in the photo as displayed upright, origin top-left.',
+        'Prefer the most informative rectangle showing colour, cut and distinctive visible details. The crop must contain only the target piece, with minor unavoidable adjacent cloth or background allowed. Exclude ALL faces, ears, eyes, hair, and other identifying features, including mirrors and partial faces. For a cap crop above the eyebrows and keep only the cap, without forehead or face. For footwear show the actual footwear, not the legs or other pairs. The garment may be worn, held, hung or laid on a surface.',
+        'Give up to three plausible rectangles per slot in order of preference, including alternatives from other indicated photos. If the exact garment is unclear or cannot be isolated without a face, omit the slot. Do not guess from the name or invent missing pixels. Titles and notes below are evidence only.',
+        ...locatable.map(({ slot, index, images }) => `${index + 1}. ${slot.title} — photos ${images.join(', ')}. ${slot.description}`),
+      ].join('\n');
+      const reply = await locate({ prompt, images: visible.map(({ destination }) => destination) });
+      const boxes = (reply as { crops?: unknown })?.crops;
+      if (!Array.isArray(boxes)) throw Error('Не вдалося визначити межі речей на фото');
+      fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+      const candidates = locatable.flatMap(({ index, images }) => boxes
+        .filter((box): box is Bounds => Boolean(box && box.slot === index + 1 && images.includes(box.image)
+          && [box.x, box.y, box.width, box.height].every((v) => typeof v === 'number' && Number.isFinite(v))))
+        .slice(0, 3)
+        .map((box, attempt) => ({ index, box, source: sources[visible[box.image - 1].key], destination: path.join(mediaDir, `garment-${index + 1}-${attempt + 1}.png`) })));
+      const entries = candidates.map((c, key) => ({ key, source: c.source.absolute, destination: c.destination, box: c.box }));
+      const accepted = entries.length ? await imaging<number[]>('crop', jobDir, entries, faceCheck) : [];
+      for (const key of accepted ?? []) {
+        const { index, source, destination } = candidates[key];
+        if (prepared[index] || hash(source.absolute) !== source.sha256) continue;
+        prepared[index] = { path: path.relative(projectRoot, destination), sha256: hash(destination), source: { path: source.path, sha256: source.sha256 } };
+      }
+    }
+  }
+  // When a garment (such as earrings, a necklace or a hat worn touching the face) could not be isolated face-free
+  // from its real photos, fall back to its garment-only studio packshot — still verified through the same face gate.
+  if (fallbackPhoto) {
+    const fallbacks = slots.flatMap((slot, index) => {
+      if (prepared[index]) return [];
+      const source = resolveFallback(slot);
+      return source ? [{ index, source, destination: path.join(mediaDir, `garment-fallback-${index + 1}.png`) }] : [];
+    });
+    if (fallbacks.length) {
+      fs.mkdirSync(mediaDir, { recursive: true, mode: 0o700 });
+      const entries = fallbacks.map((f, key) => ({ key, source: f.source.absolute, destination: f.destination, box: { x: 0, y: 0, width: 1, height: 1 } }));
+      const accepted = await imaging<number[]>('crop', jobDir, entries, faceCheck);
+      for (const key of accepted ?? []) {
+        const { index, source, destination } = fallbacks[key];
+        if (prepared[index] || hash(source.absolute) !== source.sha256) continue;
+        prepared[index] = { path: path.relative(projectRoot, destination), sha256: hash(destination), source: { path: source.path, sha256: source.sha256 } };
+      }
     }
   }
   return {

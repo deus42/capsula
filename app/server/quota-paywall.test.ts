@@ -317,3 +317,205 @@ test('paywall over HTTP: session shows the grant, 402 carries paywall fields, th
     child.kill();
   }
 });
+
+// ── Early exit (2.12): «Відкрити гардероб» while the last starter work runs ─────────────────────────────
+
+const earlyDb = (): DB => {
+  const db = emptyDb();
+  db.onboarding = { step: 4, starterActivatedAt: '2026-12-02T10:00:00.000Z', starterCapsuleIds: [], earlyExitedAt: '2026-12-02T10:05:00.000Z' };
+  return db;
+};
+const queuedJob = (id: string, extra: Partial<DB['jobs'][number]>): DB['jobs'][number] =>
+  ({ id, lookVersion: 1, snapshot: { lookName: id, slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'queued', origin: 'site', createdAt: '2026-12-02T10:06:00.000Z', ...extra }) as DB['jobs'][number];
+const snapshot = (db: DB) => new Map(db.jobs.map((j) => [j.id, { kind: j.kind, state: j.state, lookId: j.lookId, variantId: j.variantId, lookVersion: j.lookVersion, starter: j.starter }] as const));
+
+test('early exit: the session and every new request ask for Capsula Pro; the runner\'s wake-ups (no wardrobe passed) do not', (t) => {
+  const { usage } = ledger(t);
+  const quota = accountQuota(quotaConfigFromEnv({}), usage, 'early-account', false);
+  const db = earlyDb();
+  assert.equal(quota.earlyExited(db), true);
+  assert.equal(quota.paywallRequired(db), true);
+  assert.equal(quota.status(db).paywallRequired, true, '/api/session shows the paywall');
+  assert.equal(quota.paywallRequired(), false, 'without a wardrobe (the runner resuming starter try-ons) only a finished setup counts');
+  assert.equal(quota.onboardingGrant(db)!.active, true, 'the grant itself is still open for the background follow-ups');
+  for (const kind of ['tryon', 'packshot', 'intake', 'styling', 'advice'] as const) assert.throws(() => quota.admit(db, kind), isPaywall(), kind);
+  assert.throws(() => quota.admitUpload(db, true), isPaywall());
+  assert.throws(() => quota.admitUpload(db, false), isPaywall());
+  assert.throws(() => quota.admitRerender(db), isPaywall());
+  for (const bucket of ['identity', 'identityRedo', 'starterPhotos', 'triageRerender', 'capsuleBootstrap', 'starterTryon'] as const) assert.throws(() => quota.admitOnboarding(db, bucket), isPaywall(), bucket);
+
+  // The runner closes the setup (completedAt): fail-closed, the wardrobe alone already holds the paywall, even before
+  // the ledger is told (a crash between the two writes), and the grant is over.
+  db.onboarding!.completedAt = '2026-12-02T10:30:00.000Z';
+  assert.equal(quota.earlyExited(db), false);
+  assert.equal(quota.paywallRequired(db), true, 'the wardrobe\'s completedAt alone closes the grant (fail-closed)');
+  assert.equal(quota.grantActive(db), false);
+  assert.equal(quota.onboardingGrant(db)!.completed, true);
+  for (const bucket of ['starterTryon', 'starterPhotos'] as const) assert.throws(() => quota.admitOnboarding(db, bucket), isPaywall(), bucket);
+  assert.equal(quota.paywallRequired(), false, 'the ledger alone does not know yet');
+  // A session read heals the ledger (idempotent).
+  assert.equal(quota.status(db).paywallRequired, true);
+  assert.ok(usage.getPlan('early-account')!.onboardingCompletedAt, 'the session read closed the ledger');
+  assert.equal(quota.reconcileOnboarding(db), false, 'nothing left to heal');
+  quota.completeOnboarding();
+  assert.equal(quota.paywallRequired(db), true);
+  assert.equal(quota.paywallRequired(), true);
+
+  // pro and the owner are never held by an early exit.
+  const pro = accountQuota(quotaConfigFromEnv({}), usage, 'early-pro', false);
+  pro.setPlan('pro');
+  assert.equal(pro.paywallRequired(earlyDb()), false);
+  pro.admit(earlyDb(), 'styling');
+  const owner = accountQuota(quotaConfigFromEnv({}), usage, 'early-owner', true);
+  assert.equal(owner.paywallRequired(earlyDb()), false);
+  owner.admitOnboarding(earlyDb(), 'starterTryon');
+});
+
+test('early exit: inside a write only the starter follow-ups enter — a woken starter try-on and the first rating; uploads, pictures, try-ons and searches are dropped', (t) => {
+  const { usage } = ledger(t);
+  const quota = accountQuota(quotaConfigFromEnv({}), usage, 'early-trim', false);
+  const db = earlyDb();
+  db.jobs.push(queuedJob('J-wait', { kind: 'tryon', lookId: 'L-1', state: 'needs_data', starter: true }));
+  const before = snapshot(db);
+  // The concept picture arrived: the waiting try-on is replaced by a queued one (same look and version).
+  db.jobs = db.jobs.filter((j) => j.id !== 'J-wait');
+  db.jobs.push(
+    queuedJob('J-wake', { kind: 'tryon', lookId: 'L-1', starter: true }),
+    queuedJob('J-adv', { kind: 'advise', lookVersion: 0, starter: true }),
+    queuedJob('J-new-try', { kind: 'tryon', lookId: 'L-2' }),
+    queuedJob('J-pk', { kind: 'packshot', itemId: 'W-1', lookVersion: 0 }),
+    queuedJob('J-in', { kind: 'intake', lookVersion: 0 }),
+    queuedJob('J-disc', { kind: 'discover', lookVersion: 0 }),
+    queuedJob('J-shop', { kind: 'shopsearch', lookVersion: 0 }),
+    queuedJob('J-park', { kind: 'tryon', lookId: 'L-3', state: 'needs_data' }),
+  );
+  const charges: [string, number][] = [];
+  const dropped = quota.trim(db, before, charges as never);
+  assert.deepEqual(dropped.sort(), ['J-disc', 'J-in', 'J-new-try', 'J-park', 'J-pk', 'J-shop']);
+  assert.deepEqual(db.jobs.map((j) => j.id).sort(), ['J-adv', 'J-wake']);
+  assert.deepEqual(charges, [], 'a woken try-on replaces a waiting one: nothing more is spent');
+
+  // A second rating after the starter one is not a follow-up.
+  const again = earlyDb();
+  again.jobs.push(queuedJob('J-adv-1', { kind: 'advise', lookVersion: 0, state: 'done', createdAt: '2026-12-02T10:02:00.000Z', starter: true }));
+  const before2 = snapshot(again);
+  again.jobs.push(queuedJob('J-adv-2', { kind: 'advise', lookVersion: 0, starter: true }));
+  assert.deepEqual(quota.trim(again, before2), ['J-adv-2']);
+});
+
+test('HIGH 1: after an early exit only job.starter follow-ups enter: a finishing setup photo\'s pictures, a woken starter try-on, one starter rating', (t) => {
+  const { usage } = ledger(t);
+  const quota = accountQuota(quotaConfigFromEnv({}), usage, 'early-provenance', false);
+  // (a) a setup photo recognised after the early exit keeps its new catalogue pictures; an edit's picture goes.
+  const a = earlyDb();
+  const beforeA = snapshot(a);
+  a.jobs.push(queuedJob('J-pk-starter', { kind: 'packshot', itemId: 'W-1', lookVersion: 0, starter: true }), queuedJob('J-pk-edit', { kind: 'packshot', itemId: 'W-2', lookVersion: 0 }));
+  assert.deepEqual(quota.trim(a, beforeA), ['J-pk-edit']);
+  // (b) a woken try-on enters only when it replaces a waiting STARTER try-on; another waking one keeps waiting (no AI).
+  const b = earlyDb();
+  b.jobs.push(queuedJob('J-w1', { kind: 'tryon', lookId: 'L-1', state: 'needs_data', starter: true }), queuedJob('J-w2', { kind: 'tryon', lookId: 'L-2', state: 'needs_data' }));
+  const beforeB = snapshot(b);
+  b.jobs = [queuedJob('J-n1', { kind: 'tryon', lookId: 'L-1', starter: true }), queuedJob('J-n2', { kind: 'tryon', lookId: 'L-2' }), queuedJob('J-n3', { kind: 'tryon', lookId: 'L-3', starter: true })];
+  // The wake comes from the runner's own write (or a cancellation opening queue room): see H1 for an edit's write.
+  assert.deepEqual(quota.trim(b, beforeB, undefined, { starterWake: true }), ['J-n3'], 'a starter-tagged try-on that woke nothing is new work');
+  assert.equal(b.jobs.find((j) => j.id === 'J-n1')!.state, 'queued');
+  assert.equal(b.jobs.find((j) => j.id === 'J-n2')!.state, 'needs_data', 'the non-starter one keeps waiting, it never runs');
+  // (c) at most one starter rating, none once one finished (a deleted job row makes no room), never an edit's rating.
+  const c = earlyDb();
+  const beforeC = snapshot(c);
+  c.jobs.push(queuedJob('J-edit-adv', { kind: 'advise', lookVersion: 0 }));
+  assert.deepEqual(quota.trim(c, beforeC), ['J-edit-adv'], 'an item edit\'s rating is suppressed');
+  const c2 = earlyDb();
+  const beforeC2 = snapshot(c2);
+  c2.jobs.push(queuedJob('J-s1', { kind: 'advise', lookVersion: 0, starter: true }), queuedJob('J-s2', { kind: 'advise', lookVersion: 0, starter: true }));
+  assert.deepEqual(quota.trim(c2, beforeC2), ['J-s2'], 'one starter rating at most');
+  const c3 = earlyDb();
+  c3.onboarding!.starterAdvisedAt = '2026-12-02T10:10:00.000Z';
+  const beforeC3 = snapshot(c3);
+  c3.jobs.push(queuedJob('J-s3', { kind: 'advise', lookVersion: 0, starter: true }));
+  assert.deepEqual(quota.trim(c3, beforeC3), ['J-s3'], 'the starter rating already finished: none again, even with its job row deleted');
+});
+
+test('early exit over routes: «Відкрити гардероб» with one try-on ready opens early (no ledger close), every new request is 402, «Це я? — Ні» still works', async (t) => {
+  const { dir, usage } = ledger(t);
+  const tenants = createTenants({ projectRoot: dir, dataDir: dir, seed: emptyDb, codexBin: '/usr/bin/false', quota: { cfg: quotaConfigFromEnv({}), usage } });
+  t.after(() => tenants.stopAll());
+  const a = tenants.forUser('user-early-a');
+  const other = tenants.forUser('user-early-b');
+  a.runner.stop();
+  other.runner.stop();
+  const ca: Ctx = { ...a.ctx, drain: () => undefined };
+  const call = (method: string, p: string, body: Record<string, unknown> = {}) => dispatch(ca, method, p, body) as Promise<any>;
+  const at = '2026-12-02T10:00:00.000Z';
+  const slots = { top: [], layer: [], bottom: [], shoes: [], accessories: [] };
+  await a.store.mutate((db) => {
+    db.capsules.push({ id: 'C-1', rev: 1, kind: 'capsule', name: 'Smart Casual', season: 'all', description: '', situations: [], favorite: false, lookIds: ['L-1', 'L-2'], origin: 'agent', createdAt: at, updatedAt: at } as never);
+    for (const id of ['L-1', 'L-2']) db.looks.push({ id, rev: 1, capsuleId: 'C-1', name: id, slots, version: 1, versions: [{ version: 1, slots, at }], favorite: false, origin: 'agent', createdAt: at, updatedAt: at } as never);
+    db.jobs.push(
+      { id: 'J-sl', kind: 'starter_looks', lookVersion: 0, snapshot: { lookName: 'x', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'done', origin: 'site', createdAt: at } as never,
+      { id: 'J-t1', kind: 'tryon', lookId: 'L-1', lookVersion: 1, snapshot: { lookName: 'L-1', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'running', origin: 'site', createdAt: at } as never,
+    );
+    db.onboarding = { step: 4, starterActivatedAt: at, starterCapsuleIds: ['C-1'] };
+    // The person the profile shows: a try-on made of them counts as ready (the look cards' rule).
+    db.photos.push({ id: 'P-me', kind: 'base', path: 'media/me.png', originalName: 'me.png', source: 'upload', createdAt: at } as never);
+    db.profile.basePhotoIds = ['P-me'];
+  });
+  // Nothing ready yet: still 409.
+  await assert.rejects(call('PATCH', '/api/onboarding', { complete: true }), (e: HttpError) => e.status === 409);
+  assert.equal(a.store.read().onboarding?.earlyExitedAt, undefined);
+  // One starter try-on is in: the person may go in early.
+  await a.store.mutate((db) => {
+    db.jobs.push({ id: 'J-t0', kind: 'tryon', lookId: 'L-2', lookVersion: 1, snapshot: { lookName: 'L-2', slots: [], basePhotoIds: ['P-me'], basePhotoPaths: [] }, instructions: '', state: 'done', origin: 'site', createdAt: at } as never);
+    db.results.push({ id: 'R-1', jobId: 'J-t0', lookId: 'L-2', lookVersion: 1, imagePath: 'media/r1.png', tool: 'x', model: 'x', prompt: '', sources: [], usedItemPhotos: true, review: 'pending', favorite: false, createdAt: at } as never);
+  });
+  const out = await call('PATCH', '/api/onboarding', { complete: true });
+  assert.equal(out.backgroundFinishing, true);
+  assert.ok(out.earlyExitedAt);
+  assert.equal(out.completedAt, undefined);
+  assert.equal(usage.getPlan('user-early-a')!.onboardingCompletedAt, null, 'the ledger closes only when the starter work settles');
+  assert.equal(a.quota!.status(a.store.read()).paywallRequired, true);
+  assert.equal(other.quota!.paywallRequired(other.store.read()), false, 'another account is untouched');
+
+  await assert.rejects(upload(ca, new URLSearchParams({ kind: 'intake', intent: 'garments' }), await noisePng(), 'late.png'), isPaywall());
+  await assert.rejects(upload(ca, new URLSearchParams({ kind: 'base' }), await noisePng(), 'base.png'), isPaywall());
+  for (const [method, p, body] of [
+    ['POST', '/api/discover', { prompt: 'more' }],
+    ['POST', '/api/jobs', { lookId: 'L-2' }],
+    ['POST', '/api/onboarding/bootstrap-capsules', {}],
+    ['POST', '/api/identity/prepare', { facePhotoId: 'P-x', bodyPhotoId: 'P-x' }],
+    ['POST', '/api/stores/find', {}],
+  ] as [string, string, Record<string, unknown>][]) await assert.rejects(call(method, p, body), isPaywall(), `${method} ${p}`);
+  await assert.rejects(call('POST', '/api/results/R-1/review', { decision: 'rework', reason: 'garment' }), isPaywall(), 'a re-run is new AI work');
+  assert.ok(!a.store.read().jobs.some((j) => j.kind === 'discover'), 'nothing was queued');
+
+  // «Це я? — Ні» is no AI work: it hides the render and answers 200.
+  const rejected = await call('POST', '/api/results/R-1/review', { decision: 'rework', reason: 'face' });
+  assert.equal(rejected.result.review, 'rework');
+  assert.ok(rejected.result.hiddenAt);
+  assert.equal(rejected.retry, undefined);
+  // Asking again while the try-on still runs keeps the early exit.
+  assert.equal((await call('PATCH', '/api/onboarding', { complete: true })).backgroundFinishing, true);
+});
+
+test('early exit: the runner closes the setup and the ledger once the starter work settles (after a finished job and on recover)', async (t) => {
+  const { dir, usage } = ledger(t);
+  const tenants = createTenants({ projectRoot: dir, dataDir: dir, seed: emptyDb, codexBin: '/usr/bin/false', quota: { cfg: quotaConfigFromEnv({}), usage } });
+  t.after(() => tenants.stopAll());
+  const a = tenants.forUser('user-early-run');
+  const at = '2026-12-02T10:00:00.000Z';
+  // The last starter job (the first rating) is still queued: nothing closes on recover.
+  await a.store.mutate((db) => {
+    db.onboarding = { step: 4, starterActivatedAt: at, starterCapsuleIds: [], earlyExitedAt: at };
+    db.jobs.push({ id: 'J-adv', kind: 'advise', lookVersion: 0, snapshot: { lookName: 'Порадник', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: 'Перші образи', state: 'queued', origin: 'site', createdAt: at, starter: true } as never);
+  });
+  await a.runner.recover();
+  assert.equal(a.store.read().onboarding?.completedAt, undefined);
+  assert.equal(usage.getPlan('user-early-run')!.onboardingCompletedAt, null);
+  // It runs (and fails: no Codex here) — a finished job settles the setup.
+  await a.runner.drain();
+  const db = a.store.read();
+  assert.equal(db.jobs.find((j) => j.id === 'J-adv')?.state, 'error');
+  assert.ok(db.onboarding?.completedAt, 'closed by the runner');
+  assert.ok(usage.getPlan('user-early-run')!.onboardingCompletedAt, 'the ledger is closed after the write');
+  assert.equal(a.quota!.paywallRequired(db), true);
+});

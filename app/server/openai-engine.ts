@@ -51,7 +51,7 @@ export function openAIConfigFromEnv(env: NodeJS.ProcessEnv): OpenAIConfig | null
     textModel,
     imageModel,
     tryonQuality: env.OPENAI_TRYON_QUALITY?.trim() || 'high',
-    packshotQuality: env.OPENAI_PACKSHOT_QUALITY?.trim() || 'medium',
+    packshotQuality: env.OPENAI_PACKSHOT_QUALITY?.trim() || 'high',
     baseURL: (env.OPENAI_BASE_URL?.trim() || 'https://api.openai.com/v1').replace(/\/$/, ''),
     prices: pricesFromEnv(env.OPENAI_PRICES),
   };
@@ -158,7 +158,7 @@ export function createOpenAIEngine(cfg: OpenAIConfig) {
     },
 
     /** One PNG at `resultFile`: an edit of the reference images, or a fresh generation when there are none. */
-    async image(req: { prompt: string; images: string[]; resultFile: string; packshot: boolean; logFile?: string }): Promise<{ ok: boolean; err?: string; usage?: Usage }> {
+    async image(req: { prompt: string; images: string[]; resultFile: string; packshot: boolean; logFile?: string }): Promise<{ ok: boolean; err?: string; usage?: Usage; notes?: string }> {
       const size = req.packshot ? '1024x1024' : '1024x1536';
       const quality = req.packshot ? cfg.packshotQuality : cfg.tryonQuality;
       log(req.logFile, { call: req.images.length ? 'images/edits' : 'images/generations', model: cfg.imageModel, size, quality, images: req.images.map((p) => path.basename(p)) });
@@ -188,7 +188,7 @@ export function createOpenAIEngine(cfg: OpenAIConfig) {
         log(req.logFile, { status: res.status, error: err });
         return { ok: false, err };
       }
-      const data = (await res.json()) as { data?: { b64_json?: string }[]; usage?: { input_tokens?: number; output_tokens?: number } };
+      const data = (await res.json()) as { data?: { b64_json?: string; revised_prompt?: string }[]; usage?: { input_tokens?: number; output_tokens?: number } };
       const inputTokens = data.usage?.input_tokens ?? 0;
       const outputTokens = data.usage?.output_tokens ?? 0;
       const usage = { inputTokens, outputTokens, costUsd: imageCost(inputTokens, outputTokens) };
@@ -198,7 +198,9 @@ export function createOpenAIEngine(cfg: OpenAIConfig) {
       const png = Buffer.from(b64, 'base64');
       if (detectImageType(png) !== 'png') return { ok: false, err: 'OpenAI повернув не PNG', usage };
       fs.writeFileSync(req.resultFile, png);
-      return { ok: true, usage };
+      // The model's own text about the picture (internal: kept in the data for the logs, never shown).
+      const notes = data.data?.[0]?.revised_prompt?.trim();
+      return { ok: true, usage, ...(notes ? { notes: notes.slice(0, 600) } : {}) };
     },
   };
 }

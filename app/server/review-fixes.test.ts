@@ -431,7 +431,9 @@ test('review 8: at the photo cap a repeat returns the photo already saved (no 40
 test('review 4, 10, 11: the finish button waits for the activation, the admin switches plans, the triage grid keeps its rows, server texts read in English', () => {
   const setup = fs.readFileSync(path.join(APP, 'src', 'pages', 'Setup.tsx'), 'utf8');
   assert.match(setup, /const settling = starterActivationPending\(db\);/);
-  assert.match(setup, /disabled=\{settling\} data-testid="setup-finish-btn"/);
+  // Since 2.12 the button opens early, once the first looks are composed and one try-on is in (canEnterWardrobeEarly).
+  assert.match(setup, /const canEnterEarly = canEnterWardrobeEarly\(db\);/);
+  assert.match(setup, /disabled=\{!canEnterEarly\} data-testid="setup-finish-btn"/);
   assert.match(setup, /const ok = await act\(\(\) => api\('PATCH', '\/api\/onboarding', \{ complete: true \}\)\);\s*if \(ok\) go\('\/home'\);/);
   assert.match(setup, /disabled=\{Boolean\(sending\)\} onClick=\{\(\) => void approve\(\)\} data-testid="upload-approve-btn"/, 'repeat photos at cap are not blocked client-side');
   assert.match(setup, /className="quiet-toggle" onClick=\{leave\}>\{t\('Вийти в гардероб'\)\}/, 'the non-finishing escape stays clickable');
@@ -643,4 +645,151 @@ test('live Wave 1 fix: transient connection error on packshot auto-retries once 
   assert.equal(calls, 2, 'auto-retried once after transient connection error');
   assert.equal(store.read().jobs.find((j) => j.id === 'J-pk')?.state, 'done');
   assert.ok(store.read().items.find((i) => i.id === 'T1')?.packshotId);
+});
+
+// ── 2.12 polish: prompt hardening, calibrated starter scores, Codex effort and concurrency, packshot quality ──
+
+test('2.12 prompts: try-ons keep hips, thighs, waist and shoulders, never garble lettering, keep boot height and show belts; packshots keep cropped lengths', async () => {
+  const { buildPrompt, buildPackshotPrompt } = await import('./runner.ts');
+  const identity = { sourcePhotoId: 'P-me', original: { path: 'media/me.png', sha256: 'a'.repeat(64) }, face: { path: 'media/face.png', sha256: 'b'.repeat(64) }, body: { path: 'media/body.png', sha256: 'c'.repeat(64) }, approvedPortrait: { approvedAt: at, provisional: false }, preserveHeadAngle: false, noGlasses: true, confirmedAt: at };
+  const slot = (s: 'top' | 'bottom' | 'shoes' | 'accessories', title: string) => ({ slot: s, kind: 'item' as const, id: title, title, description: '', owned: true, photoPaths: [`media/${title}.png`] });
+  const tryon = job('J-try', { kind: 'tryon', state: 'queued', snapshot: { lookName: 'Office', slots: [slot('top', 'Navy polo'), slot('bottom', 'Black chinos'), slot('shoes', 'Chelsea boots'), slot('accessories', 'Brown belt')], basePhotoIds: ['P-me'], basePhotoPaths: [], identity } as never });
+  const prompt = buildPrompt(tryon, '/tmp/result.png');
+  assert.match(prompt, /hip width, thigh volume/);
+  assert.match(prompt, /dark colours, tailored cuts/);
+  assert.match(prompt, /never slim the hips, thighs or waist, never narrow the shoulders and never elongate the legs/);
+  assert.match(prompt, /omit tiny unreadable text inside small crests/);
+  assert.match(prompt, /instead of garbled, invented or pseudo characters/);
+  assert.match(prompt, /exact footwear silhouette and shaft height/);
+  assert.match(prompt, /every listed belt, bag, watch or other accessory is clearly and naturally visible/);
+  const noShoes = buildPrompt(job('J-top', { kind: 'tryon', state: 'queued', snapshot: { lookName: 'Top', slots: [slot('top', 'Tee'), slot('bottom', 'Shorts')], basePhotoIds: ['P-me'], basePhotoPaths: [], identity } as never }), '/tmp/r.png');
+  assert.doesNotMatch(noShoes, /shaft height/, 'no footwear line when the look shows no shoes or accessories');
+  // LOW 4: a look with an accessory but no shoes gets the accessory line and never the footwear one.
+  const beltNoShoes = buildPrompt(job('J-belt', { kind: 'tryon', state: 'queued', snapshot: { lookName: 'Belted', slots: [slot('top', 'Tee'), slot('bottom', 'Chinos'), slot('accessories', 'Belt')], basePhotoIds: ['P-me'], basePhotoPaths: [], identity } as never }), '/tmp/r.png');
+  assert.doesNotMatch(beltNoShoes, /footwear silhouette|shaft height|toe shape and sole/, 'no conflicting footwear instruction without shoes');
+  assert.match(beltNoShoes, /No shoes, socks or other footwear are permitted/);
+  assert.match(beltNoShoes, /every listed belt, bag, watch or other accessory/);
+  assert.doesNotMatch(buildPrompt(job('J-shoes', { kind: 'tryon', state: 'queued', snapshot: { lookName: 'Shoes', slots: [slot('top', 'Tee'), slot('bottom', 'Chinos'), slot('shoes', 'Loafers')], basePhotoIds: ['P-me'], basePhotoPaths: [], identity } as never }), '/tmp/r.png'), /every listed belt/, 'no accessory line without accessories');
+
+  const packshot = job('J-pk', { kind: 'packshot', itemId: 'W-cap', lookVersion: 0, state: 'queued', snapshot: { lookName: 'Capris', slots: [slot('bottom', 'Linen capris')], basePhotoIds: [], basePhotoPaths: [] } });
+  const pk = buildPackshotPrompt(packshot, '/tmp/result.png');
+  // LOW 4: legs only for trousers, shorts and capris; skirts keep waist, drape and their exact length.
+  assert.match(pk, /For trousers, shorts and capris, give each leg its own rounded cross-section/);
+  assert.match(pk, /keep the exact hem length/);
+  assert.match(pk, /For skirts, preserve the natural waist, the drape and the exact mini, midi or maxi length; never split a skirt into legs/);
+  assert.doesNotMatch(pk, /Dress an invisible lower body\. Show a shaped waistband, seat and hips\. Give each leg/, 'the leg rule is no longer unconditional');
+  assert.match(pk, /never extended into full-length trousers/);
+  assert.match(pk, /high-detail studio texture/);
+  assert.match(pk, /hardware \(buttons, zips, buckles, eyelets, rivets\)/);
+});
+
+test('2.12 advisor: fewer than 12 looks score on the absolute starter scale, 12 or more keep the rank quota', async () => {
+  const { advisePrompt, SMALL_WARDROBE_LOOK_THRESHOLD, scaleRule } = await import('./advisor.ts');
+  const { siteLooks } = await import('../src/lib.ts');
+  assert.equal(SMALL_WARDROBE_LOOK_THRESHOLD, 12);
+  const db = emptyDb();
+  wardrobe(db);
+  const advise = job('J-adv', { kind: 'advise', lookVersion: 0, state: 'queued', snapshot: { lookName: 'Порадник', slots: [], basePhotoIds: [], basePhotoPaths: [] } });
+  assert.equal(siteLooks(db).length, 8);
+  const small = advisePrompt(db, advise, []);
+  assert.match(small, /do NOT rank by percentile and do NOT force any share of low scores/);
+  assert.match(small, /cohesive, wearable looks and pieces that combine well score 7\.5–9\.0/);
+  assert.match(small, /a look with any TO BUY piece is still at most 8\.0/);
+  assert.match(small, /6\.0 or lower ONLY for a genuine clash of colour, silhouette, season or formality/);
+  assert.doesNotMatch(small, /bottom 30 %/, 'no forced low-score quota for a starter wardrobe');
+
+  // LOW 3: empty manual drafts are no looks to rank — 8 scoreable + 4 empty drafts still score on the starter scale.
+  const { looksToScore } = await import('./advisor.ts');
+  const { SCORE_SCALE } = await import('../src/lib.ts');
+  const empty = slotsOf({});
+  const drafts = [1, 2, 3, 4].map((i) => look(`L-draft${i}`, empty));
+  db.looks.push(...drafts);
+  db.capsules[0].lookIds = db.looks.map((l) => l.id);
+  assert.equal(siteLooks(db).length, 12, 'twelve shown looks, four of them empty drafts');
+  assert.match(advisePrompt(db, advise, []), /do NOT rank by percentile/, 'empty drafts never push a starter wardrobe onto the rank quota');
+  db.looks = db.looks.filter((l) => !l.id.startsWith('L-draft'));
+  db.capsules[0].lookIds = db.looks.map((l) => l.id);
+  // Scores of the current versions stay frozen when the wardrobe crosses twelve: only the new looks are scored.
+  for (const l of db.looks) l.advice = { score: 8.2, why: 'ok', version: l.version, scale: SCORE_SCALE };
+
+  // Twelve distinct looks: the rank scale applies again, unchanged.
+  for (let i = 1; i <= 4; i++) db.looks.push(look(`L${8 + i}`, slotsOf({ top: [ref(`I${i}`)], bottom: [ref('B1')], shoes: [ref('S1')] })));
+  db.capsules[0].lookIds = db.looks.map((l) => l.id);
+  assert.equal(siteLooks(db).length, 12);
+  assert.deepEqual(looksToScore(db).map((l) => l.id).sort(), ['L10', 'L11', 'L12', 'L9'], 'the eight starter scores are not redone on the rank scale');
+  const large = advisePrompt(db, advise, []);
+  assert.match(large, /Score by RANK against the whole set .*top 10 % → 9–10, next 20 % → 8, middle 40 % → 6–7, bottom 30 % → 5 or lower/);
+  assert.doesNotMatch(large, /do NOT rank by percentile/);
+  assert.equal(scaleRule(11), scaleRule(0));
+  assert.notEqual(scaleRule(11), scaleRule(12));
+});
+
+test('2.12 Codex: image workers and micro checks run at low effort, styling keeps the configured one', async () => {
+  const { codexReasoningEffort } = await import('./runner.ts');
+  for (const kind of ['identity_prep', 'packshot', 'tryon', 'face-check', 'head-bounds', 'garment-bounds', 'visual-dedup', 'visual-dedup-2']) {
+    assert.equal(codexReasoningEffort(kind, 'high'), 'low', kind);
+  }
+  for (const kind of ['advise', 'intake', 'discover', 'shopsearch', 'storefind', 'wearreview', 'fit_analysis', 'capsule_bootstrap', 'starter_looks', 'capsule_plan', 'capsule_match', 'analyze']) {
+    assert.equal(codexReasoningEffort(kind, 'xhigh'), 'xhigh', kind);
+    assert.equal(codexReasoningEffort(kind, 'medium'), 'medium', kind);
+  }
+  const src = fs.readFileSync(path.join(APP, 'server', 'runner.ts'), 'utf8');
+  assert.doesNotMatch(src, /model_reasoning_effort="\$\{settings\.reasoningEffort\}"/, 'every Codex call goes through codexReasoningEffort');
+  assert.equal(src.match(/model_reasoning_effort="\$\{codexReasoningEffort\(/g)?.length, 4, 'codexJson, analyses, identity and image jobs');
+});
+
+test('2.12 runner: one wardrobe runs up to four jobs at once by default (the server limiter still caps the total)', async (t) => {
+  const { createStore } = await import('./store.ts');
+  const { createRunner, createLimiter } = await import('./runner.ts');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capsula-concurrency-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, 'media'), { recursive: true });
+  const store = createStore(dir, emptyDb);
+  const pieces = 6;
+  for (let i = 1; i <= pieces; i++) fs.writeFileSync(path.join(dir, 'media', `t${i}.png`), await noisePng());
+  await store.mutate((db) => {
+    assert.equal(db.settings.concurrency, undefined, 'no setting: the default applies');
+    for (let i = 1; i <= pieces; i++) {
+      db.photos.push({ id: `P-t${i}`, kind: 'item', path: `media/t${i}.png`, originalName: `t${i}.png`, source: 'upload', createdAt: at } as DB['photos'][number]);
+      db.items.push(item(`T${i}`, 'tees', { photoIds: [`P-t${i}`] }));
+      db.jobs.push(job(`J-pk${i}`, { kind: 'packshot', itemId: `T${i}`, lookVersion: 0, state: 'queued', snapshot: { lookName: `T${i}`, slots: [{ slot: 'top', kind: 'item', id: `T${i}`, title: `T${i}`, description: '', owned: true, photoPaths: [`media/t${i}.png`], originalPhotoPaths: [`media/t${i}.png`] }], basePhotoIds: [], basePhotoPaths: [] } }));
+    }
+  });
+  const run = async (limiter?: ReturnType<typeof createLimiter>) => {
+    let inFlight = 0;
+    let peak = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const engine = {
+      label: 'mock',
+      imageLabel: 'mock-img',
+      json: async () => ({ reply: { faces: [false], crops: [{ slot: 1, image: 1, x: 0.05, y: 0.05, width: 0.9, height: 0.9 }] } }),
+      image: async (req: { resultFile: string }) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        if (peak >= (limiter ? 2 : 4)) release();
+        await gate;
+        fs.writeFileSync(req.resultFile, await noisePng(256, 256));
+        inFlight -= 1;
+        return { ok: true };
+      },
+    } as never;
+    const runner = createRunner(store, dir, '/usr/bin/false', { engine, limiter, weeklyDelayMs: 60_000 });
+    t.after(() => runner.stop());
+    setTimeout(() => release(), 20_000).unref();
+    await runner.drain();
+    return peak;
+  };
+  assert.equal(await run(), 4, 'four of six packshots ran at once');
+  assert.ok(store.read().jobs.every((j) => j.state === 'done'));
+  await store.mutate((db) => { for (const j of db.jobs) { j.state = 'queued'; delete j.finishedAt; } for (const i of db.items) delete i.packshotId; });
+  assert.equal(await run(createLimiter(2)), 2, 'the server-wide limiter still caps the total');
+});
+
+test('2.12 OpenAI: catalogue pictures default to high quality; the env still overrides it', async () => {
+  const { openAIConfigFromEnv } = await import('./openai-engine.ts');
+  const base = { OPENAI_API_KEY: 'sk-test', OPENAI_TEXT_MODEL: 'text', OPENAI_IMAGE_MODEL: 'image' };
+  assert.equal(openAIConfigFromEnv(base)!.packshotQuality, 'high');
+  assert.equal(openAIConfigFromEnv({ ...base, OPENAI_PACKSHOT_QUALITY: 'medium' })!.packshotQuality, 'medium');
+  assert.match(fs.readFileSync(path.join(APP, '..', 'deploy', 'capsula.env.example'), 'utf8'), /^OPENAI_PACKSHOT_QUALITY=high$/m);
 });

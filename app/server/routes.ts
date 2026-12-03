@@ -16,10 +16,11 @@ import { SLOT_CATEGORIES, eyewearBlocked, hasPieces, isBlockedEyewear, isEyewear
 import { matchesProfileIdentity } from '../src/identity-match.ts';
 import { cleanupUnreferencedSuggestionRenders, suggestionPictures } from './suggestion-lifecycle.ts';
 import { productKey, queueStoreFind } from './shop-search.ts';
-import { QUEUE_FULL_PREFIX, quotaKind, type QuotaKind, type StarterBucket } from './quota.ts';
+import { QUEUE_FULL_PREFIX, paywallError, quotaKind, type QuotaKind, type StarterBucket } from './quota.ts';
 import { STYLE_CATALOGUE, styleBrief } from '../src/style-catalogue.ts';
 import { tooClose } from '../src/look-memory.ts';
-import { starterActivationPending } from '../src/starter-activation.ts';
+import { canEnterWardrobeEarly, inSetup, starterActivationPending } from '../src/starter-activation.ts';
+import { publicOnboarding } from './state-view.ts';
 import { allCompositions, compositionSlots, findVariant, rowKey, targetKey, targetLookId, targetOf, uniqueTargets, variantsOf, type TargetIn } from '../src/look-variation.ts';
 import { addVariant, closeLook, exactComposition, lookToVariant, promoteVariant, pruneCovered, reparentVariant, variantToLook } from './variants.ts';
 import { queueDiscover } from './discover.ts';
@@ -55,6 +56,13 @@ export interface Ctx {
   paywall?: () => void;
   /** Try-ons waiting for a garment picture start again when it arrives, even where try-ons start by hand. */
   resumeTryOns?: () => boolean;
+  /** Accounts mode: the ledger is told about a setup the wardrobe already closed (idempotent). */
+  reconcileOnboarding?: () => void;
+  /**
+   * Accounts mode: whether new uploads and AI work need Capsula Pro now (no throw). Inside a write pass its `db`, so
+   * the answer follows the wardrobe as it is under the lock.
+   */
+  paywallRequired?: (db?: DB) => boolean;
 }
 
 /** Waiting try-ons resume when their picture arrives: where try-ons start by themselves, or while the account may generate. */
@@ -79,6 +87,14 @@ const kept = (ctx: Ctx, ids: string[]) => {
   const live = new Set(ctx.store.read().jobs.map((j) => j.id));
   return ids.filter((id) => live.has(id));
 };
+
+/**
+ * A job the account's write dropped although the request was admitted (the setup closed or the grant ran out in
+ * between): a clear 402/429 instead of a 200 for nothing.
+ */
+function paywallOrQuota(_ctx: Ctx): HttpError {
+  return paywallError();
+}
 
 const str = (v: unknown, max = 2000) => (typeof v === 'string' ? v.trim().slice(0, max) : undefined);
 const SLOT_TEXT: Record<SlotKey, string> = { top: 'Верх', layer: 'Верхній шар', bottom: 'Низ', shoes: 'Взуття', accessories: 'Аксесуари' };
@@ -373,7 +389,7 @@ export function packshotJob(db: DB, target: { itemId?: string; needId?: string }
     snapshot = { lookName: need.title, slots: [{ slot: ITEM_SLOT[need.category], kind: 'need', id: need.id, title: need.title, description: need.description ?? '', owned: false, photoPaths: [] }], basePhotoIds: [], basePhotoPaths: [] };
   }
   if (!snapshot) throw new HttpError(400, 'Не вказано річ для packshot');
-  const job: Job = { id: newId('J'), kind: 'packshot', itemId: target.itemId, needId: target.needId, lookVersion: 0, snapshot, instructions, state: 'queued', origin: 'site', retryOf, createdAt: now() };
+  const job: Job = { id: newId('J'), kind: 'packshot', itemId: target.itemId, needId: target.needId, lookVersion: 0, snapshot, instructions, state: 'queued', origin: 'site', retryOf, createdAt: now(), ...(inSetup(db) ? { starter: true } : {}) };
   db.jobs.push(job);
   return job;
 }
@@ -452,6 +468,10 @@ function resumeWaitingTryons(db: DB, autoTryOn?: boolean, match?: (slots: Slots)
   if (!targets.length) return [];
   const versions = new Map(targets.map(({ look, variant, comp }) => [rowKey({ lookId: look.id, variantId: variant?.id }), comp.version]));
   const created = queueNewLookRenders(db, targets.map(({ look, variant }) => targetOf(look, variant)));
+  // A starter try-on stays one when it wakes: its replacement may still enter after an early exit.
+  for (const j of created) {
+    if (db.jobs.some((w) => w.starter && (w.kind ?? 'tryon') === 'tryon' && w.state === 'needs_data' && rowKey(w) === rowKey(j) && w.lookVersion === j.lookVersion)) j.starter = true;
+  }
   const started = new Set(created.filter((j) => j.state === 'queued').map((j) => rowKey(j)));
   const fresh = new Set(created.map((j) => j.id));
   // The waiting job goes only once a queued replacement exists; a replacement that would still wait is not kept.
@@ -651,7 +671,7 @@ function parseIntakeIntent(value: unknown): NonNullable<Job['intakeIntent']> {
 }
 
 function intakeJob(db: DB, photo: Photo, intakeIntent: NonNullable<Job['intakeIntent']>, instructions: string, batch = false) {
-  const job: Job = { id: newId('J'), kind: 'intake', inputPhotoIds: [photo.id], intakeIntent, ...(batch ? { batch } : {}), lookVersion: 0, snapshot: { lookName: photo.originalName, slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions, state: 'queued', origin: 'site', createdAt: now() };
+  const job: Job = { id: newId('J'), kind: 'intake', inputPhotoIds: [photo.id], intakeIntent, ...(batch ? { batch } : {}), lookVersion: 0, snapshot: { lookName: photo.originalName, slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions, state: 'queued', origin: 'site', createdAt: now(), ...(inSetup(db) ? { starter: true } : {}) };
   db.jobs.push(job);
   return job;
 }
@@ -754,6 +774,9 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
     let queued = false;
     let intakeJobId: string | undefined;
     const apply = (db: DB, saved?: Awaited<ReturnType<typeof saveUpload>>) => {
+      // Rechecked under the lock: a setup closed (or left early) while this upload was on its way answers 402
+      // before anything is saved, unarchived or attached.
+      ctx.paywall?.();
       let photo = known(db);
       if (!photo) {
         if (!saved) return;
@@ -800,7 +823,14 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
     };
 
     const existing = known(ctx.store.read());
-    if (worn && existing && !existing.archivedAt) return existing;
+    // A worn photo already there is answered under the lock too: a setup left early (or closed) meanwhile is 402.
+    if (worn && existing && !existing.archivedAt) {
+      const again = await ctx.store.mutate((db) => {
+        ctx.paywall?.();
+        return known(db);
+      });
+      if (again && !again.archivedAt) return again;
+    }
     let photo = existing ? await ctx.store.mutate((db) => apply(db)) : undefined;
     if (!photo) {
       if (ctx.limits) await checkStorage(ctx, ctx.limits, buf.length);
@@ -1789,6 +1819,7 @@ on('POST', '/api/wears/:id/review', async (ctx, [id]) => {
   const job = await ctx.store.mutate((db) => {
     const wear = findOr404(db.wears ?? [], id, 'Образ у житті');
     if (reviewPending(db, wear.id)) return db.jobs.filter((j) => j.kind === 'wearreview' && j.wearId === wear.id).at(-1)!;
+    ctx.admit?.('styling');
     return queueWearReview(db, wear);
   });
   ctx.drain();
@@ -1845,7 +1876,7 @@ on('POST', '/api/jobs/:id/retry', async (ctx, [id], b) => {
     if (prev.kind === 'intake' || prev.kind === 'analyze') {
       ctx.admit?.(quotaKind(prev));
       if (prev.kind === 'intake') ctx.admitStarter?.('starterPhotos');
-      const j: Job = { id: newId('J'), kind: prev.kind, inputPhotoIds: prev.inputPhotoIds, lookVersion: 0, snapshot: prev.snapshot, instructions: [prev.instructions, str(b.instructions)].filter(Boolean).join('\n'), state: 'queued', origin: 'site', retryOf: prev.id, createdAt: now() };
+      const j: Job = { id: newId('J'), kind: prev.kind, inputPhotoIds: prev.inputPhotoIds, lookVersion: 0, snapshot: prev.snapshot, instructions: [prev.instructions, str(b.instructions)].filter(Boolean).join('\n'), state: 'queued', origin: 'site', retryOf: prev.id, createdAt: now(), ...(prev.kind === 'intake' && inSetup(db) ? { starter: true } : {}) };
       db.jobs.push(j);
       return j;
     }
@@ -1902,6 +1933,7 @@ on('POST', '/api/packshots', async (ctx, _p, b) => {
   // Completed free accounts stay gated on any packshot request.
   ctx.paywall?.();
   const out = await ctx.store.mutate((db) => {
+    ctx.paywall?.();
     const pending = new Set(db.jobs.filter((j) => j.kind === 'packshot' && (j.state === 'queued' || j.state === 'running')).map((j) => j.itemId ?? j.needId));
     const itemIds = b.all ? db.items.filter((i) => i.status !== 'inactive' && !i.packshotId).map((i) => i.id) : requested;
     const needIds = b.allNeeds ? db.needs.filter((n) => n.status === 'open' && !n.conceptPhotoId).map((n) => n.id) : Array.isArray(b.needIds) ? (b.needIds as string[]) : [];
@@ -1946,6 +1978,7 @@ on('POST', '/api/packshots', async (ctx, _p, b) => {
 on('POST', '/api/analyze', async (ctx, _p, b) => {
   ctx.admit?.('styling');
   const job = await ctx.store.mutate((db) => {
+    ctx.admit?.('styling');
     if (db.jobs.some((j) => j.kind === 'analyze' && (j.state === 'queued' || j.state === 'running'))) throw new HttpError(409, 'Аналізатор уже працює — зачекай на поточну підбірку');
     const asked = str(b.prompt, 600) ?? '';
     const required = (Array.isArray(b.itemIds) ? (b.itemIds as string[]) : []).slice(0, 4);
@@ -1968,6 +2001,7 @@ on('POST', '/api/renders/missing', async (ctx) => {
   ctx.admit?.('tryon');
   // Asked by hand: open proposals get their cover too (where try-ons start by themselves), and a failed one is tried again.
   const jobs = await ctx.store.mutate((db) => {
+    ctx.admit?.('tryon');
     const before = jobStates(db);
     const out = [...queueMissingRenders(db), ...queueSuggestionRenders(db, ctx.autoTryOn, undefined, { retryErrors: true }).filter((j) => j.state === 'queued')];
     admitNewTryons(ctx, db, before);
@@ -2092,6 +2126,7 @@ on('POST', '/api/needs/:id/search', async (ctx, [id], b) => {
     const need = findOr404(db.needs, id, 'Потреба');
     if (need.status !== 'open') throw new HttpError(409, 'Ця покупка вже закрита');
     if (db.jobs.some((j) => j.kind === 'shopsearch' && j.needId === id && (j.state === 'queued' || j.state === 'running'))) throw new HttpError(409, 'Пошук уже йде');
+    ctx.admit?.('styling');
     const j: Job = { id: newId('J'), kind: 'shopsearch', needId: id, lookVersion: 0, snapshot: { lookName: need.title, slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: str(b.instructions, 400) ?? '', state: 'queued', origin: 'site', createdAt: now() };
     db.jobs.push(j);
     return j;
@@ -2311,7 +2346,10 @@ on('PATCH', '/api/profile', (ctx, _p, b) =>
 on('POST', '/api/profile/analyze-fit', async (ctx) => {
   if (fitPhotoPath(ctx.store.read())) {
     ctx.admit?.('styling');
-    const job = await ctx.store.mutate((db) => queueFitAnalysis(db));
+    const job = await ctx.store.mutate((db) => {
+      ctx.admit?.('styling');
+      return queueFitAnalysis(db);
+    });
     ctx.drain();
     return { job };
   }
@@ -2371,8 +2409,11 @@ on('PATCH', '/api/photos/:id', async (ctx, [id], b) => {
       delete p.archivedAt;
       const attached = attachItemPhoto(item, p);
       if (attached) clearStaleCrop(item, p);
-      queued = queueMissingItemPackshots(db, [item.id]) > 0;
-      if (attached && p.source !== 'generated') {
+      // Behind the paywall (a setup closed or left early) the attachment saves with no AI work behind it: no
+      // picture, no woken or replacement try-on, no proposal cover.
+      const noAI = Boolean(ctx.paywallRequired?.(db));
+      if (!noAI) queued = queueMissingItemPackshots(db, [item.id]) > 0;
+      if (!noAI && attached && p.source !== 'generated') {
         queued = resumeWaitingTryonsForRef(db, 'item', item.id, resumeOk(ctx)).length > 0 || queued;
         queued = wakeSuggestionRenders(db, ctx.autoTryOn, { kind: 'item', id: item.id }).length > 0 || queued;
       }
@@ -2401,10 +2442,14 @@ on('POST', '/api/photos/:id/reanalyze', async (ctx, [id], b) => {
       throw new HttpError(409, 'Фото ще в обробці');
     }
     const intent = parseIntakeIntent(b.intent);
+    // Checked before anything changes: behind the paywall, or with the setup's photos used up, the photo stays
+    // archived and no recognition is queued (402).
+    ctx.admitUpload?.(inSetup(db));
     ctx.admit?.('intake');
     delete photo.archivedAt;
     return intakeJob(db, photo, intent, str(b.note) ?? '');
   });
+  if (ctx.admit && !kept(ctx, [job.id]).length) throw paywallOrQuota(ctx);
   ctx.drain();
   return job;
 });
@@ -2523,16 +2568,19 @@ on('POST', '/api/products/:id/unpurchase', async (ctx, [id]) => {
 on('POST', '/api/identity/prepare', async (ctx, _p, b) => {
   ctx.admit?.('tryon');
   ctx.admitStarter?.('identity');
-  const job = await ctx.store.mutate((db) =>
-    queueIdentityPrep(db, {
+  const job = await ctx.store.mutate((db) => {
+    // Rechecked under the lock; the account's write charges the attempt (first or redo) with a receipt.
+    ctx.admit?.('tryon');
+    ctx.admitStarter?.('identity');
+    return queueIdentityPrep(db, {
       facePhotoId: str(b.facePhotoId) ?? '',
       bodyPhotoId: str(b.bodyPhotoId) ?? '',
       noGlasses: typeof b.noGlasses === 'boolean' ? b.noGlasses : undefined,
       hairstyle: str(b.hairstyle, 200),
       instructions: str(b.instructions, 400),
-    }),
-  );
-  if (kept(ctx, [job.id]).length) ctx.spendStarter?.('identity');
+    });
+  });
+  if (!kept(ctx, [job.id]).length) throw paywallOrQuota(ctx);
   ctx.drain();
   return job;
 });
@@ -2550,7 +2598,10 @@ on('DELETE', '/api/identity/draft', (ctx) =>
 
 on('POST', '/api/onboarding/plan-capsules', async (ctx, _p, b) => {
   ctx.admit?.('styling');
-  const job = await ctx.store.mutate((db) => queueCapsulePlan(db, str(b.prompt, 800) ?? ''));
+  const job = await ctx.store.mutate((db) => {
+    ctx.admit?.('styling');
+    return queueCapsulePlan(db, str(b.prompt, 800) ?? '');
+  });
   ctx.drain();
   return job;
 });
@@ -2562,7 +2613,10 @@ on('POST', '/api/onboarding/approve-capsules', (ctx, _p, b) =>
 on('POST', '/api/onboarding/match-capsules', async (ctx, _p, b) => {
   ctx.admit?.('styling');
   const capsuleIds = Array.isArray(b.capsuleIds) ? (b.capsuleIds as string[]).filter((x) => typeof x === 'string') : undefined;
-  const job = await ctx.store.mutate((db) => queueCapsuleMatch(db, capsuleIds));
+  const job = await ctx.store.mutate((db) => {
+    ctx.admit?.('styling');
+    return queueCapsuleMatch(db, capsuleIds);
+  });
   ctx.drain();
   return job;
 });
@@ -2571,6 +2625,7 @@ on('POST', '/api/onboarding/approve-sets', async (ctx, _p, b) => {
   // The purchases get pictures (AI work): after the free setup a `free` account needs Capsula Pro.
   ctx.paywall?.();
   const out = await ctx.store.mutate((db) => {
+    ctx.paywall?.();
     const res = approveSets(db, Array.isArray(b.sets) ? (b.sets as ApprovedSetInput[]) : []);
     queueMissingNeedPackshots(db, res.needIds);
     return res;
@@ -2583,8 +2638,13 @@ on('POST', '/api/onboarding/approve-sets', async (ctx, _p, b) => {
 on('POST', '/api/onboarding/bootstrap-capsules', async (ctx, _p, b) => {
   ctx.admit?.('styling');
   ctx.admitStarter?.('capsuleBootstrap');
-  const job = await ctx.store.mutate((db) => queueCapsuleBootstrap(db, str(b.note, 300)));
-  if (kept(ctx, [job.id]).length) ctx.spendStarter?.('capsuleBootstrap');
+  const job = await ctx.store.mutate((db) => {
+    // Rechecked under the lock; the account's write charges the proposal with a receipt.
+    ctx.admit?.('styling');
+    ctx.admitStarter?.('capsuleBootstrap');
+    return queueCapsuleBootstrap(db, str(b.note, 300));
+  });
+  if (!kept(ctx, [job.id]).length) throw paywallOrQuota(ctx);
   ctx.drain();
   return job;
 });
@@ -2595,6 +2655,7 @@ on('POST', '/api/onboarding/approve-bootstrap', async (ctx, _p, b) => {
   // The starter activation is AI work: after the free setup a `free` account needs Capsula Pro for it too.
   ctx.admit?.('styling');
   const out = await ctx.store.mutate((db) => {
+    ctx.admit?.('styling');
     const res = approveBootstrapCapsules(db, Array.isArray(b.capsules) ? (b.capsules as BootstrapApproval[]) : []);
     queueMissingNeedPackshots(db, res.needIds);
     return { capsuleIds: res.capsuleIds, needIds: res.needIds, needsCreated: res.needsCreated, jobId: res.job.id };
@@ -2603,27 +2664,47 @@ on('POST', '/api/onboarding/approve-bootstrap', async (ctx, _p, b) => {
   return out;
 });
 
-on('PATCH', '/api/onboarding', (ctx, _p, b) =>
-  ctx.store.mutate((db) => {
+on('PATCH', '/api/onboarding', async (ctx, _p, b) => {
+  const out = await ctx.store.mutate((db) => {
     db.onboarding ??= {};
     // Four steps since 29.11; a step 5 from the older five-step setup is its last step.
     if (typeof b.step === 'number' && [1, 2, 3, 4, 5].includes(b.step)) db.onboarding.step = Math.min(b.step, 4) as 1 | 2 | 3 | 4;
-    // The starter activation finishes first: its try-ons belong to the free setup.
-    if (b.complete === true && !db.onboarding.completedAt && starterActivationPending(db)) throw new HttpError(409, 'Перші образи ще готуються — зачекай');
-    if (b.complete === true) db.onboarding.completedAt ??= now();
-    if (b.complete === false) delete db.onboarding.completedAt;
-    return db.onboarding;
-  }).then((out) => {
-    // A `free` account's free setup ends here: new uploads and AI work ask for Capsula Pro from now on.
-    if (b.complete === true) ctx.completeOnboarding?.();
-    return out;
-  }),
-);
+    let closed = false;
+    if (b.complete === true && !db.onboarding.completedAt && starterActivationPending(db)) {
+      // The starter activation finishes first: its try-ons belong to the free setup. Once the first looks are
+      // composed and one try-on is in, the person may go in early; the runner closes the setup when the rest settles.
+      // Already in early (a repeat, even after a «Ні» hid the only ready try-on): the same answer again, never a 409.
+      if (!db.onboarding.earlyExitedAt && !canEnterWardrobeEarly(db)) throw new HttpError(409, 'Перші образи ще готуються — зачекай');
+      db.onboarding.earlyExitedAt ??= now();
+      return { state: { ...publicOnboarding(db.onboarding), backgroundFinishing: true }, closed };
+    }
+    if (b.complete === true) {
+      db.onboarding.completedAt ??= now();
+      closed = true;
+    }
+    if (b.complete === false) {
+      // A `free` account's free setup closes for good: once the wardrobe or the ledger says it closed or was left
+      // early, a reset is refused (402), so it never erases the only record of the close (a failed ledger write).
+      if (ctx.paywallRequired?.(db)) throw paywallError();
+      delete db.onboarding.completedAt;
+    }
+    return { state: db.onboarding, closed };
+  });
+  // A `free` account's free setup ends here: new uploads and AI work ask for Capsula Pro from now on. The wardrobe
+  // already holds completedAt, so a failure here still answers 402 (fail-closed) and the next read heals the ledger.
+  if (out.closed) ctx.completeOnboarding?.();
+  else if (out.state.completedAt) ctx.reconcileOnboarding?.();
+  return publicOnboarding(out.state);
+});
 
 // «Нові» (owner, 19.11): one search for new looks — the owner's words, a capsule and picked pieces are optional.
 on('POST', '/api/discover', async (ctx, _p, b) => {
   ctx.admit?.('styling');
-  const job = await ctx.store.mutate((db) => queueDiscover(db, { prompt: str(b.prompt, 400), capsuleId: str(b.capsuleId), itemIds: Array.isArray(b.itemIds) ? (b.itemIds as string[]) : [] }));
+  const job = await ctx.store.mutate((db) => {
+    ctx.admit?.('styling');
+    return queueDiscover(db, { prompt: str(b.prompt, 400), capsuleId: str(b.capsuleId), itemIds: Array.isArray(b.itemIds) ? (b.itemIds as string[]) : [] });
+  });
+  if (ctx.admit && !kept(ctx, [job.id]).length) throw paywallOrQuota(ctx);
   ctx.drain();
   return job;
 });
@@ -2631,7 +2712,10 @@ on('POST', '/api/discover', async (ctx, _p, b) => {
 // «Магазини» (owner, 19.11): one web search for the shops whose nearest store is not known yet.
 on('POST', '/api/stores/find', async (ctx) => {
   ctx.admit?.('styling');
-  const job = await ctx.store.mutate((db) => queueStoreFind(db));
+  const job = await ctx.store.mutate((db) => {
+    ctx.admit?.('styling');
+    return queueStoreFind(db);
+  });
   ctx.drain();
   return { queued: Boolean(job && kept(ctx, [job.id]).length) };
 });
@@ -2674,12 +2758,24 @@ on('DELETE', '/api/needs/:id', async (ctx, [id]) => {
 
 on('DELETE', '/api/jobs/:id', async (ctx, [id]) => {
   let pictures: string[] = [];
-  await ctx.store.mutate((db) => {
+  let woken: string[] = [];
+  const closed = await ctx.store.mutate((db) => {
     const j = findOr404(db.jobs, id, 'Завдання');
     if (j.state === 'running') throw new HttpError(409, 'Завдання виконується');
     pictures = suggestionPictures(db);
     dropJobs(db, (x) => x.id === id);
-  });
+    // Queue room may have opened: a try-on parked only because the queue was full wakes first, so the setup is not
+    // closed while its starter try-on still had a place to run (one that still finds no room keeps waiting).
+    if (resumeOk(ctx)) woken = resumeQueueDeferredTryons(db, true).map((x) => x.id);
+    // Cancelling the last starter job of an early-exited setup closes it here, even with the runner idle.
+    if (db.onboarding?.earlyExitedAt && !db.onboarding.completedAt && !starterActivationPending(db)) {
+      db.onboarding.completedAt = now();
+      return true;
+    }
+    return false;
+  }, { starterWake: true });
+  if (closed) ctx.completeOnboarding?.();
+  if (woken.length && ctx.store.read().jobs.some((x) => woken.includes(x.id) && x.state === 'queued')) ctx.drain();
   // A proposal's picture goes with its try-on, unless a look's result still shows it.
   cleanupUnreferencedSuggestionRenders(ctx.projectRoot, ctx.store.dataDir, ctx.store.read(), pictures);
 });

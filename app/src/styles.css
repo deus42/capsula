@@ -210,7 +210,8 @@ h1, h2, h3, h4, h5, p { margin: 0; }
   .home-top { padding-top: 8px; }
   .home-title { font-size: 32px; }
   .home-ask { margin-top: 18px; }
-  .home-chips { flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; margin: 14px -16px 0; padding: 0 16px; scrollbar-width: none; }
+  /* The row scrolls sideways and so clips: 2px above and below keep each chip's 44 px hit area inside it (same layout). */
+  .home-chips { flex-wrap: nowrap; justify-content: flex-start; overflow-x: auto; margin: 12px -16px -2px; padding: 2px 16px; scrollbar-width: none; }
   .home-chips::-webkit-scrollbar { display: none; }
   .home-chip { height: 40px; }
   .home-caps { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 12px; margin-top: 30px; }
@@ -1079,6 +1080,9 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 .upload-stage-remove { position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; display: grid; place-items: center; border-radius: 50%; border: 0; background: rgba(255, 255, 255, .92); color: var(--ink); cursor: pointer; }
 .upload-stage-remove:disabled { opacity: .4; cursor: default; }
 .setup-progress { position: relative; display: flex; flex-direction: column; gap: 8px; padding-top: 10px; min-height: 40px; }
+/* Narrow screens: the status line keeps the room of its longest wrap, so the action below never moves. */
+@media (max-width: 820px) { .setup-status { line-height: 1.45; min-height: calc(2 * 1.45em); } }
+@media (max-width: 420px) { .setup-status { min-height: calc(3 * 1.45em); } }
 .triage-card .img { position: relative; }
 .triage-kept { display: inline-flex; align-items: center; gap: 4px; flex-basis: 100%; justify-content: center; min-height: 32px; color: var(--ink); }
 .triage-rerender { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -1101,3 +1105,52 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 .paywall-close { position: absolute; top: 12px; right: 12px; }
 .paywall-actions { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-top: 10px; }
 .paywall-banner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 0; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: 13.5px; color: var(--muted); }
+
+/* Setup step 2: the newest recognised pieces as a quiet live strip; Home: the starter work finishing in the background. */
+.setup-live { list-style: none; margin: 16px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 10px; }
+.setup-live-item { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.setup-live-item .img { position: relative; aspect-ratio: 1 / 1; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #fff; display: grid; place-items: center; }
+.setup-live-item .img img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.setup-live-item .nm { font-size: 11.5px; line-height: 1.3; color: var(--ink-2); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow-wrap: anywhere; }
+.setup-live-ph { display: grid; place-items: center; width: 100%; height: 100%; color: var(--faint); background: radial-gradient(ellipse at center, #ffffff 0%, #f3f3f4 100%); }
+.setup-live-ph.drawing { animation: live-breathe 1.8s ease-in-out infinite; }
+@keyframes live-breathe { 50% { opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .setup-live-ph.drawing { animation: none; } }
+/* Home: the reserved status slot takes the gap above the tiles (48px, 30px on phones), so the line never moves them. */
+.home-status { height: 48px; max-width: 980px; margin: 0 auto; display: flex; align-items: center; justify-content: center; font-size: 13px; color: var(--muted); text-align: center; overflow: hidden; }
+.home-status + .home-caps { margin-top: 0; }
+.home-status-line { position: relative; display: inline-flex; flex-direction: column; align-items: center; gap: 6px; padding-top: 8px; min-width: 180px; max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 820px) { .home-status { height: 30px; } }
+
+/* Phones: every control is a 44 px touch target; small round or quiet controls widen their hit area, not their look. */
+@media (max-width: 820px) {
+  .filters button { min-height: 44px; }
+  .home-chip { position: relative; }
+  .home-chip::after { content: ''; position: absolute; inset: -2px 0; }
+  .composer { gap: 8px; }
+  .composer-send { position: relative; }
+  .composer-send::after { content: ''; position: absolute; inset: -6px; border-radius: 50%; }
+  .composer-pick { height: 44px; margin-block: -6px; }
+  .look-card > a:not(.cover) { display: block; min-height: 44px; }
+  .need-line a, .need-looks a { display: inline-flex; align-items: center; min-height: 44px; }
+  .need-line, .need-looks { row-gap: 0; align-items: center; }
+  /* The title's info mark has a 44 px hit area: the row of links under it starts below that area, never under it. */
+  .need-info > h3 { padding-bottom: 10px; }
+  /* The triage name link is a full 44 px row. */
+  .triage-meta .nm { display: flex; align-items: center; min-height: 44px; }
+  .quiet-toggle { min-height: 44px; }
+  .link-quiet { display: inline-flex; align-items: center; min-height: 44px; }
+  .setup-miss-row { min-height: 44px; }
+  .setup-draft-name { min-height: 44px; }
+  .input.sm, .select.sm, .triage-rerender .input { height: 44px; min-height: 44px; }
+  /* The remove control is a 44 px box INSIDE the tile's corner (the tile clips what overflows); its quiet 26 px circle
+     is drawn behind the icon. */
+  .upload-stage-remove { top: 0; right: 0; width: 44px; height: 44px; background: none; isolation: isolate; }
+  .upload-stage-remove::before { content: ''; position: absolute; top: 6px; right: 6px; width: 26px; height: 26px; border-radius: 50%; background: rgba(255, 255, 255, .92); z-index: -1; }
+  /* «База» leaves the picture: it sits beside the name in its own 44 px box, so it never takes a tap meant for the
+     piece toggle above it. */
+  .bootstrap-piece { display: grid; grid-template-columns: minmax(0, 1fr) 44px; align-items: center; column-gap: 0; row-gap: 0; }
+  .bootstrap-piece .img { grid-column: 1 / -1; margin-bottom: 4px; }
+  .bootstrap-piece .nm { grid-column: 1; }
+  .bootstrap-anchor { position: static; grid-column: 2; width: 44px; height: 44px; background: none; border-radius: 0; }
+}

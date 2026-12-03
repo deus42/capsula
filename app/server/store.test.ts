@@ -3061,7 +3061,7 @@ test('OpenAI engine: structured JSON with attached images and web search, PNG ed
   next = reply(200, { data: [{ b64_json: SAMPLE_PNG.toString('base64') }] });
   await engine.image({ prompt: 'Concept', images: [], resultFile: result, packshot: true });
   assert.equal(calls.at(-1)!.url, 'https://api.openai.com/v1/images/generations');
-  assert.equal(JSON.parse(String(calls.at(-1)!.init.body)).quality, 'medium');
+  assert.equal(JSON.parse(String(calls.at(-1)!.init.body)).quality, 'high', 'catalogue pictures default to high quality');
   next = reply(200, { data: [{ b64_json: Buffer.from('not an image').toString('base64') }] });
   assert.equal((await engine.image({ prompt: 'x', images: [img], resultFile: path.join(dir, 'bad.png'), packshot: true })).ok, false);
   // The worker prompt loses its Codex-only instructions and names the attached images in order.

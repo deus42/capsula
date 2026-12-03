@@ -82,19 +82,40 @@ export function createTenants(opts: { projectRoot: string; dataDir: string; seed
     const starter = quota ? { tryonsLeft: () => quota.starterTryonsLeft() } : undefined;
     // Try-ons waiting for a garment picture start again once it arrives: always where try-ons start by themselves,
     // and for an account while its free setup runs or it is on `pro` (never behind the paywall or without AI).
+    // No wardrobe is passed on purpose: after an early exit the setup's own waiting try-ons still wake (see quota.trim).
     const resumeTryOns = autoTryOn ? () => true : () => Boolean(quota && !noAI && !quota.paywallRequired());
-    const runner = createRunner(store, root, opts.codexBin, { limiter: opts.limiter, engine, canStart: noAI ? () => false : quota?.canStart, autoTryOn, resumeTryOns, starter });
+    // An early-exited setup closes by itself once its starter work settles: the account then moves to the paywall.
+    // The same hook heals a ledger that missed a close the wardrobe already saved (idempotent).
+    const onOnboardingComplete = quota ? () => void quota.completeOnboarding() : undefined;
+    const reconcileOnboarding = quota ? () => void quota.reconcileOnboarding(store.read()) : undefined;
+    const runner = createRunner(store, root, opts.codexBin, { limiter: opts.limiter, engine, canStart: noAI ? () => false : quota?.canStart, autoTryOn, resumeTryOns, starter, onOnboardingComplete, reconcileOnboarding });
+    // Opening the account heals the ledger first: a setup the wardrobe closed, and starter charges saved with their
+    // jobs but never receipted (a crash between the two writes).
+    if (quota && fs.existsSync(path.join(dataDir, 'db.json'))) {
+      try {
+        const db = store.read();
+        quota.reconcileOnboarding(db);
+        quota.reconcileCharges(db);
+      } catch {
+        /* the paywall follows the wardrobe meanwhile; recover and the next write try again */
+      }
+    }
     const admit = noAI
       ? () => { throw new HttpError(403, AI_OWNER_ONLY); }
       : quota ? (kind: QuotaKind, n?: number) => quota.admit(store.read(), kind, n) : undefined;
-    // The free setup and the Capsula Pro paywall (402): only where plans exist and AI may run at all.
-    const plans = quota && !noAI ? {
-      admitStarter: (bucket: StarterBucket, n?: number) => quota.admitOnboarding(undefined, bucket, n),
-      spendStarter: (bucket: StarterBucket, n?: number) => quota.spendOnboarding(bucket, n),
+    // Free-plan closure and paywall checks hold whenever plans exist — even in owner-only mode so an existing
+    // signed-in Free account cannot reset its closed setup or slip a duplicate upload past 402.
+    const plans = quota ? {
+      paywallRequired: (db?: DB) => quota.paywallRequired(db ?? store.read()),
+      paywall: () => { if (quota.paywallRequired(store.read())) throw paywallError(); },
       admitUpload: (starter: boolean, n?: number) => quota.admitUpload(store.read(), starter, n),
-      admitRerender: () => quota.admitRerender(store.read()),
       completeOnboarding: () => void quota.completeOnboarding(),
-      paywall: () => { if (quota.paywallRequired()) throw paywallError(); },
+      reconcileOnboarding: () => void quota.reconcileOnboarding(store.read()),
+      ...(noAI ? {} : {
+        admitStarter: (bucket: StarterBucket, n?: number) => quota.admitOnboarding(store.read(), bucket, n),
+        spendStarter: (bucket: StarterBucket, n?: number) => quota.spendOnboarding(bucket, n),
+        admitRerender: () => quota.admitRerender(store.read()),
+      }),
     } : {};
     const limits = account && !account.owner ? ACCOUNT_LIMITS : undefined;
     const tenant: Tenant = { id, root, store, runner, quota, ctx: { store, projectRoot: root, drain: () => void runner.drain(), admit, ...plans, limits, autoTryOn, resumeTryOns } };

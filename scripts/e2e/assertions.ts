@@ -337,16 +337,135 @@ export async function verifyCapsuleUiInvariants(page: Page, baseUrl: string, db:
 export const SWEEP_ROUTES = ['/home', '/capsules', '/capsules?tab=new', '/capsules?tab=looks', '/wardrobe', '/shopping', '/profile'] as const;
 
 /**
- * Full-app browser sweep across all primary routes at desktop (1440×900) and mobile (390×844), plus narrow mobile
- * (320×568) on «Нові»: verifies zero broken images, zero horizontal overflow, zero unexpected HTTP >=400 responses,
- * and zero console/page errors.
+ * Full-app browser sweep across all primary routes at desktop (1440×900), mobile (390×844) and narrow mobile
+ * (320×568): verifies zero broken images, zero horizontal overflow, ≥44 px touch targets on phones, zero unexpected
+ * HTTP >=400 responses, and zero console/page errors.
  */
-export async function verifyAllRoutesUi(page: Page, baseUrl: string): Promise<AssertionResult[]> {
+/**
+ * Runs IN THE PAGE (passed as source): every visible control's REAL hit box — its box, widened by an absolutely placed
+ * ::before/::after with negative insets, then cut by every overflow-clipping ancestor — is at least 44 px tall, and an
+ * icon-only one 44 px wide; a pseudo-element with pointer-events: none widens nothing (it takes no taps); the control
+ * owns the claimed 44 px region it says it has (document.elementFromPoint at its centre and at four points just inside
+ * its edges), so no neighbour or overlay steals the tap; and no control's hit box spills partly onto a separate control beside it (an overlay wholly on top of a
+ * bigger control and the fixed rail over scrolled content are not neighbours). Links inside running text are exempt from the size
+ * rule; a checkbox or radio is measured by the label around it. Returns one line per problem.
+ */
+export function touchTargetProblems(): string[] {
+  const out: string[] = [];
+  const name = (el: Element) => `${el.tagName.toLowerCase()}${typeof el.className === 'string' && el.className.trim() ? '.' + el.className.trim().split(/\s+/).join('.') : ''}`;
+  const label = (el: HTMLElement, w: number, h: number, why = '') => {
+    const text = (el.textContent ?? '').trim();
+    const shown = el.getAttribute('aria-label') || text.slice(0, 32) || name(el);
+    return `${name(el)} «${shown}» ${Math.round(w)}×${Math.round(h)}${why}`;
+  };
+  const grow = (v: string) => Math.max(0, -(parseFloat(v) || 0));
+  const clips = (style: CSSStyleDeclaration) => [style.overflowX, style.overflowY].some((v) => v === 'hidden' || v === 'clip' || v === 'auto' || v === 'scroll');
+  type Box = { left: number; top: number; right: number; bottom: number };
+  const measured: { el: HTMLElement; target: HTMLElement; ext: Box }[] = [];
+  for (const el of document.querySelectorAll<HTMLElement>('button, a[href], select, [role="button"], input:not([type="hidden"]), textarea')) {
+    const rect0 = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    if (rect0.width === 0 || rect0.height === 0 || style.visibility === 'hidden' || el.closest('[hidden], [aria-hidden="true"]')) continue;
+    if (style.pointerEvents === 'none' && !(el as HTMLButtonElement).disabled) {
+      out.push(label(el, rect0.width, rect0.height, ' — pointer-events: none (it takes no taps)'));
+      continue;
+    }
+    if (style.display === 'inline' && el.parentElement?.closest('p, li, figcaption')) continue;
+    const target = (el.matches('input[type="checkbox"], input[type="radio"]') ? el.closest('label') ?? el : el) as HTMLElement;
+    target.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' as ScrollBehavior });
+    const box = target.getBoundingClientRect();
+    const ext: Box = { left: 0, top: 0, right: 0, bottom: 0 };
+    for (const pseudo of ['::before', '::after']) {
+      const ps = getComputedStyle(target, pseudo);
+      // A widening pseudo-element that takes no taps (pointer-events: none) gives the control no hit area.
+      if (ps.content === 'none' || ps.position !== 'absolute' || ps.pointerEvents === 'none') continue;
+      ext.left = Math.max(ext.left, grow(ps.left));
+      ext.top = Math.max(ext.top, grow(ps.top));
+      ext.right = Math.max(ext.right, grow(ps.right));
+      ext.bottom = Math.max(ext.bottom, grow(ps.bottom));
+    }
+    let hit: Box = { left: box.left - ext.left, top: box.top - ext.top, right: box.right + ext.right, bottom: box.bottom + ext.bottom };
+    let clippedBy = '';
+    for (let a = target.parentElement; a && a !== document.documentElement && a !== document.body; a = a.parentElement) {
+      if (!clips(getComputedStyle(a))) continue;
+      const r = a.getBoundingClientRect();
+      const next = { left: Math.max(hit.left, r.left + a.clientLeft), top: Math.max(hit.top, r.top + a.clientTop), right: Math.min(hit.right, r.left + a.clientLeft + a.clientWidth), bottom: Math.min(hit.bottom, r.top + a.clientTop + a.clientHeight) };
+      if (next.bottom - next.top < hit.bottom - hit.top - 0.5 || next.right - next.left < hit.right - hit.left - 0.5) clippedBy = ` (clipped by ${name(a)})`;
+      hit = next;
+    }
+    const w = Math.max(0, hit.right - hit.left);
+    const h = Math.max(0, hit.bottom - hit.top);
+    const text = (el.textContent ?? '').trim();
+    if (h + 0.5 < 44 || (!text && w + 0.5 < 44)) {
+      out.push(label(el, w, h, clippedBy));
+      continue;
+    }
+    // The claimed region (44 px tall, 44 px wide or the text control's own width) is tapped at its centre and at four
+    // points just inside its edges: each must land on the control itself.
+    const cx = (hit.left + hit.right) / 2, cy = (hit.top + hit.bottom) / 2;
+    const rw = Math.min(w, 44) / 2 - 1.5, rh = 44 / 2 - 1.5;
+    const points: [string, number, number][] = [['centre', cx, cy], ['top edge', cx, cy - rh], ['bottom edge', cx, cy + rh], ['left edge', cx - rw, cy], ['right edge', cx + rw, cy]];
+    let stolen = '';
+    for (const [where, x, y] of points) {
+      const owner = document.elementFromPoint(x, y);
+      if (owner && (owner === target || target.contains(owner) || el.contains(owner))) continue;
+      stolen = ` — its ${where} is taken by ${owner ? name(owner) : 'nothing'}`;
+      break;
+    }
+    if (stolen) {
+      out.push(label(el, w, h, stolen));
+      continue;
+    }
+    measured.push({ el, target, ext });
+  }
+  // Separate controls never share tap area: all read in one scroll state, cut only by fixed clips (hidden/clip, not
+  // scrolling containers); nested controls belong to each other.
+  const page = measured.map((m) => {
+    const r = m.target.getBoundingClientRect();
+    let box: Box = { left: r.left - m.ext.left, top: r.top - m.ext.top, right: r.right + m.ext.right, bottom: r.bottom + m.ext.bottom };
+    for (let a = m.target.parentElement; a && a !== document.documentElement && a !== document.body; a = a.parentElement) {
+      const st = getComputedStyle(a);
+      if (![st.overflowX, st.overflowY].some((v) => v === 'hidden' || v === 'clip')) continue;
+      const c = a.getBoundingClientRect();
+      box = { left: Math.max(box.left, c.left), top: Math.max(box.top, c.top), right: Math.min(box.right, c.right), bottom: Math.min(box.bottom, c.bottom) };
+    }
+    // A control on the fixed or sticky layer (the bottom rail) never shares a scroll position with the page under it.
+    let pinned = false;
+    for (let a: HTMLElement | null = m.target; a && a !== document.body; a = a.parentElement) {
+      const pos = getComputedStyle(a).position;
+      if (pos === 'fixed' || pos === 'sticky') { pinned = true; break; }
+    }
+    return { ...m, box, pinned };
+  });
+  for (let i = 0; i < page.length; i++) {
+    for (let j = i + 1; j < page.length; j++) {
+      const a = page[i], b = page[j];
+      if (a.target.contains(b.target) || b.target.contains(a.target) || a.pinned || b.pinned) continue;
+      // A control placed wholly on top of a bigger one (⟳ on a cover) is an overlay, not a neighbour: only a partial
+      // overlap means a hit area spills onto the control beside it.
+      const inside = (x: Box, y: Box) => x.left >= y.left - 0.5 && x.right <= y.right + 0.5 && x.top >= y.top - 0.5 && x.bottom <= y.bottom + 0.5;
+      if (inside(a.box, b.box) || inside(b.box, a.box)) continue;
+      const ox = Math.min(a.box.right, b.box.right) - Math.max(a.box.left, b.box.left);
+      const oy = Math.min(a.box.bottom, b.box.bottom) - Math.max(a.box.top, b.box.top);
+      if (ox > 1 && oy > 1) out.push(`${label(a.el, a.box.right - a.box.left, a.box.bottom - a.box.top)} overlaps ${label(b.el, b.box.right - b.box.left, b.box.bottom - b.box.top)} by ${Math.round(ox)}×${Math.round(oy)}`);
+    }
+  }
+  window.scrollTo(0, 0);
+  return [...new Set(out)];
+}
+
+/** The sweep's routes: the primary ones, the setup, and one look and one item detail page when the wardrobe has them. */
+export function sweepRoutes(detail: { lookId?: string; itemId?: string } = {}): string[] {
+  return [...SWEEP_ROUTES, '/setup', ...(detail.lookId ? [`/looks/${detail.lookId}`] : []), ...(detail.itemId ? [`/wardrobe/${detail.itemId}`] : [])];
+}
+
+export async function verifyAllRoutesUi(page: Page, baseUrl: string, detail: { lookId?: string; itemId?: string } = {}): Promise<AssertionResult[]> {
   const origin = new URL(baseUrl).origin;
   const errors: string[] = [];
   const badResponses: string[] = [];
   const brokenImages: string[] = [];
   const overflows: string[] = [];
+  const smallTargets: string[] = [];
   const onConsole = (m: { type(): string; text(): string }) => { if (m.type() === 'error') errors.push(`console: ${m.text()}`); };
   const onPageError = (e: Error) => errors.push(`page: ${e.message}`);
   const onResponse = (r: { url(): string; status(): number }) => {
@@ -356,10 +475,11 @@ export async function verifyAllRoutesUi(page: Page, baseUrl: string): Promise<As
   page.on('pageerror', onPageError);
   page.on('response', onResponse);
   const initial = page.viewportSize();
+  const routes = sweepRoutes(detail);
   const checks: { name: string; width: number; height: number; routes: readonly string[] }[] = [
-    { name: 'desktop', width: 1440, height: 900, routes: SWEEP_ROUTES },
-    { name: 'mobile', width: 390, height: 844, routes: SWEEP_ROUTES },
-    { name: 'narrow', width: 320, height: 568, routes: ['/capsules?tab=new'] },
+    { name: 'desktop', width: 1440, height: 900, routes },
+    { name: 'mobile', width: 390, height: 844, routes },
+    { name: 'narrow', width: 320, height: 568, routes },
   ];
   try {
     for (const vp of checks) {
@@ -368,19 +488,31 @@ export async function verifyAllRoutesUi(page: Page, baseUrl: string): Promise<As
         const at = `[${vp.name} ${vp.width}×${vp.height} ${route}]`;
         await page.goto(`${baseUrl}${route}`, { waitUntil: 'networkidle' });
         await settle(page);
-        const snap = await page.evaluate(() => {
+        const phone = vp.width <= 600;
+        const snap = await page.evaluate(({ measureTargets, probe }) => {
+          // The touch probe travels as source text: it runs in the page, not in Node.
+          const touchProblems = new Function(`return (${probe})`)() as () => string[];
           const doc = document.documentElement;
           const overflow = doc.scrollWidth - doc.clientWidth;
+          // Images first: the touch check below scrolls, which starts lazy images loading mid-check.
           const imgs = [...document.querySelectorAll('img')]
             .filter((el) => {
               const rect = el.getBoundingClientRect();
               return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
             })
-            .filter((el) => !el.complete || el.naturalWidth === 0)
+            // Broken: loaded and failed, or still not loaded although it is eager or already on screen (a lazy image
+            // far below the fold has simply not been asked for yet).
+            .filter((el) => {
+              if (el.complete) return el.naturalWidth === 0;
+              const r = el.getBoundingClientRect();
+              return el.loading !== 'lazy' || (r.bottom > 0 && r.top < window.innerHeight);
+            })
             .map((el) => el.getAttribute('src') ?? '(no src)');
-          return { overflow, broken: imgs };
-        });
+          const small: string[] = measureTargets ? touchProblems() : [];
+          return { overflow, broken: imgs, small: [...new Set(small)] };
+        }, { measureTargets: phone, probe: touchTargetProblems.toString() });
         if (snap.overflow > 1) overflows.push(`${at} horizontal overflow +${snap.overflow}px`);
+        for (const s of snap.small) smallTargets.push(`${at} ${s}`);
         for (const src of snap.broken) brokenImages.push(`${at} broken <img> ${src}`);
       }
     }
@@ -391,8 +523,9 @@ export async function verifyAllRoutesUi(page: Page, baseUrl: string): Promise<As
     if (initial) await page.setViewportSize(initial).catch(() => undefined);
   }
   return [
-    check('routes-images', 'All primary routes load every visible image cleanly (desktop, 390px, 320px «Нові»)', brokenImages),
-    check('routes-overflow', 'Zero horizontal overflow across all primary routes at 1440px, 390px and 320px «Нові»', overflows),
+    check('routes-images', 'All primary routes, the setup and a look and item page load every visible image cleanly (1440px, 390px, 320px)', brokenImages),
+    check('routes-overflow', 'Zero horizontal overflow across all swept routes at 1440px, 390px and 320px', overflows),
+    check('routes-touch', 'Every control on every swept route has a clipped, unobstructed ≥44 px hit box it owns (elementFromPoint) at 390px and 320px', smallTargets),
     check('routes-http', 'Zero HTTP ≥400 responses across all primary routes', badResponses),
     check('routes-console', 'Zero console or page errors across all primary routes', errors),
   ];

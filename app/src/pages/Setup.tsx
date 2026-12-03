@@ -6,7 +6,7 @@ import { go, useApp, useDb } from '../store.tsx';
 import { Badge, CategoryIcon, ConfirmButton, Empty, JobBar, LookArt } from '../components/ui.tsx';
 import { PaywallBanner } from '../components/Paywall.tsx';
 import { CATEGORY_LABEL, PERIOD_LABEL, capsuleLooks, capsuleRating, currentCover, distinctLooks, isBlockedEyewear, scoreLabel } from '../lib.ts';
-import { starterActivationPending } from '../starter-activation.ts';
+import { canEnterWardrobeEarly, starterActivationPending, starterPendingStage } from '../starter-activation.ts';
 import { MAX_BASE_PIECES, capsuleCombinations, capsuleLimits, pieceGroup, type PieceGroup } from '../capsule-pieces.ts';
 import { LOOKS, plural, t } from '../i18n.ts';
 
@@ -186,7 +186,9 @@ function StepIdentity({ onNext }: { onNext: () => void }) {
               <figcaption>{t('Статура (без обличчя)')}</figcaption>
             </figure>
           </div>
-          {draft.notes && <p className="small muted">{draft.notes}</p>}
+          {draft.bodyFullLength === false && (
+            <p className="small muted" role="note" data-testid="identity-fullbody-hint">{t('На фото не видно ніг у повний зріст — для точніших пропорцій краще фото від голови до взуття.')}</p>
+          )}
           <div className="setup-review-bar">
             <span className="setup-ask">{t('Це я?')}</span>
             <button type="button" className="btn primary" disabled={busy} onClick={() => void approve()} data-testid="identity-approve-btn">
@@ -266,7 +268,7 @@ interface Staged { key: string; file: File; url: string }
 /** Step 2: chosen photos wait in a preview grid; only the approved batch is uploaded and recognised. */
 function StepUpload({ onNext }: { onNext: () => void }) {
   const db = useDb();
-  const { act, session, showPaywall } = useApp();
+  const { act, refresh, session, showPaywall } = useApp();
   const input = useRef<HTMLInputElement>(null);
   const [staged, setStaged] = useState<Staged[]>([]);
   const [sending, setSending] = useState<{ sent: number; total: number } | null>(null);
@@ -315,8 +317,12 @@ function StepUpload({ onNext }: { onNext: () => void }) {
           setSending({ sent: done.size, total: list.length });
         }
       } finally {
-        // Stopped partway: the photos already queued are still recognised.
-        if (done.size > 0 && done.size < list.length) await api('POST', '/api/runner/run').catch(() => undefined);
+        // Stopped partway: start recognition for photos already queued and refresh state BEFORE clearing `sending`,
+        // so the bar never jumps to 100 % against stale completed jobs while the new intake is pending.
+        if (done.size > 0 && done.size < list.length) {
+          await api('POST', '/api/runner/run').catch(() => undefined);
+          await refresh();
+        }
       }
     }, t('Додано фото: {n}', { n: list.length }));
     for (const s of list) if (done.has(s.key)) URL.revokeObjectURL(s.url);
@@ -327,6 +333,19 @@ function StepUpload({ onNext }: { onNext: () => void }) {
   const counted = (jobs: Job[]) => ({ done: jobs.filter((j) => j.state === 'done').length, total: jobs.length });
   const recognised = counted(intake);
   const pictured = counted(packshots);
+  // One steady bar from the first photo sent to the last catalogue picture, never running backwards: sending 0–15 %,
+  // recognition 15–55 % (a fixed count once sent), pictures 55–100 % (only all known once every photo is recognised).
+  const settled = (jobs: Job[]) => jobs.filter((j) => !pending(j)).length;
+  const intakeShare = intake.length ? settled(intake) / intake.length : 1;
+  const pictureShare = intakeShare < 1 ? 0 : packshots.length ? settled(packshots) / packshots.length : running.length ? 0 : 1;
+  const raw = sending ? 0.15 * (sending.sent / Math.max(1, sending.total)) : 0.15 + 0.4 * intakeShare + 0.45 * pictureShare;
+  const peak = useRef(0);
+  // A new batch starts the bar again; otherwise it only moves forward.
+  if (sending && sending.sent === 0) peak.current = 0;
+  else peak.current = Math.max(peak.current, raw);
+  const progress = peak.current;
+  // The newest pieces as they are recognised; a piece whose catalogue picture is still drawing shows a quiet placeholder.
+  const newest = [...items].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 10);
 
   return (
     <section className="setup-section">
@@ -363,12 +382,10 @@ function StepUpload({ onNext }: { onNext: () => void }) {
         </div>
       )}
 
-      {(sending || running.length > 0 || recognised.total > 0) && (
-        <div className="setup-progress" role="status">
-          {sending
-            ? <span className="busy-bar det setup-bar"><i style={{ width: `${(sending.sent / Math.max(1, sending.total)) * 100}%` }} /></span>
-            : running.length > 0 && <span className="busy-bar setup-bar" />}
-          <p className="setup-status">
+      {(sending || running.length > 0 || recognised.total > 0 || pictured.total > 0) && (
+        <div className="setup-progress">
+          <span className="busy-bar det setup-bar" data-testid="upload-progress"><i style={{ width: `${progress * 100}%` }} /></span>
+          <p className="setup-status" role="status" aria-live="polite">
             {[
               sending && t('Завантажую {n} з {total}', { n: sending.sent, total: sending.total }),
               recognised.total > 0 && t('Розпізнано фото: {n} з {total}', { n: recognised.done, total: recognised.total }),
@@ -384,6 +401,23 @@ function StepUpload({ onNext }: { onNext: () => void }) {
           ? <button type="button" className="btn primary" onClick={onNext} data-testid="setup-next-triage">{t('Далі: перевірити речі →')}</button>
           : <button type="button" className="btn ghost" onClick={onNext}>{t('Пропустити поки що')}</button>}
       </div>
+      {/* Below the action: arriving pieces never move the button. */}
+      {newest.length > 0 && (
+        <ul className="setup-live" data-testid="upload-live-strip">
+          {newest.map((item) => {
+            const drawing = packshots.some((j) => j.itemId === item.id && pending(j));
+            const img = drawing ? undefined : itemPicture(db, item);
+            return (
+              <li key={item.id} className="setup-live-item">
+                <span className="img">
+                  {img ? <img src={thumb(img, 240)} alt="" loading="lazy" /> : <span className={`setup-live-ph${drawing ? ' drawing' : ''}`}><CategoryIcon category={item.category} size={16} /></span>}
+                </span>
+                <span className="nm">{item.title}</span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
     </section>
   );
 }
@@ -636,8 +670,17 @@ function StepCapsules({ onFinish }: { onFinish: () => void }) {
   const tryons = db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && looks.some((l) => l.id === j.lookId));
   const advise = db.jobs.filter((j) => j.kind === 'advise').at(-1);
   const rating = pending(advise);
-  // «Відкрити гардероб» finishes the free setup: it waits until the first looks, try-ons and ratings are in.
+  // «Відкрити гардероб» finishes the free setup once the first looks, try-ons and ratings are in; it opens early once
+  // the looks are composed and one try-on is ready, and the rest finishes in the background.
   const settling = starterActivationPending(db);
+  const canEnterEarly = canEnterWardrobeEarly(db);
+  // What still finishes in the background, by the same rule as Home's status line.
+  const stage = starterPendingStage(db);
+  const finishingLine = stage === 'identity'
+    ? t('Опора зовнішності добіжить у фоні')
+    : stage === 'photos'
+      ? t('Фото речей добіжать у фоні')
+      : stage === 'ratings' ? t('Стартові оцінки добіжать у фоні') : t('Решта стартових примірок добіжать у фоні');
 
   const propose = () => act(() => api('POST', '/api/onboarding/bootstrap-capsules', { note }), t('Підбираю капсули з твоїх речей'));
   const selected = drafts.filter((d) => d.selected);
@@ -699,8 +742,12 @@ function StepCapsules({ onFinish }: { onFinish: () => void }) {
           );
         })}
         <div className="setup-actions">
-          <button type="button" className="btn primary" onClick={onFinish} disabled={settling} data-testid="setup-finish-btn"><Check size={14} /> {t('Відкрити гардероб')}</button>
-          {settling && <span className="small muted" role="status" data-testid="setup-finish-wait">{t('Готуємо перші образи, примірки й рейтинги…')}</span>}
+          <button type="button" className="btn primary" onClick={onFinish} disabled={!canEnterEarly} data-testid="setup-finish-btn"><Check size={14} /> {t('Відкрити гардероб')}</button>
+          {settling && (
+            <span className="small muted" role="status" data-testid="setup-finish-wait">
+              {canEnterEarly ? finishingLine : t('Готуємо перші образи, примірки й рейтинги…')}
+            </span>
+          )}
         </div>
       </section>
     );

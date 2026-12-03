@@ -77,7 +77,7 @@ test('Step 1 (identity_prep): headless body crop + studio portrait stay in draft
     label: 'gpt-text',
     imageLabel: 'gpt-image',
     json: async (req: { prompt: string; images: string[] }) => {
-      if (req.prompt.includes('headBottom')) { headChecks++; return { reply: { hasPerson: true, headBottom: 0.2 } }; }
+      if (req.prompt.includes('headBottom')) { headChecks++; return { reply: { hasPerson: true, headBottom: 0.2, fullBody: false } }; }
       if (req.prompt.includes('tailoring worker')) {
         fitChecks++;
         assert.match(req.images[0], /media\/identity\/.*\/body\.png$/, 'the fit is read from the headless body crop only');
@@ -118,6 +118,7 @@ test('Step 1 (identity_prep): headless body crop + studio portrait stay in draft
   assert.equal(draft.sourcePhotoId, facePhoto.id);
   assert.equal(draft.bodyPhotoId, bodyPhoto.id);
   assert.equal(validateDb(db), null);
+  assert.equal(draft.bodyFullLength, false, 'a thigh-up body photo is flagged for the quiet full-length hint');
 
   // Tampering with the draft portrait on disk blocks approval until re-generated.
   const draftFaceAbs = resolveAllowed(dir, dir, draft.face.path);
@@ -676,4 +677,178 @@ test('Step 4 starter try-ons follow the free setup: none once its six are used, 
   assert.equal(store.read().onboarding?.step, 4, 'the older five-step setup lands on the last of four steps');
   await store.mutate((db) => { db.onboarding!.step = 5; });
   assert.equal(validateDb(store.read()), null, 'a stored legacy step 5 stays valid');
+});
+
+// ── 2.12: full-length hint without debug notes, progressive Step 4 and the early exit ─────────────────
+
+test('Step 1 (2.12): the body crop reports full length; the review shows a quiet hint and never the worker note', async (t) => {
+  const { HEAD_BOUNDS_SCHEMA, HEAD_BOUNDS_PROMPT, prepareBodyCrop } = await import('./identity-prep.ts');
+  assert.deepEqual([...HEAD_BOUNDS_SCHEMA.required], ['hasPerson', 'headBottom', 'fullBody']);
+  assert.equal(HEAD_BOUNDS_SCHEMA.properties.fullBody.type, 'boolean');
+  assert.match(HEAD_BOUNDS_PROMPT, /fullBody is true only when the knees or lower legs are visible/);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'capsula-bodycrop-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, 'body.png');
+  fs.writeFileSync(source, await makePng(200, 420, '#8899aa'));
+  const crop = (fullBody?: boolean) => prepareBodyCrop({
+    sourceAbs: source, destAbs: path.join(dir, 'out', 'body.png'), jobDir: dir, preferSharp: true,
+    locateHead: async () => ({ hasPerson: true, headBottom: 0.2, ...(fullBody === undefined ? {} : { fullBody }) }),
+    faceCheck: async () => [false],
+  });
+  assert.deepEqual(await crop(false), { fullBody: false });
+  assert.deepEqual(await crop(true), { fullBody: true });
+  assert.deepEqual(await crop(), { fullBody: undefined }, 'an older answer without the flag shows no hint');
+
+  // macOS: the Swift tool's JSON carries fullBody and bodyFrac (a tall headless photo counts as full length).
+  if (process.platform === 'darwin' && fs.existsSync('/usr/bin/swift')) {
+    const { execFileSync } = await import('node:child_process');
+    const input = path.join(dir, 'in.json');
+    fs.writeFileSync(input, JSON.stringify({ source, destination: path.join(dir, 'swift.png') }));
+    const out = JSON.parse(execFileSync('/usr/bin/swift', [path.join(path.dirname(new URL(import.meta.url).pathname), 'garment-imaging.swift'), 'bodycrop', input], { encoding: 'utf8', timeout: 120_000 }));
+    // A blank tall image shows no face and no body: unknown, never certified as full length.
+    assert.equal(out.ok, true);
+    assert.equal(out.fullBody, null);
+    assert.ok('fullBody' in out, 'the unknown answer is sent as null, not left out');
+    assert.ok(out.bodyFrac > 0 && out.bodyFrac <= 1);
+  }
+
+  const setupSrc = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'src', 'pages', 'Setup.tsx'), 'utf8');
+  assert.doesNotMatch(setupSrc, /draft\.notes/, 'the worker note never reaches the review screen');
+  assert.match(setupSrc, /draft\.bodyFullLength === false && \(/);
+  assert.match(setupSrc, /t\('На фото не видно ніг у повний зріст — для точніших пропорцій краще фото від голови до взуття\.'\)/);
+});
+
+test('Step 4 (2.12): starter try-on progress counts current-version pictures; «Відкрити гардероб» opens early once looks are composed and one try-on is in', async () => {
+  const { starterTryonProgress, canEnterWardrobeEarly, starterActivationPending } = await import('../src/starter-activation.ts');
+  const slots = { top: [], layer: [], bottom: [], shoes: [], accessories: [] };
+  const db = seedEmpty();
+  db.variants = [];
+  db.photos.push({ id: 'P-me', kind: 'base', path: 'media/me.png', originalName: 'me.png', source: 'upload', createdAt: at } as never);
+  db.profile.basePhotoIds = ['P-me'];
+  db.capsules.push({ id: 'C-1', rev: 1, kind: 'capsule', name: 'Smart Casual', season: 'all', description: '', situations: [], favorite: false, lookIds: ['L-1', 'L-2'], origin: 'agent', createdAt: at, updatedAt: at } as Capsule);
+  db.capsules.push({ id: 'C-old', rev: 1, kind: 'capsule', name: 'Other', season: 'all', description: '', situations: [], favorite: false, lookIds: ['L-9'], origin: 'agent', createdAt: at, updatedAt: at } as Capsule);
+  for (const [id, version] of [['L-1', 1], ['L-2', 2], ['L-9', 1]] as const) db.looks.push({ id, rev: 1, capsuleId: id === 'L-9' ? 'C-old' : 'C-1', name: id, slots, version, versions: [], favorite: false, origin: 'agent', createdAt: at, updatedAt: at } as never);
+  db.variants.push({ id: 'V-1', rev: 1, lookId: 'L-1', name: 'v', slots, version: 1, versions: [], origin: 'agent', createdAt: at, updatedAt: at } as never);
+  const tj = (id: string, lookId: string, state: string, variantId?: string, lookVersion = 1, basePhotoIds = ['P-me']) => ({ id, kind: 'tryon', lookId, ...(variantId ? { variantId } : {}), lookVersion, snapshot: { lookName: id, slots: [], basePhotoIds, basePhotoPaths: [] }, instructions: '', state, origin: 'site', createdAt: at }) as never;
+  const result = (id: string, jobId: string, lookId: string, lookVersion: number, variantId?: string, extra: Record<string, unknown> = {}) => ({ id, jobId, lookId, ...(variantId ? { variantId } : {}), lookVersion, imagePath: 'x.png', tool: 'x', model: 'x', prompt: '', sources: [], usedItemPhotos: true, review: 'pending', favorite: false, createdAt: at, ...extra }) as never;
+
+  // Before the capsules are approved there is nothing to show and no early way in while setup work runs.
+  db.jobs.push({ id: 'J-sl', kind: 'starter_looks', lookVersion: 0, snapshot: { lookName: 'x', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'running', origin: 'site', createdAt: at } as never);
+  assert.equal(canEnterWardrobeEarly(db), false);
+  db.onboarding = { step: 4, starterActivatedAt: at, starterCapsuleIds: ['C-1'] };
+  assert.deepEqual(starterTryonProgress(db), { ready: 0, total: 0 });
+  assert.equal(canEnterWardrobeEarly(db), false, 'the first looks are still being composed');
+
+  db.jobs[0].state = 'done';
+  // J-2 is a try-on of L-2's OLDER composition (v1; L-2 is at v2): it is not one of the current starter try-ons.
+  db.jobs.push(tj('J-1', 'L-1', 'running'), tj('J-2', 'L-2', 'queued'), tj('J-3', 'L-1', 'needs_data', 'V-1'), tj('J-9', 'L-9', 'done'));
+  assert.equal(starterActivationPending(db), true);
+  assert.deepEqual(starterTryonProgress(db), { ready: 0, total: 2 }, 'only current-version try-ons of starter looks count');
+  assert.equal(canEnterWardrobeEarly(db), false, 'no try-on is ready yet');
+
+  db.jobs.push(tj('J-old', 'L-2', 'done'), tj('J-v', 'L-1', 'done', 'V-1'), tj('J-x', 'L-1', 'done', 'V-1', 1, ['P-other']));
+  db.results.push(result('R-old', 'J-old', 'L-2', 1), result('R-9', 'J-9', 'L-9', 1));
+  assert.deepEqual(starterTryonProgress(db), { ready: 0, total: 2 }, 'a picture of an older composition is not ready');
+  assert.equal(canEnterWardrobeEarly(db), false);
+  // The look cards' rules: a hidden picture, a «Ні» (rework) and a picture of someone the profile no longer shows
+  // are not ready.
+  db.results.push(result('R-hidden', 'J-v', 'L-1', 1, 'V-1', { hiddenAt: at }), result('R-rework', 'J-v', 'L-1', 1, 'V-1', { review: 'rework' }), result('R-stranger', 'J-x', 'L-1', 1, 'V-1'));
+  assert.deepEqual(starterTryonProgress(db), { ready: 0, total: 2 });
+  assert.equal(canEnterWardrobeEarly(db), false, 'nothing the cards show yet: no early way in');
+  // Pass 2 (M3): an accepted picture of someone the profile no longer shows is stale too: never ready.
+  db.results.push(result('R-accepted-other', 'J-x', 'L-1', 1, 'V-1', { review: 'accepted' }));
+  assert.deepEqual(starterTryonProgress(db), { ready: 0, total: 2 });
+  assert.equal(canEnterWardrobeEarly(db), false);
+  db.results.pop();
+  db.results.push(result('R-v', 'J-v', 'L-1', 1, 'V-1'));
+  assert.deepEqual(starterTryonProgress(db), { ready: 1, total: 2 });
+  assert.equal(canEnterWardrobeEarly(db), true, 'a variant\'s current try-on is enough to go in');
+
+  // Everything settled: the ordinary way in.
+  for (const j of db.jobs) j.state = 'done';
+  db.jobs.push(tj('J-2b', 'L-2', 'done', undefined, 2));
+  db.results.push(result('R-1', 'J-1', 'L-1', 1), result('R-2', 'J-2b', 'L-2', 2));
+  assert.deepEqual(starterTryonProgress(db), { ready: 3, total: 3 });
+  assert.equal(starterActivationPending(db), false);
+  assert.equal(canEnterWardrobeEarly(db), true);
+
+  // The screens: Step 4 opens early with a quiet line; Home shows one status line only while an early exit finishes.
+  const src = (f: string) => fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'src', 'pages', f), 'utf8');
+  assert.match(src('Setup.tsx'), /canEnterEarly \? finishingLine : t\('Готуємо перші образи, примірки й рейтинги…'\)/);
+  assert.match(src('Setup.tsx'), /: stage === 'ratings' \? t\('Стартові оцінки добіжать у фоні'\) : t\('Решта стартових примірок добіжать у фоні'\);/);
+  const home = src('Home.tsx');
+  assert.match(home, /const stage = db\.onboarding\?\.earlyExitedAt \? starterPendingStage\(db\) : null;/);
+  // A reserved slot that is always there: the line comes and goes inside it.
+  assert.match(home, /<div className="home-status" role="status" aria-live="polite" data-testid="home-status-slot">\s*\{stage && \(/);
+  assert.match(home, /t\('Розпізнаємо речі та готуємо фото…'\)/);
+  assert.match(home, /t\('Готуємо стартові примірки: \{ready\} з \{total\}…'/);
+  assert.match(home, /t\('Завершуємо стартові оцінки…'\)/);
+  assert.ok(home.indexOf('home-starter-status') < home.indexOf('className="home-caps"'), 'above the capsule tiles');
+  const css = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'src', 'styles.css'), 'utf8');
+  assert.match(css, /\.home-status \{ height: 48px;/, 'the slot takes the 48px gap above the tiles');
+  assert.match(css, /\.home-status \+ \.home-caps \{ margin-top: 0; \}/);
+  assert.match(css, /@media \(max-width: 820px\) \{ \.home-status \{ height: 30px; \} \}/, 'and the 30px gap on phones');
+});
+
+test('PATCH /api/onboarding (2.12): settled → closes; early → background finishing without closing the grant; too early → 409', async () => {
+  const { store, ctx } = setup();
+  let closed = 0;
+  const c: Ctx = { ...ctx, completeOnboarding: () => void closed++ };
+  const call = (body: Record<string, unknown>) => dispatch(c, 'PATCH', '/api/onboarding', body) as Promise<any>;
+  const slots = { top: [], layer: [], bottom: [], shoes: [], accessories: [] };
+  await store.mutate((db) => {
+    db.capsules.push({ id: 'C-1', rev: 1, kind: 'capsule', name: 'Smart Casual', season: 'all', description: '', situations: [], favorite: false, lookIds: ['L-1'], origin: 'agent', createdAt: at, updatedAt: at } as Capsule);
+    db.looks.push({ id: 'L-1', rev: 1, capsuleId: 'C-1', name: 'L-1', slots, version: 1, versions: [{ version: 1, slots, at }], favorite: false, origin: 'agent', createdAt: at, updatedAt: at } as never);
+    db.jobs.push({ id: 'J-adv', kind: 'advise', lookVersion: 0, snapshot: { lookName: 'Порадник', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: '', state: 'queued', origin: 'site', createdAt: at } as never);
+    db.onboarding = { step: 4, starterActivatedAt: at, starterCapsuleIds: ['C-1'] };
+  });
+  await assert.rejects(call({ complete: true }), (e: HttpError) => e.status === 409 && /Перші образи ще готуються/.test(e.message));
+  assert.equal(closed, 0);
+  await store.mutate((db) => {
+    // A picture of the person the profile shows now (pass 2, M3: the identity counts even for an accepted one).
+    db.photos.push({ id: 'P-me', kind: 'base', path: 'media/me.png', originalName: 'me.png', source: 'upload', createdAt: at } as never);
+    db.profile.basePhotoIds = ['P-me'];
+    db.jobs.push({ id: 'J-t', kind: 'tryon', lookId: 'L-1', lookVersion: 1, snapshot: { lookName: 'L-1', slots: [], basePhotoIds: ['P-me'], basePhotoPaths: [] }, instructions: '', state: 'done', origin: 'site', createdAt: at } as never);
+    db.results.push({ id: 'R-1', jobId: 'J-t', lookId: 'L-1', lookVersion: 1, imagePath: 'x.png', tool: 'x', model: 'x', prompt: '', sources: [], usedItemPhotos: true, review: 'accepted', favorite: false, createdAt: at } as never);
+  });
+  const early = await call({ complete: true });
+  assert.equal(early.backgroundFinishing, true);
+  assert.ok(early.earlyExitedAt);
+  assert.equal(early.completedAt, undefined);
+  assert.equal(closed, 0, 'the grant stays open until the background work settles');
+  assert.equal(validateDb(store.read()), null);
+  assert.equal(store.read().onboarding?.earlyExitedAt, early.earlyExitedAt);
+
+  await store.mutate((db) => { for (const j of db.jobs) j.state = 'done'; });
+  const done = await call({ complete: true });
+  assert.ok(done.completedAt);
+  assert.equal(done.backgroundFinishing, undefined);
+  assert.equal(closed, 1);
+});
+
+test('runner (2.12): an early-exited setup closes on recover once nothing is left, never while a job it started is put back', async () => {
+  const { dir, store } = setup();
+  let closed = 0;
+  await store.mutate((db) => {
+    db.onboarding = { step: 4, starterActivatedAt: at, starterCapsuleIds: [], earlyExitedAt: at };
+    db.jobs.push({ id: 'J-run', kind: 'advise', lookVersion: 0, snapshot: { lookName: 'Порадник', slots: [], basePhotoIds: [], basePhotoPaths: [] }, instructions: 'Перші образи', state: 'running', logPath: 'jobs/J-run/codex.jsonl', origin: 'site', createdAt: at } as never);
+  });
+  const runner = createRunner(store, dir, '/usr/bin/false', { weeklyDelayMs: 60_000, onOnboardingComplete: () => void closed++ });
+  try {
+    assert.equal(await runner.recover(), 1, 'the interrupted starter rating goes back to the queue');
+    assert.equal(store.read().onboarding?.completedAt, undefined);
+    assert.equal(closed, 0);
+    await store.mutate((db) => { db.jobs[0].state = 'error'; });
+    await runner.recover();
+    assert.ok(store.read().onboarding?.completedAt, 'closed after the restart');
+    assert.equal(closed, 1);
+    await runner.recover();
+    assert.equal(closed, 1, 'closed once');
+    // Without an early exit nothing closes by itself.
+    await store.mutate((db) => { db.onboarding = { step: 4, starterActivatedAt: at }; });
+    await runner.recover();
+    assert.equal(store.read().onboarding?.completedAt, undefined);
+  } finally {
+    runner.stop();
+  }
 });

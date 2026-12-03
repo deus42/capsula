@@ -238,10 +238,27 @@ export function createMockEngine(opts: MockEngineOptions) {
     return { crops };
   }
 
+  // Held kinds: the next request of that kind waits until the test releases it (a job held open on purpose).
+  const holds = new Map<MockKind, { started: boolean; promise: Promise<void>; release: () => void }>();
   return {
     label: 'mock-text',
     imageLabel: 'mock-image',
     stats,
+    /** Holds the next structured request of `kind` open; returns release() and whether the held request has arrived. */
+    hold(kind: MockKind): { release: () => void; arrived: () => boolean } {
+      let release!: () => void;
+      const promise = new Promise<void>((r) => { release = r; });
+      const entry = { started: false, promise, release: () => { holds.delete(kind); release(); } };
+      holds.set(kind, entry);
+      return { release: entry.release, arrived: () => entry.started };
+    },
+    /** Waits while a hold on `kind` is open (the HTTP handler calls it before answering). */
+    async gate(kind: MockKind): Promise<void> {
+      const entry = holds.get(kind);
+      if (!entry) return;
+      entry.started = true;
+      await entry.promise;
+    },
     /** A structured answer for `schema`. */
     answer(schema: unknown, prompt: string, images: Buffer[]): Json {
       const kind = schemaKind(schema);
@@ -258,7 +275,7 @@ export function createMockEngine(opts: MockEngineOptions) {
         case 'visual_dedup': return { matches: [] };
         case 'garment_bounds': return bounds(prompt);
         case 'face_check': return { faces: images.map(() => false) };
-        case 'head_bounds': return { hasPerson: true, headBottom: 0.22 };
+        case 'head_bounds': return { hasPerson: true, headBottom: 0.22, fullBody: true };
         case 'fit_analysis': {
           const cuts = [...FIT_ANALYSIS_SCHEMA.properties.preferred.items.enum];
           return { status: 'done', reason: '', preferred: cuts.slice(0, 2), avoid: cuts.slice(-1), bodySummary: 'Збалансовані пропорції.' };
@@ -298,6 +315,9 @@ export function createMockEngine(opts: MockEngineOptions) {
 }
 export type MockEngine = ReturnType<typeof createMockEngine>;
 
+/** The known English worker note the mock portrait returns; the browser must never see it. */
+export const MOCK_PORTRAIT_NOTE = 'Visible deviations: exact facial fidelity remains unverified; hair appears slightly fuller.';
+
 const readBody = (req: http.IncomingMessage) => new Promise<Buffer>((resolve, reject) => {
   const chunks: Buffer[] = [];
   req.on('data', (c: Buffer) => chunks.push(c));
@@ -326,6 +346,7 @@ export async function startMockOpenAI(engine: MockEngine): Promise<{ url: string
           const content = data.input?.[0]?.content ?? [];
           const prompt = content.filter((c) => c.type === 'input_text').map((c) => c.text ?? '').join('\n');
           const images = content.filter((c) => c.type === 'input_image' && c.image_url).map((c) => fromDataUrl(c.image_url!));
+          await engine.gate(schemaKind(data.text?.format?.schema));
           const reply = engine.answer(data.text?.format?.schema, prompt, images);
           return send(200, { output: [{ type: 'message', content: [{ type: 'output_text', text: JSON.stringify(reply) }] }], usage: { input_tokens: 400 + images.length * 200, output_tokens: 120 } });
         }
@@ -344,7 +365,10 @@ export async function startMockOpenAI(engine: MockEngine): Promise<{ url: string
             size = data.size ?? size;
           }
           const png = await engine.render(prompt, images, size === '1024x1024');
-          return send(200, { data: [{ b64_json: png.toString('base64') }], usage: { input_tokens: 600, output_tokens: 1200 } });
+          // A worker note in English (as a real portrait model may add): it must stay server-side and never reach
+          // the «Це я?» review (state view strips it; the E2E Step 1 check proves it).
+          const portrait = /studio portrait/i.test(prompt) && size !== '1024x1024';
+          return send(200, { data: [{ b64_json: png.toString('base64'), ...(portrait ? { revised_prompt: MOCK_PORTRAIT_NOTE } : {}) }], usage: { input_tokens: 600, output_tokens: 1200 } });
         }
         send(404, { error: { message: `mock: no route ${req.method} ${url}` } });
       } catch (e) {
