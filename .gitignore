@@ -16,3 +16,7 @@ AGENTS.override.md
 CLAUDE.local.md
 .claude/agents/
 .codex/agents/
+
+# Machine-local agent files (portable contract: .agents/project.yaml)
+.agents/project.override.yaml
+**/.hermes-skill-sync.json
