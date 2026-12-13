@@ -9,10 +9,10 @@ import { HttpError, newId, now } from './store.ts';
 import { retireSuggestions } from './suggestion-lifecycle.ts';
 import { focusLine, replyLanguage } from './person.ts';
 import { CATEGORY_UK, ownedItems } from './analysis.ts';
-import { PERIOD_LABEL, PERIOD_TEMP, SLOT_CATEGORIES, currentPeriod, eyewearBlocked, isBlockedEyewear, weakPiece } from '../src/lib.ts';
-import { hiddenLookIds, isCapsuleHidden } from '../src/rating.ts';
+import { PERIOD_LABEL, PERIOD_TEMP, SLOT_CATEGORIES, currentPeriod, eyewearBlocked, isBlockedEyewear, itemSearchOptions, weakPiece } from '../src/lib.ts';
+import { hiddenLookIds } from '../src/rating.ts';
 import { alreadySeen, refusedPieces, seenCompositions, withBuys } from '../src/look-memory.ts';
-import { freePlaces, inSavedSet, normalizePiece, pieceCategory, pieceGroup, pieceKey, sameTitle } from '../src/capsule-pieces.ts';
+import { fashionCapsules, freePlaces, inSavedSet, normalizePiece, pieceCategory, pieceGroup, pieceKey, sameTitle } from '../src/capsule-pieces.ts';
 
 const SLOT_KEYS = ['top', 'layer', 'bottom', 'shoes', 'accessories'] as const;
 const str = { type: 'string' } as const;
@@ -48,15 +48,16 @@ export interface DiscoverReply {
   looks: Outfit[];
 }
 
-/** The fashion capsules a search can fill. */
-export const searchCapsules = (db: DB) => db.capsules.filter((c) => !c.redirectCapsuleIds && c.kind !== 'selection' && !isCapsuleHidden(db, c));
 const pieces = (db: DB) => ownedItems(db).filter((i) => !isBlockedEyewear(db, i.title));
 const text = (v: unknown, n: number) => String(v ?? '').trim().slice(0, n);
 
-function eligibleCapsules(db: DB, { capsuleId, requiredItemIds = [] }: Pick<Job, 'capsuleId' | 'requiredItemIds'>) {
-  const caps = searchCapsules(db).filter((capsule) => (!capsuleId || capsule.id === capsuleId) &&
+function eligibleCapsules(db: DB, { capsuleId, requiredItemIds = [], proposedItemId }: Job) {
+  if (proposedItemId && !requiredItemIds.includes(proposedItemId)) throw new HttpError(409, 'Річ не знайдено');
+  const candidates = proposedItemId ? itemSearchOptions(db, proposedItemId).capsules : fashionCapsules(db);
+  const caps = candidates.filter((capsule) => (!capsuleId || capsule.id === capsuleId) &&
     (!capsule.pieces || requiredItemIds.every((id) => inSavedSet(db, capsule, { kind: 'item', id }))));
   if (requiredItemIds.length && !caps.length) {
+    if (proposedItemId) throw new HttpError(409, 'Для цієї речі немає місця. Зміни склад капсули.');
     throw new HttpError(409, capsuleId
       ? 'У наборі цієї капсули бракує вибраних речей. Додай їх до набору або вибери іншу капсулу.'
       : 'Жодна капсула не містить усіх вибраних речей. Додай їх до набору капсули.');
@@ -68,7 +69,7 @@ function eligibleCapsules(db: DB, { capsuleId, requiredItemIds = [] }: Pick<Job,
 export function queueDiscover(db: DB, opts: { prompt?: string; capsuleId?: string; itemIds?: string[] }): Job {
   if (db.jobs.some((j) => j.kind === 'discover' && (j.state === 'queued' || j.state === 'running'))) throw new HttpError(409, 'Пошук уже йде — зачекай на результат');
   const capsuleId = opts.capsuleId || undefined;
-  if (capsuleId && !searchCapsules(db).some((c) => c.id === capsuleId)) throw new HttpError(400, 'Такої капсули немає');
+  if (capsuleId && !fashionCapsules(db).some((c) => c.id === capsuleId)) throw new HttpError(400, 'Такої капсули немає');
   const picked = (opts.itemIds ?? []).slice(0, 4).map((id) => {
     const item = db.items.find((i) => i.id === id);
     if (!item) throw new HttpError(404, 'Річ не знайдено');
@@ -82,6 +83,8 @@ export function queueDiscover(db: DB, opts: { prompt?: string; capsuleId?: strin
     instructions: text(opts.prompt, 400) || (picked.length ? `Доповнити: ${picked.map((i) => i.title).join(', ')}` : ''),
     state: 'queued', origin: 'site', createdAt: now(),
   };
+  // Never widen a multi-piece search or a job whose piece was removed after queueing.
+  if (picked.length === 1) j.proposedItemId = itemSearchOptions(db, picked[0].id).proposedItemId;
   eligibleCapsules(db, j);
   db.jobs.push(j);
   return j;
@@ -115,6 +118,7 @@ export function discoverPrompt(db: DB, job: Job) {
     'Capsules (id | name | periods | brief):',
     caps.map((c) => `${c.id} | ${c.name} | ${(c.periods ?? []).map((p) => PERIOD_LABEL[p]).join(', ') || '—'} | ${c.description.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n'),
     ...setRules(db, caps),
+    job.proposedItemId ? 'The required piece is included provisionally in the sets above. Its place has already been counted. Never replace any piece in this search. Use only a planned purchase or a free place, with replaces empty.' : '',
     '',
     'Owned pieces (id | kind | title | colour):',
     items.map((i) => `${i.id} | ${CATEGORY_UK[i.category]} | ${i.title}${i.color ? ` | ${i.color}` : ''}`).join('\n'),
@@ -193,6 +197,7 @@ export function applyDiscover(db: DB, job: Job, reply: DiscoverReply) {
         const planned = capsule.pieces!.some((r) => r.kind === 'need' && db.needs.some((n) => n.id === r.id && n.category === category && sameTitle(n.title, title)));
         const group = pieceGroup(category);
         const rep = text(b.replaces, 80);
+        if (job.proposedItemId && rep) { bad = true; break; }
         const target = rep ? capsule.pieces!.find((r) => pieceKey(r) === rep || r.id === rep) : undefined;
         if (planned) buy.push({ slot, title, category });
         else if (target && !replaced.has(pieceKey(target)) && pieceCategory(db, target) && pieceGroup(pieceCategory(db, target)!) === group) {
@@ -216,7 +221,7 @@ export function applyDiscover(db: DB, job: Job, reply: DiscoverReply) {
     fresh.push(check);
     const name = text(o.name, 80) || 'Новий образ';
     const why = text(o.why, 240);
-    db.suggestions.push({ id: newId('A'), kind: 'look', status: 'open', source: 'search', name, why, capsuleId: capsule.id, looks: [{ name, why, slots, buy: buy.length ? buy : undefined }], jobId: job.id, createdAt: at });
+    db.suggestions.push({ id: newId('A'), kind: 'look', status: 'open', source: 'search', name, why, capsuleId: capsule.id, proposedItemId: job.proposedItemId, looks: [{ name, why, slots, buy: buy.length ? buy : undefined }], jobId: job.id, createdAt: at });
     added += 1;
   }
   return added ? `Нових образів: ${added}` : 'Нового не знайдено — усе схоже вже було';

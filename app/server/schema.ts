@@ -384,6 +384,8 @@ export interface Job {
   capsuleId?: string;
   /** analyze ("Доповнити образ"): items every proposed look must contain. */
   requiredItemIds?: string[];
+  /** Single-piece discovery may preview this unplaced item in a free slot. */
+  proposedItemId?: string;
   itemId?: string;
   needId?: string;
   photoId?: string;
@@ -575,6 +577,8 @@ export interface Suggestion {
   looks: { name: string; why: string; slots: Slots; buy?: { slot: SlotKey; title: string; category: Category; /** A piece of the capsule's closed set this purchase replaces (owner, 20.11). */ replaces?: string }[] }[];
   /** «search»: a result of «Нові» (owner, 19.11); otherwise an advisor proposal. */
   source?: 'search';
+  /** The only owned piece this proposal may add to a saved set on acceptance. */
+  proposedItemId?: string;
   jobId: string;
   /** The try-on of `looks[0]` (one cover per card). */
   render?: SuggestionRender;

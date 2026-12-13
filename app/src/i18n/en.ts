@@ -452,9 +452,8 @@ export const en: Record<string, string> = {
   "Це моя річ?": "Is this my piece?",
   "Не моя / неактуальна": "Not mine / retired",
   "Повернути": "Restore",
-  "Де використано": "Where it's used",
+  "Зі списку покупок": "From your shopping list",
   "Ще образ": "Another look",
-  "Закриває покупку «{title}»": "Covers the purchase «{title}»",
   "Категорія": "Category",
   "Доповнити образ": "Complete a look",
   "Зміни фільтр або додай нову річ.": "Change the filter or add a new piece.",
@@ -519,9 +518,11 @@ export const en: Record<string, string> = {
   "Не ношу": "I don't wear it",
   "Не моя": "Not mine",
   "Прибрано в «Неактуальні»": "Moved to “Retired”",
-  "Підібрати образи з нею": "Find looks with it",
-  "Підбираю образи з цією річчю": "Finding looks with this piece",
-  "З «{title}»": "With “{title}”",
+  "Підібрати образи": "Find looks",
+  "Звільнити місце в капсулі": "Make room in a capsule",
+  "До капсули додасться «{title}»": "Adds “{title}” to the capsule",
+  "Для цієї речі немає місця. Зміни склад капсули.": "No room for this piece. Edit a capsule to make space.",
+  "Нового не знайдено — усе схоже вже було": "No new looks found. Similar looks have already been suggested.",
   "Усі нові": "All new",
   "Адмін": "Admin",
   "Люди": "People",
@@ -977,6 +978,7 @@ export const en: Record<string, string> = {
  * ($1, $2 … are the captured parts). Exact lines above take precedence.
  */
 export const enPatterns: [RegExp, string][] = [
+  [/^Нових образів: (\d+)$/, 'New looks: $1'],
   [/^Підбірка готова: (\d+) образів — примірки в черзі: (\d+)$/, 'Selection ready: $1 looks, try-ons queued: $2'],
   [/^Підбірка готова: (\d+) образів$/, 'Selection ready: $1 looks'],
   [/^Потрібні окремі фото речей: (.+)\.$/, 'Separate photos of these pieces are needed: $1.'],

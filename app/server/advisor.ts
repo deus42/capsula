@@ -4,15 +4,15 @@
 // replacing becomes an open purchase «замінить: …». Runs after changes and weekly; text only, never pictures.
 import type { Capsule, DB, Item, Job, Need, Season, SlotRef, Slots, Suggestion } from './schema.ts';
 import { CATEGORIES, SEASONS, emptySlots } from './schema.ts';
-import { newId, now } from './store.ts';
+import { bump, HttpError, newId, now } from './store.ts';
 import { retireSuggestions } from './suggestion-lifecycle.ts';
 import { focusLine, replyLanguage } from './person.ts';
 import { CATEGORY_UK, ownedItems } from './analysis.ts';
-import { SCORE_SCALE, SLOT_CATEGORIES, currentPeriod, eyewearBlocked, hasPieces, isBlockedEyewear, isComplete, itemUsage, openSuggestions, siteLooks, weakPiece } from '../src/lib.ts';
+import { SCORE_SCALE, SLOT_CATEGORIES, currentPeriod, eyewearBlocked, hasPieces, isBlockedEyewear, isComplete, itemUsage, openSuggestions, previewItem, siteLooks, suggestionFitsSet, weakPiece } from '../src/lib.ts';
 import { hiddenLookIds, isCapsuleHidden } from '../src/rating.ts';
-import { assertFitsCapsule, placeLook, placePurchaseInSet, requireParentCapsule, stripFromSets } from './capsule-membership.ts';
+import { assertFitsCapsule, placeLook, placePurchaseInSet, requireParentCapsule, setCapsulePieces, stripFromSets } from './capsule-membership.ts';
 import { alreadySeen, refusedPieces, sameComposition } from '../src/look-memory.ts';
-import { buysFitSet, capsuleSet, fashionCapsules, freePlaces, inSavedSet, matchingNeed, pieceGroup, pieceKey, sameTitle } from '../src/capsule-pieces.ts';
+import { capsuleSet, fashionCapsules, freePlaces, inSavedSet, matchingNeed, pieceGroup, pieceKey, piecesOutsideSet, sameTitle } from '../src/capsule-pieces.ts';
 import { addVariant, closeLook, exactComposition } from './variants.ts';
 import { fitPromptBlock } from './fit.ts';
 import { allCompositions, targetOf, uniqueTargets, type TargetIn } from '../src/look-variation.ts';
@@ -103,6 +103,14 @@ export { sameTitle };
 /** A piece that is worn somewhere: in a shown look or in a fashion capsule's saved set. Only such a piece is worth replacing. */
 export const itemInUse = (db: DB, itemId: string) =>
   itemUsage(db, itemId).looks > 0 || fashionCapsules(db).some((c) => Boolean(c.pieces?.some((r) => r.kind === 'item' && r.id === itemId)));
+
+/** Newly processed items and purchases with no saved placement get first chance at a free place. */
+function unplacedItems(db: DB) {
+  const covered = new Set(db.needs.filter((n) => n.status === 'covered').map((n) => n.coveredByItem));
+  const pending = new Set(itemsToRate(db).map((i) => i.id));
+  return advisable(db).filter((i) => i.status === 'confirmed' && (pending.has(i.id) || covered.has(i.id))
+    && !weakPiece(i) && !itemInUse(db, i.id)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((i) => i.id);
+}
 
 /** Titles already planned, bought, found or declined by the owner: a new advisor purchase never repeats them. */
 const plannedTitles = (db: DB) => new Set([...db.needs.filter((n) => n.status === 'open' || n.status === 'covered').map((n) => norm(n.title)), ...(db.declinedNeeds ?? []).map(norm)]);
@@ -233,6 +241,7 @@ function slotsFrom(o: Outfit, owned: Map<string, Item>, eyewear: Set<string>): S
 /** Saves the advisor's answer: ratings, look advice, new proposals (valid open ones stay), replacement purchases. */
 export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<string, number>, lookSlots?: Map<string, Slots>): AdviceOutcome {
   const at = now();
+  const unplaced = new Set(unplacedItems(db));
   const owned = new Map(advisable(db).map((i) => [i.id, i] as const));
   const modified: TargetIn[] = [];
   const createdNeedIds: string[] = [];
@@ -291,7 +300,7 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
   const ownedIds = new Set(owned.keys());
   const valid = (s: Suggestion) =>
     s.looks.every((l) => Object.values(l.slots).flat().every((r) => r.kind === 'item' && ownedIds.has(r.id) && !weakPiece(owned.get(r.id)!))) &&
-    (s.kind === 'capsule' || Boolean(db.capsules.find((c) => c.id === s.capsuleId && !isCapsuleHidden(db, c) && (!c.pieces || s.looks.every((l) => Object.values(l.slots).flat().every((r) => inSavedSet(db, c, r)) && buysFitSet(db, c, l.buy))))));
+    (s.kind === 'capsule' || db.capsules.some((c) => c.id === s.capsuleId && !isCapsuleHidden(db, c) && suggestionFitsSet(db, c, s)));
   const keep = (db.suggestions ?? []).filter((s) => s.status !== 'open' || valid(s));
   // Look memory (owner, 19.11): never a composition that already was — looks, older versions, any proposal, deleted looks —
   // or anything within the closeness rule; never built around pieces the owner keeps refusing.
@@ -305,7 +314,6 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
     const slots = slotsFrom(o, owned, eyewear);
     if (!slots || Object.values(slots).flat().some((r) => refused.has(r.id) || weakPiece(owned.get(r.id)!))) return null;
     if (alreadySeen(db, slots, fresh2Slots)) return null;
-    fresh2Slots.push(slots);
     return { name: text(o.name, 80) || 'Образ', why: text(o.why, 240), slots };
   };
   for (const o of (reply.newLooks ?? []).slice(0, 3)) {
@@ -313,11 +321,18 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
     if (!capsule || isCapsuleHidden(db, capsule)) continue;
     const look = take(o);
     if (!look) continue;
-    if (capsule.pieces && Object.values(look.slots).flat().some((r) => !inSavedSet(db, capsule, r))) continue;
-    fresh.push({ id: newId('A'), kind: 'look', status: 'open', name: look.name, why: look.why, capsuleId: capsule.id, looks: [look], jobId: job.id, createdAt: at });
+    const outside = piecesOutsideSet(db, capsule, look.slots);
+    const proposedItemId = outside[0]?.id;
+    if (outside.length && (outside.length !== 1 || capsule.kind === 'selection' || !unplaced.has(proposedItemId) || !previewItem(db, capsule, proposedItemId))) continue;
+    fresh2Slots.push(look.slots);
+    fresh.push({ id: newId('A'), kind: 'look', status: 'open', name: look.name, why: look.why, capsuleId: capsule.id, proposedItemId, looks: [look], jobId: job.id, createdAt: at });
   }
   for (const c of (reply.newCapsules ?? []).slice(0, 1)) {
-    const looks = (c.looks ?? []).slice(0, 5).map(take).filter((l): l is NonNullable<typeof l> => Boolean(l));
+    const looks = (c.looks ?? []).slice(0, 5).map((o) => {
+      const look = take(o);
+      if (look) fresh2Slots.push(look.slots);
+      return look;
+    }).filter((l): l is NonNullable<typeof l> => Boolean(l));
     if (looks.length < 2) continue;
     const season = ((SEASONS as readonly string[]).includes(c.season) ? c.season : 'all') as Season;
     fresh.push({ id: newId('A'), kind: 'capsule', status: 'open', name: text(c.name, 80) || 'Нова капсула', why: text(c.why, 240), season, looks, jobId: job.id, createdAt: at });
@@ -325,7 +340,8 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
   // A piece with no look yet (e.g. just added) goes first: its proposal takes the place of the oldest unanswered one.
   const unused = new Set([...owned.keys()].filter((id) => itemUsage(db, id).looks === 0 && !refused.has(id) && !weakPiece(owned.get(id)!)));
   const forUnused = (s: Suggestion) => s.looks.some((l) => Object.values(l.slots).flat().some((r) => unused.has(r.id)));
-  const ordered = [...fresh.filter(forUnused), ...fresh.filter((s) => !forUnused(s))];
+  const priority = (s: Suggestion) => s.proposedItemId ? 2 : forUnused(s) ? 1 : 0;
+  const ordered = fresh.sort((a, b) => priority(b) - priority(a));
   let space = room;
   if (!space && ordered.length && forUnused(ordered[0])) {
     const oldest = keep.filter((s) => s.status === 'open' && s.source !== 'search').sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
@@ -349,7 +365,16 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
     const title = text(g.title, 80);
     if (!capsule || isCapsuleHidden(db, capsule) || !category || !title) continue;
     const free = freePlaces(db, capsule);
-    if (free && free[pieceGroup(category)] <= 0) continue;
+    if (free) {
+      // Do not fill the last place with a purchase while offering it to a wardrobe piece.
+      const group = pieceGroup(category);
+      const reserved = db.suggestions.some((s) => {
+        if (s.status !== 'open' || s.capsuleId !== capsule.id || !s.proposedItemId) return false;
+        const item = owned.get(s.proposedItemId);
+        return item && pieceGroup(item.category) === group && !inSavedSet(db, capsule, { kind: 'item', id: item.id });
+      });
+      if (free[group] <= (reserved ? 1 : 0)) continue;
+    }
     if (db.needs.filter((n) => n.status === 'open' && n.forCapsule).length >= 3) break;
     if (planned.has(norm(title))) continue;
     planned.add(norm(title));
@@ -382,7 +407,9 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
 function closedSets(db: DB, capsules: DB['capsules']): string[] {
   const withSets = capsules.filter((c) => c.pieces);
   if (!withSets.length) return [];
+  const unplaced = unplacedItems(db);
   return ['', 'Closed sets — for these capsules newLooks and swapTo use ONLY item ids of the set; newNeeds only when the set has a free place of that kind:',
+    unplaced.length ? `Exception for newLooks only: prioritize these newly acquired pieces, newest first: ${unplaced.join(', ')}. Propose ONE of them per outfit outside the set only if the style and season fit and a place of its kind is free. Use the set for every other piece. Leave that place free in newNeeds. Never replace a set piece.` : '',
     ...withSets.map((c) => {
       const set = capsuleSet(db, c);
       const free = freePlaces(db, c)!;
@@ -519,6 +546,13 @@ export function acceptSuggestion(db: DB, s: Suggestion): { href: string; lookIds
     target = `/capsules/${id}`;
   } else {
     const capsule = requireParentCapsule(db, s.capsuleId ?? undefined);
+    if (s.proposedItemId) {
+      if (!openSuggestions(db, s.proposedItemId).includes(s)) throw new HttpError(409, 'Пропозиція вже неактуальна');
+      if (capsule.pieces && !inSavedSet(db, capsule, { kind: 'item', id: s.proposedItemId })) {
+        setCapsulePieces(db, capsule, [...capsule.pieces, { kind: 'item', id: s.proposedItemId }], undefined);
+        bump(capsule, undefined);
+      }
+    }
     const made = make(s.looks[0], capsule, (look) => placeLook(db, look, capsule));
     target = made.href;
     leadTarget = made.target;

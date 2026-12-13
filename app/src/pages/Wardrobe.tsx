@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { Archive, Camera, Check, CircleCheck, CircleDashed, Dumbbell, Grid2x2, Merge, Pencil, Plus, Search, Sparkles, Trash2, Wand2 } from 'lucide-react';
+import { Archive, Camera, Check, ChevronRight, CircleCheck, CircleDashed, Dumbbell, Grid2x2, Merge, Pencil, Plus, Search, ShoppingBag, Sparkles, Trash2, Wand2 } from 'lucide-react';
 import type { Category, Item, ItemStatus, Job, Photo } from '../api.ts';
 import { api, media, thumb } from '../api.ts';
 import { go, useApp, useDb } from '../store.tsx';
 import { Badge, CategoryIcon, ConfirmButton, Empty, JobBar, LookArt, Missing, Modal, PageHead, PhotoPicker, SubNav, UploadButton } from '../components/ui.tsx';
-import { CATEGORY_LABEL, capsuleCount, isBlockedEyewear, itemArt, itemPlacements, itemRating, itemVerdict, scoreLabel, usageLabel, wardrobeCapsule } from '../lib.ts';
+import { CATEGORY_LABEL, capsuleCount, isBlockedEyewear, itemArt, itemPlacements, itemRating, itemSearchOptions, itemVerdict, openSuggestions, scoreLabel, usageLabel, wardrobeCapsule, weakPiece } from '../lib.ts';
+import { fashionCapsules } from '../capsule-pieces.ts';
 import { itemCoverOptions, primaryPhotoFirst } from '../item-images.ts';
 
 import { InfoMark, TermInfo } from './Glossary.tsx';
@@ -80,10 +81,6 @@ function ItemPage({ item }: { item: Item }) {
     if (!ok) await refresh(); // Earlier photos may already have been attached.
     setAttaching(false);
   };
-  const findLooks = async () => {
-    const ok = await act(() => api('POST', '/api/discover', { itemIds: [item.id] }), t('Підбираю образи з цією річчю'));
-    if (ok) go(`/capsules?tab=new&item=${encodeURIComponent(item.id)}`);
-  };
 
   return (
     <div className="page">
@@ -97,7 +94,9 @@ function ItemPage({ item }: { item: Item }) {
               {verdict.line.includes(' ') ? `${verdict.line.slice(0, verdict.line.lastIndexOf(' '))} ` : ''}
               <span className="nowrap">{verdict.line.slice(verdict.line.lastIndexOf(' ') + 1)}{verdict.note && <InfoMark title={`${item.rating!.score}/10`} text={verdict.note} />}</span>
               {(verdict.need || (verdict.kind === 'replace' && item.status !== 'needs_confirmation')) && <span className="nowrap">
-                {verdict.need && <> · <a href={`/shopping?need=${verdict.need.id}`}>{t('у покупках')}</a></>}
+                {verdict.need && <> · <a href={`/shopping?need=${verdict.need.id}`}>
+                  {t('у покупках')}
+                </a></>}
                 {verdict.kind === 'replace' && item.status !== 'needs_confirmation' && <button className="btn sm verdict-no" onClick={() => void act(() => api('POST', `/api/items/${item.id}/keep`), t('Залишаю — порадник оцінить ще раз'))}>{t('Ні')}</button>}
               </span>}
             </p>
@@ -147,7 +146,8 @@ function ItemPage({ item }: { item: Item }) {
         </div>
       )}
       {item.status === 'confirmed' && (
-        <div className="its-me">
+        <div className="its-me item-actions">
+          <ItemLookAction item={item} />
           <button className="quiet-toggle" onClick={notWorn}>{t('Не ношу')}</button>
         </div>
       )}
@@ -158,13 +158,16 @@ function ItemPage({ item }: { item: Item }) {
         </div>
       )}
 
-      <div className="section-head">
-        <h2 className="h2">{t('Де використано')} <span className="count">{usageLabel(capsuleCount(capsules), looks.length)}</span></h2>
-        {/* New looks only for a piece one wears and the advisor would keep; they wait in «Нові» for «Додати». */}
-        {item.status === 'confirmed' && verdict?.kind !== 'replace' && !isBlockedEyewear(db, item.title) && (
-          <button className="quiet-toggle" onClick={() => void findLooks()}>{t('Підібрати образи з нею')}</button>
-        )}
-      </div>
+      {covers.map((n) => (
+        <a key={n.id} className="item-purchase" href={`/shopping?need=${n.id}`}>
+          <ShoppingBag size={15} />
+          <span>{t('Зі списку покупок')} · {n.title}</span>
+          <ChevronRight size={15} />
+        </a>
+      ))}
+      {looks.length > 0 && <div className="section-head">
+        <h2 className="h2">{t('Образи')} <span className="count">{looks.length}</span></h2>
+      </div>}
       {capsules.length > 0 && <div className="row wrap" style={{ gap: 6, marginBottom: 12 }}>
         {capsules.map((c) => <a className="btn sm" key={c.id} href={`/capsules/${c.id}`}>{c.name} <span className="count">{c.looks.length}</span></a>)}
       </div>}
@@ -179,12 +182,52 @@ function ItemPage({ item }: { item: Item }) {
           ))}
         </div>
       )}
-      {covers.map((n) => (
-        <a key={n.id} className="small muted" style={{ display: 'block', marginTop: 16 }} href={`/shopping?need=${n.id}`}>{t('Закриває покупку «{title}»', { title: n.title })}</a>
-      ))}
       {picking && <PhotoPicker title={t('З моїх фото')} selected={[]} filter={attachable} onClose={() => setPicking(false)} onSave={attachPhotos} />}
       {editing && <ItemEdit item={item} photos={photos} onClose={() => setEditing(false)} />}
     </div>
+  );
+}
+
+/** Opening available proposals must not start a second search or replace the previous results. */
+function ItemLookAction({ item }: { item: Item }) {
+  const db = useDb();
+  const { act } = useApp();
+  const [searching, setSearching] = useState(false);
+  const newHref = `/capsules?tab=new&item=${encodeURIComponent(item.id)}`;
+  const proposals = openSuggestions(db, item.id).length;
+  const search = db.jobs.find((j) => j.kind === 'discover' && (j.state === 'queued' || j.state === 'running'));
+  const icon = <span><Sparkles size={15} /></span>;
+  if (proposals) return (
+    <a className="item-find" href={newHref}>
+      {icon}{t('Нові образи')} <b className="chip-n">{proposals}</b>
+    </a>
+  );
+  if (search?.requiredItemIds?.includes(item.id)) return (
+    <a className="item-find" href={newHref}>{icon}{t('Шукаю нові образи…')}</a>
+  );
+  if (weakPiece(item) || isBlockedEyewear(db, item.title)) return null;
+  if (!itemSearchOptions(db, item.id).capsules.length) {
+    return fashionCapsules(db).length ? (
+      <a className="item-find" href="/capsules">
+        <span><Pencil size={14} /></span>{t('Звільнити місце в капсулі')}
+      </a>
+    ) : (
+      <a className="item-find" href="/setup">
+        <span><Plus size={15} /></span>{t('Налаштувати гардероб')}
+      </a>
+    );
+  }
+  const findLooks = async () => {
+    setSearching(true);
+    const ok = await act(() => api('POST', '/api/discover', { itemIds: [item.id] }));
+    setSearching(false);
+    if (ok) go(newHref);
+  };
+
+  return (
+    <button className="item-find" disabled={searching || Boolean(search)} onClick={() => void findLooks()}>
+      {icon}{searching ? t('Шукаю нові образи…') : t('Підібрати образи')}
+    </button>
   );
 }
 

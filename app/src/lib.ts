@@ -3,7 +3,7 @@ import { hiddenLookIds, isCapsuleHidden } from './rating.ts';
 import { compositionSlots, lookCompositions, sameVariantId, type LookView } from './look-variation.ts';
 import { itemCoverOptions } from './item-images.ts';
 import { tooClose } from './look-memory.ts';
-import { buysFitSet, capsulePieceRefs, combinationGains, fashionCapsules, inSavedSet, matchingNeed, resolveSuggestionSlots } from './capsule-pieces.ts';
+import { buysFitSet, capsulePieceRefs, combinationGains, fashionCapsules, freePlaces, inSavedSet, matchingNeed, pieceGroup, resolveSuggestionSlots } from './capsule-pieces.ts';
 import { matchesProfileIdentity } from './identity-match.ts';
 import { LOOKS, currentLanguage, plural, t } from './i18n.ts';
 
@@ -387,12 +387,12 @@ export function capsuleReady(db: DB, c: Pick<Capsule, 'lookIds'>) {
 
 /** Advisor counts for an item: shown looks with it, how many are complete or liked, capsules it is in. */
 export function itemUsage(db: DB, itemId: string, ready = wardrobeCapsule(db)) {
-  // The same looks «Де використано» lists, so the verdict and the page never disagree.
+  // Count the same looks the item page lists.
   const { looks, capsules } = itemPlacements(db, itemId, ready);
   return { looks: looks.length, complete: looks.filter((l) => isComplete(db, l)).length, liked: looks.filter((l) => l.favorite).length, capsules: capsuleCount(capsules) };
 }
 
-/** The item page's quiet line (owner, 18.11): «8/10 · сильна річ», «гарна, мало образів», «варто замінити: …»; the count lives in «Де використано». */
+/** The item page's quiet verdict line. */
 export function itemVerdict(db: DB, item: Item): { line: string; note: string; kind: 'strong' | 'underused' | 'replace' | 'plain'; need?: Need } | null {
   const r = item.rating;
   if (!r || item.status === 'inactive' || item.mergedInto || isBlockedEyewear(db, item.title)) return null;
@@ -413,21 +413,50 @@ export const isEyewear = (title: string) => /окуляр|оправ|glasses|eye
 export const eyewearBlocked = (db: DB) => !db.profile.allowEyewear;
 export const isBlockedEyewear = (db: DB, title: string) => eyewearBlocked(db) && isEyewear(title);
 
-/** Advisor proposals still worth showing: open and made only of active owned pieces. */
-export function openSuggestions(db: DB) {
+/** Project one confirmed piece into a free place. The saved set changes only on «Додати». */
+export function previewItem(db: DB, capsule: Capsule, itemId: string): Capsule | undefined {
+  const item = db.items.find((i) => i.id === itemId);
+  if (!item || item.status !== 'confirmed' || item.mergedInto || weakPiece(item) || isBlockedEyewear(db, item.title)) return;
+  const ref = { kind: 'item' as const, id: itemId };
+  if (!capsule.pieces || inSavedSet(db, capsule, ref)) return capsule;
+  if (freePlaces(db, capsule)![pieceGroup(item.category)] <= 0) return;
+  return { ...capsule, pieces: [...capsule.pieces, ref] };
+}
+
+/** Search saved sets first. An item without a home can be proposed where there is room. */
+export function itemSearchOptions(db: DB, itemId: string) {
+  const all = fashionCapsules(db);
+  const existing = all.filter((c) => !c.pieces || inSavedSet(db, c, { kind: 'item', id: itemId }));
+  if (existing.length) return { capsules: existing };
+  return { capsules: all.flatMap((c) => previewItem(db, c, itemId) ?? []), proposedItemId: itemId };
+}
+
+export function suggestionFitsSet(db: DB, c: Capsule, s: Suggestion) {
+  if (s.proposedItemId && c.kind === 'selection') return false;
+  const set = s.proposedItemId ? previewItem(db, c, s.proposedItemId) : c;
+  return Boolean(set && (!set.pieces || s.looks.every((l) =>
+    Object.values(l.slots).flat().every((r) => inSavedSet(db, set, r)) && buysFitSet(db, set, l.buy))));
+}
+
+/** Advisor proposals still worth showing, optionally limited to a wardrobe piece. */
+export function openSuggestions(db: DB, itemId?: string) {
   const active = new Set(db.items.filter((i) => i.status !== 'inactive' && !i.mergedInto && !isBlockedEyewear(db, i.title) && !weakPiece(i)).map((i) => i.id));
   const parents = new Set(db.capsules.filter((c) => !isCapsuleHidden(db, c)).map((c) => c.id));
   // A proposal that a look or variant made meanwhile already covers is not shown (look memory, owner 19.11).
   const existing = db.looks.flatMap((l) => compositionSlots(db, l));
-  // A proposal for a capsule with a closed set shows only while its owned pieces are in that set (owner, 20.11).
+  // Recheck free places against the current set, including any proposed item.
   const fitsSet = (s: NonNullable<DB['suggestions']>[number]) => {
     const c = s.kind === 'look' && s.capsuleId ? db.capsules.find((x) => x.id === s.capsuleId) : undefined;
-    return !c?.pieces || s.looks.every((l) => Object.values(l.slots).flat().every((r) => inSavedSet(db, c, r)) && buysFitSet(db, c, l.buy));
+    return !c || suggestionFitsSet(db, c, s);
   };
   // Pieces to buy that an open purchase already plans are compared as that purchase, as accepting would reuse it.
   const resolved = (s: NonNullable<DB['suggestions']>[number], l: NonNullable<DB['suggestions']>[number]['looks'][number]) =>
     resolveSuggestionSlots(db, l.slots, l.buy, s.kind === 'look' && s.capsuleId ? db.capsules.find((x) => x.id === s.capsuleId) : undefined);
-  return (db.suggestions ?? []).filter((s) => s.status === 'open' && fitsSet(s) && (s.kind === 'capsule' || Boolean(s.capsuleId && parents.has(s.capsuleId))) && s.looks.every((l) => Object.values(l.slots).flat().every((r) => r.kind !== 'item' || active.has(r.id))) && !s.looks.some((l) => existing.some((x) => tooClose(db, resolved(s, l), x))));
+  return (db.suggestions ?? []).filter((s) => s.status === 'open'
+    && (!itemId || s.looks.some((l) => Object.values(l.slots).flat().some((r) => r.kind === 'item' && r.id === itemId)))
+    && fitsSet(s) && (s.kind === 'capsule' || Boolean(s.capsuleId && parents.has(s.capsuleId)))
+    && s.looks.every((l) => Object.values(l.slots).flat().every((r) => r.kind !== 'item' || active.has(r.id)))
+    && !s.looks.some((l) => existing.some((x) => tooClose(db, resolved(s, l), x))));
 }
 
 /**

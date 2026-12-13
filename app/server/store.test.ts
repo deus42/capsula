@@ -2676,15 +2676,123 @@ test('the capsule sets report reads every fashion capsule, flags limits and neve
 const owned = (id: string, category: DB['items'][number]['category'], title: string) =>
   ({ id, rev: 1, category, title, status: 'confirmed' as const, photoIds: [], origin: 'manual' as const, history: [], createdAt: at, updatedAt: at, rating: { score: 7, note: 'x', rev: 1, at, scale: SCORE_SCALE } });
 
+async function unplacedShirt() {
+  const ctx = setup(false);
+  await ctx.store.mutate((db) => {
+    db.looks = [];
+    db.items = [owned('shirt', 'shirts', 'Cotton shirt'), owned('pants', 'trousers', 'Chinos'), owned('shoes', 'shoes', 'Loafers'), owned('extra', 'knitwear', 'Cardigan')];
+    db.needs[0].category = 'shirts';
+    db.needs[0].title = 'Shirt';
+    db.capsules[0].lookIds = [];
+    db.capsules[0].pieces = ['pants', 'shoes'].map((id) => ({ kind: 'item', id }));
+  });
+  await ctx.call('POST', '/api/needs/N-1/cover', { itemId: 'shirt' });
+  const outfit = { capsuleId: 'C-1', name: 'City', why: '', top: ['shirt'], bottom: ['pants'], shoes: ['shoes'], layer: [], accessories: [], buy: [] };
+  return { ...ctx, outfit };
+}
+
+test('a newly covered purchase outside the set gets an advisor proposal without changing the capsule', async () => {
+  const { store, call, outfit } = await unplacedShirt();
+  const before = store.read().capsules[0];
+  const reply = { status: 'done', reason: '', items: [], looks: [], newCapsules: [], newLooks: [outfit] };
+  await store.mutate((db) => {
+    const job = db.jobs.find((j) => j.kind === 'advise')!;
+    applyAdvice(db, job, reply);
+    applyAdvice(db, job, { ...reply, newLooks: [] });
+  });
+  const db = store.read();
+  assert.deepEqual(openSuggestions(db, 'shirt').map((s) => s.name), ['City']);
+  assert.equal(openSuggestions(db, 'extra').length, 0);
+  assert.deepEqual(db.capsules[0], before);
+  await call('POST', `/api/suggestions/${db.suggestions![0].id}/reject`);
+  assert.deepEqual(store.read().capsules[0], before);
+  assert.equal(store.read().looks.length, 0);
+});
+
+test('single-item discovery reserves a place for the shirt only, and saves it with the accepted look', async () => {
+  const { store, call, outfit } = await unplacedShirt();
+  const before = store.read().capsules[0];
+  const job = await call('POST', '/api/discover', { itemIds: ['shirt'] });
+  await store.mutate((db) => {
+    applyDiscover(db, job, { status: 'done', reason: '', looks: [
+      { ...outfit, name: 'Wrong', top: ['extra'] },
+      { ...outfit, name: 'Two outside', layer: ['extra'] },
+      outfit,
+    ] });
+  });
+  const db = store.read();
+  assert.deepEqual(db.capsules[0], before);
+  assert.deepEqual(openSuggestions(db, 'shirt').map((s) => s.name), ['City']);
+  await call('POST', `/api/suggestions/${db.suggestions![0].id}/accept`);
+  const after = store.read();
+  assert.deepEqual(after.capsules[0].pieces, [...before.pieces!, { kind: 'item', id: 'shirt' }]);
+  assert.deepEqual(after.looks[0].slots.top, [{ kind: 'item', id: 'shirt' }]);
+  assert.equal(validateDb(after), null);
+});
+
+test('the last free place cannot be promised twice or taken after the capsule fills up', async () => {
+  const { store, call, outfit } = await unplacedShirt();
+  await store.mutate((db) => {
+    for (let i = 0; i < 8; i++) {
+      db.items.push(owned('top' + i, 'tees', 'Tee ' + i));
+      db.capsules[0].pieces!.push({ kind: 'item', id: 'top' + i });
+    }
+  });
+  const job = await call('POST', '/api/discover', { itemIds: ['shirt'] });
+  await store.mutate((db) => {
+    applyDiscover(db, job, { status: 'done', reason: '', looks: [
+      { ...outfit, name: 'Over capacity', buy: [{ slot: 'layer', title: 'Coat', category: 'outerwear' }] },
+      outfit,
+    ] });
+    assert.deepEqual(db.suggestions!.map((s) => s.name), ['City']);
+    db.capsules[0].pieces!.push({ kind: 'item', id: 'extra' });
+  });
+  const db = store.read();
+  assert.equal(openSuggestions(db).length, 0);
+  assert.throws(() => discoverPrompt(db, job), { status: 409 });
+  await assert.rejects(call('POST', `/api/suggestions/${db.suggestions![0].id}/accept`), { status: 409 });
+  assert.deepEqual(store.read(), db);
+});
+
+test('a same-run shopping idea cannot displace the new garment from its last available place', async () => {
+  const { store, outfit } = await unplacedShirt();
+  const db = store.read();
+  for (let i = 0; i < 8; i++) {
+    db.items.push(owned('top' + i, 'tees', 'Tee ' + i));
+    db.capsules[0].pieces!.push({ kind: 'item', id: 'top' + i });
+  }
+  const job = db.jobs.find((j) => j.kind === 'advise')!;
+  applyAdvice(db, job, { status: 'done', reason: '', items: [], looks: [], newCapsules: [], newLooks: [outfit],
+    newNeeds: [{ capsuleId: 'C-1', title: 'Coat', category: 'outerwear', why: '' }] });
+  assert.equal(openSuggestions(db, 'shirt').length, 1);
+  assert.equal(db.needs.length, 1);
+});
+
+test('adding a wardrobe item never offers to swap another piece out to buy something', async () => {
+  const { store, call, outfit } = await unplacedShirt();
+  const job = await call('POST', '/api/discover', { itemIds: ['shirt'] });
+  const db = store.read();
+  db.capsules[0].pieces!.push({ kind: 'item', id: 'extra' });
+  applyDiscover(db, job, { status: 'done', reason: '', looks: [
+    { ...outfit, name: 'Swap', buy: [{ slot: 'layer', title: 'Coat', category: 'outerwear', replaces: 'item:extra' }] },
+    outfit,
+  ] });
+  assert.deepEqual(openSuggestions(db).map((s) => s.name), ['City']);
+});
+
 test('picked boots restrict discovery to capsules that can use them, even in another period', async () => {
   const { store, call, drained } = setup();
   const boots = { kind: 'item' as const, id: 'W-B' };
   await store.mutate((db) => {
     db.items.push(owned(boots.id, 'shoes', 'Winter boots'));
     db.capsules[0].pieces = Object.values(db.looks[0].slots).flat();
+    for (const id of ['s1', 's2', 's3']) {
+      db.items.push(owned(id, 'shoes', id));
+      db.capsules[0].pieces.push({ kind: 'item', id });
+    }
     db.capsules[0].periods = ['late-autumn'];
   });
-  await assert.rejects(call('POST', '/api/discover', { itemIds: [boots.id] }), /Жодна капсула не містить/);
+  await assert.rejects(call('POST', '/api/discover', { itemIds: [boots.id] }), { status: 409 }, 'no footwear place available');
   assert.equal(store.read().jobs.length, 0);
   assert.equal(drained(), 0);
   await store.mutate((db) => {
