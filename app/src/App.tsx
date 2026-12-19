@@ -14,6 +14,8 @@ import { ProfilePage } from './pages/Profile.tsx';
 import { Landing } from './pages/Landing.tsx';
 import { Welcome } from './pages/Welcome.tsx';
 import { pickLanguage, setLanguage, t } from './i18n.ts';
+import { ProcessBar } from './components/ProcessBar.tsx';
+import { ReviewBatchPage } from './pages/ReviewBatch.tsx';
 
 const SetupPage = lazy(() => import('./pages/Setup.tsx').then((m) => ({ default: m.SetupPage })));
 const GalleryPage = lazy(() => import('./pages/Gallery.tsx').then((m) => ({ default: m.GalleryPage })));
@@ -87,7 +89,7 @@ export default function App() {
   else if (freshAccount && section === 'home') page = <Redirect to="/setup" />;
   else if (section === 'capsules' && parts[1] === 'best') page = <Redirect to="/capsules?tab=looks&best=1" />;
   else if (section === 'capsules' && parts[1] === 'my-wardrobe') page = <Redirect to="/capsules?tab=looks&owned=1" />;
-  else if (section === 'capsules' && parts[1]) page = <CapsuleDetail id={parts[1]} />;
+  else if (section === 'capsules' && parts[1]) page = <CapsuleDetail key={parts[1]} id={parts[1]} />;
   else if (section === 'capsules') page = <CapsulesPage />;
   else if (section === 'looks' && parts[1]) page = <LookPage id={parts[1]} variantId={query.get('v')} />;
   else if (section === 'wardrobe') page = <WardrobePage openId={parts[1]} />;
@@ -97,6 +99,7 @@ export default function App() {
   else if (section === 'shopping') page = <ShoppingPage focus={query.get('need') ?? undefined} />;
   else if (section === 'profile') page = <ProfilePage tab={parts[1]} />;
   else if (section === 'glossary') page = <Redirect to="/home" />;
+  else if (section === 'review') page = <ReviewBatchPage batchId={parts[1]} />;
   else page = <HomePage />;
 
   return (
@@ -131,6 +134,7 @@ export default function App() {
             {avatar ? <Img path={avatar.path} w={120} /> : <User size={16} />}
           </a>
         </header>
+        <ProcessBar parts={parts} />
         {state.recovered && (
           <div className="banner warn">
             <TriangleAlert size={16} /> {t('Основний файл даних був пошкоджений — відкрито останню валідну копію. Наступне збереження відновить файл.')}

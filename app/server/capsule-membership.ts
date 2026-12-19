@@ -1,12 +1,9 @@
 import type { Capsule, DB, Look, LookVariant, SlotRef, Slots } from './schema.ts';
 import { SLOT_KEYS } from './schema.ts';
 import { bump, findOr404, HttpError, now } from './store.ts';
-import { capsulePieceRefs, fashionCapsules, freePlaces, inSavedSet, normalizePiece, pieceCategory, pieceGroup, pieceKey, pieceSetError, piecesOutsideSet, visibleCapsuleLooks } from '../src/capsule-pieces.ts';
-import { replaceInSlots, wearsPiece, type ReplacePair } from '../src/capsule-replace.ts';
-import { hasPieces, isBlockedEyewear } from '../src/lib.ts';
-import { sameComposition, tooClose } from '../src/look-memory.ts';
-import { targetKey, targetOf, variantsOf, type TargetIn } from '../src/look-variation.ts';
-import { hiddenLookIds } from '../src/rating.ts';
+import { capsulePieceRefs, freePlaces, inSavedSet, normalizePiece, pieceCategory, pieceGroup, pieceKey, pieceSetError, piecesOutsideSet, visibleCapsuleLooks } from '../src/capsule-pieces.ts';
+import { compositionKey, normalizedSetKey, parseRefs, pieceTitle as sharedTitle, pieceUnavailable, projectCapsuleReplacements, replaceInSlots, uniquePieces, validateProjectedCompositions, wearsPiece, withVariants, type PlannedComposition, type Refusal } from '../src/capsule-replace.ts';
+import { targetOf, variantsOf, type TargetIn } from '../src/look-variation.ts';
 
 export function requireParentCapsule(db: DB, id: string | undefined): Capsule {
   if (!id) throw new HttpError(400, 'Вибери капсулу для образу');
@@ -15,8 +12,8 @@ export function requireParentCapsule(db: DB, id: string | undefined): Capsule {
   return capsule;
 }
 
-const pieceTitle = (db: DB, r: SlotRef) =>
-  (r.kind === 'item' ? db.items.find((i) => i.id === r.id)?.title : db.needs.find((n) => n.id === r.id)?.title) ?? r.id;
+const pieceTitle = (db: DB, r: SlotRef) => sharedTitle(db, r);
+const fail = (r: Refusal) => new HttpError(r.status, r.error);
 
 /** A capsule with a saved set takes only looks made of its pieces (owner, 20.11). */
 export function assertFitsCapsule(db: DB, slots: Slots, capsule: Capsule) {
@@ -67,37 +64,17 @@ export function placeLook(db: DB, look: Look, capsule: Capsule) {
 }
 
 function refList(raw: unknown): SlotRef[] {
-  if (!Array.isArray(raw)) throw new HttpError(400, 'Набір капсули — список речей');
-  return raw.map((r) => {
-    if (!r || typeof r !== 'object' || !['item', 'need', 'product'].includes((r as SlotRef).kind) || typeof (r as SlotRef).id !== 'string') {
-      throw new HttpError(400, 'Набір капсули — список речей');
-    }
-    return { kind: (r as SlotRef).kind, id: (r as SlotRef).id };
-  });
+  const refs = parseRefs(raw);
+  if (!refs) throw new HttpError(400, 'Набір капсули — список речей');
+  return refs;
 }
 
-function unique(db: DB, refs: SlotRef[]): SlotRef[] {
-  const seen = new Set<string>();
-  return refs.map((r) => normalizePiece(db, r)).filter((r) => (seen.has(pieceKey(r)) ? false : (seen.add(pieceKey(r)), true)));
-}
+const unique = (db: DB, refs: SlotRef[]) => uniquePieces(db, refs);
 
-/** Why a piece cannot newly join a set (or take another's place): gone, inactive or merged, a closed purchase, eyewear the profile keeps out. */
-function unavailablePiece(db: DB, r: SlotRef): HttpError | null {
-  if (r.kind === 'item') {
-    const item = db.items.find((i) => i.id === r.id);
-    if (!item) return new HttpError(422, `Набір капсули: немає речі ${r.id}`);
-    if (item.status === 'inactive' || item.mergedInto) return new HttpError(422, `«${item.title}» уже неактуальна`);
-    if (isBlockedEyewear(db, item.title)) return new HttpError(422, 'Окуляри в образи не беру');
-    return null;
-  }
-  if (r.kind === 'need') {
-    const need = db.needs.find((n) => n.id === r.id);
-    if (!need) return new HttpError(422, `Набір капсули: немає покупки ${r.id}`);
-    if (need.status !== 'open') return new HttpError(422, `Покупка «${need.title}» уже закрита`);
-    if (isBlockedEyewear(db, need.title)) return new HttpError(422, 'Окуляри в образи не беру');
-    return null;
-  }
-  return new HttpError(422, 'У наборі капсули можуть бути лише речі й покупки');
+/** Why a piece cannot newly join a set (or take another's place), as the HTTP error. */
+export function unavailablePiece(db: DB, r: SlotRef): HttpError | null {
+  const refusal = pieceUnavailable(db, r);
+  return refusal ? fail(refusal) : null;
 }
 
 /**
@@ -216,14 +193,15 @@ export function placePurchaseInSet(db: DB, capsule: Capsule, purchase: SlotRef, 
     // Plan every composition first and validate full wardrobe invariants before mutating anything.
     const fresh: DB = { ...db, looks: [...db.looks] };
     const visible = visibleCapsuleLooks(fresh, capsule);
-    const planned = new Map<string, { c: Composition; slots: Slots }>();
+    const planned = new Map<string, PlannedComposition>();
     for (const c of withVariants(db, visible)) {
       if (!wearsPiece(db, c.comp.slots, from)) continue;
       const next = replaceInSlots(db, c.comp.slots, [{ from, to: purchase }]);
       if (!next) throw new HttpError(409, `Заміна порушить склад образу «${c.look.name}»`);
       planned.set(compositionKey(c), { c, slots: next.slots });
     }
-    if (planned.size) assertProjectedCompositionsValid(db, fresh, capsule, visible, planned);
+    const invalid = validateProjectedCompositions(db, capsule, planned);
+    if (invalid) throw fail(invalid);
     capsule.pieces = unique(db, capsule.pieces.map(swap));
     if (capsule.base) capsule.base = unique(db, capsule.base.map(swap));
     const at = now();
@@ -246,175 +224,28 @@ export function placePurchaseInSet(db: DB, capsule: Capsule, purchase: SlotRef, 
   return changed;
 }
 
-/** The most pairs one request may replace. */
-const MAX_REPLACEMENTS = 40;
-
-const badPairs = () => new HttpError(400, 'Заміни в наборі — список пар речей');
-
-function oneRef(raw: unknown): SlotRef {
-  if (!raw || typeof raw !== 'object' || !['item', 'need', 'product'].includes((raw as SlotRef).kind) || typeof (raw as SlotRef).id !== 'string' || !(raw as SlotRef).id) throw badPairs();
-  return { kind: (raw as SlotRef).kind, id: (raw as SlotRef).id };
-}
-
-/** Pairs as sent: well formed, normalized to items and purchases, each piece in at most one pair (no chains, cycles or fan-in). */
-function replacementPairs(db: DB, raw: unknown): ReplacePair[] {
-  if (raw === undefined || raw === null) return [];
-  if (!Array.isArray(raw)) throw badPairs();
-  if (raw.length > MAX_REPLACEMENTS) throw new HttpError(400, 'Забагато замін за раз');
-  const pairs = raw.map((p): ReplacePair => {
-    if (!p || typeof p !== 'object') throw badPairs();
-    const from = normalizePiece(db, oneRef((p as ReplacePair).from));
-    const to = normalizePiece(db, oneRef((p as ReplacePair).to));
-    if (from.kind === 'product' || to.kind === 'product') throw badPairs();
-    if (pieceKey(from) === pieceKey(to)) throw new HttpError(400, 'Річ не можна замінити нею самою');
-    return { from, to };
-  });
-  const keys = pairs.flatMap((p) => [pieceKey(p.from), pieceKey(p.to)]);
-  if (new Set(keys).size !== keys.length) throw new HttpError(400, 'Заміни в наборі не можуть перетинатися');
-  return pairs;
-}
-
-interface Composition { look: Look; variant?: LookVariant; comp: Look | LookVariant }
-const compositionKey = (c: { look: Look; variant?: LookVariant }) => targetKey(targetOf(c.look, c.variant));
-const withVariants = (db: DB, looks: Look[]): Composition[] =>
-  looks.flatMap((look) => [{ look, comp: look }, ...variantsOf(db, look.id).map((variant) => ({ look, variant, comp: variant }))]);
-
-const staleLooks = () => new HttpError(409, 'Образи в капсулі вже змінились — онови сторінку');
-
-function affectedTargetKeys(raw: unknown): string[] {
-  if (!Array.isArray(raw)) throw new HttpError(400, 'Некоректний список образів для заміни');
-  return raw.map((t) => {
-    const { lookId, variantId, rev } = (t ?? {}) as { lookId?: unknown; variantId?: unknown; rev?: unknown };
-    if (typeof lookId !== 'string' || (variantId !== undefined && variantId !== null && typeof variantId !== 'string') || !Number.isInteger(rev)) {
-      throw new HttpError(400, 'Некоректний список образів для заміни');
-    }
-    return `${lookId}|${variantId ?? ''}|${rev}`;
-  });
-}
-
 /**
- * One-click replacement of capsule pieces across its looks, all or nothing. Each pair takes a piece of the set out and
- * puts another of the same group in its place: in the set, its base, and every visible look and variant of the capsule
- * that wears it (each gets a new version). Before anything changes it checks that the pieces are still wearable, that
- * the looks it would change are exactly those the owner saw (`affectedTargets`, with their revisions), that every changed
- * outfit stays whole, and that no two outfits become the same, a copy of a look of another capsule, or too close —
- * and that no variant drifts away from its look. Returns the changed looks and variants; [] when there were no pairs.
+ * One-click replacement of capsule pieces across its looks, all or nothing. The shared projection
+ * (projectCapsuleReplacements) checks the whole contract on the wardrobe as it is; this commits its plan: the set, its
+ * base and every visible look and variant of the capsule that wears a replaced piece (each gets a new version).
+ * Returns the changed looks and variants; [] when there were no pairs (a plain set save).
  */
-/** Variants reachable from `look` through `tooClose` edges within the look's family. */
-function connectedVariants(db: DB, look: Look, family: LookVariant[], slots: (c: { look: Look; variant?: LookVariant }) => Slots): Set<string> {
-  const reached = new Set<string>(['']);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const v of family) {
-      if (reached.has(v.id)) continue;
-      const vs = slots({ look, variant: v });
-      const near = (reached.has('') && tooClose(db, slots({ look }), vs))
-        || family.some((o) => reached.has(o.id) && tooClose(db, slots({ look, variant: o }), vs));
-      if (near) {
-        reached.add(v.id);
-        grew = true;
-      }
-    }
-  }
-  return reached;
-}
-
-/** Validates complete resulting wardrobe invariants for planned composition edits before mutating anything. */
-function assertProjectedCompositionsValid(db: DB, fresh: DB, capsule: Capsule, visible: Look[], planned: Map<string, { c: Composition; slots: Slots }>) {
-  const slotsOf = (c: { look: Look; variant?: LookVariant }) => planned.get(compositionKey(c))?.slots ?? (c.variant ?? c.look).slots;
-  // 1. No two outfits of the capsule alike — hidden ones count, they are never made again.
-  const own = withVariants(db, db.looks.filter((l) => l.capsuleId === capsule.id || capsule.lookIds.includes(l.id)));
-  for (const [key, p] of planned) {
-    if (own.some((o) => compositionKey(o) !== key && sameComposition(db, slotsOf(o), p.slots))) throw new HttpError(409, 'Заміна зробить два образи в капсулі однаковими');
-  }
-  // 2. Nor a copy of a look another capsule shows.
-  const elsewhere = fashionCapsules(fresh).filter((c) => c.id !== capsule.id).flatMap((c) => withVariants(db, visibleCapsuleLooks(fresh, c)));
-  for (const p of planned.values()) {
-    if (elsewhere.some((o) => sameComposition(db, o.comp.slots, p.slots))) throw new HttpError(409, 'Такий образ уже є в іншій капсулі');
-  }
-  // 3. Projected visibility: no previously visible look may become hidden by drifting close to a disliked look.
-  const projectedLooks = db.looks.map((l) => {
-    const p = planned.get(compositionKey({ look: l }));
-    return p ? { ...l, slots: p.slots } : l;
-  });
-  const hiddenAfter = hiddenLookIds({ ...db, looks: projectedLooks });
-  for (const l of visible) {
-    if (hiddenAfter.has(l.id)) throw new HttpError(409, 'Заміна зробить образ надто схожим на прихований');
-  }
-  // 4. Separate visible families stay separate: no composition of one family becomes ≤1 core piece from another family's look or variant.
-  const mains = visible.filter((l) => hasPieces(l));
-  const families = mains.map((look) => [{ look, comp: look as Look | LookVariant }, ...variantsOf(db, look.id).map((variant) => ({ look, variant, comp: variant as Look | LookVariant }))]);
-  for (let i = 0; i < families.length; i++) {
-    for (let j = i + 1; j < families.length; j++) {
-      for (const a of families[i]) for (const b of families[j]) {
-        if (!planned.has(compositionKey(a)) && !planned.has(compositionKey(b))) continue;
-        if (tooClose(db, slotsOf(a), slotsOf(b)) && !tooClose(db, a.comp.slots, b.comp.slots)) throw new HttpError(409, 'Заміна зробить два образи в капсулі надто схожими');
-      }
-    }
-  }
-  // 5. Variant family connectivity: every variant previously connected to its parent look stays connected to it.
-  for (const look of visible) {
-    const family = variantsOf(db, look.id);
-    if (!family.length) continue;
-    if (!planned.has(compositionKey({ look })) && !family.some((variant) => planned.has(compositionKey({ look, variant })))) continue;
-    const beforeConn = connectedVariants(db, look, family, (c) => (c.variant ?? c.look).slots);
-    const afterConn = connectedVariants(db, look, family, slotsOf);
-    if (family.some((v) => beforeConn.has(v.id) && !afterConn.has(v.id))) throw new HttpError(409, 'Заміна віддалить варіант від його образу');
-  }
-}
-
 export function replaceCapsulePieces(db: DB, capsule: Capsule, body: { pieces?: unknown; base?: unknown; replacements?: unknown; affectedTargets?: unknown }): TargetIn[] {
-  const pairs = replacementPairs(db, body.replacements);
-  if (!pairs.length) {
+  if (body.replacements === undefined || body.replacements === null) {
     if (body.pieces !== undefined || body.base !== undefined) setCapsulePieces(db, capsule, body.pieces, body.base);
     return [];
   }
-  const current = new Set(capsulePieceRefs(db, capsule).map(pieceKey));
-  for (const { from, to } of pairs) {
-    if (!current.has(pieceKey(from))) throw new HttpError(409, `«${pieceTitle(db, from)}» уже не в наборі капсули`);
-    const unavailable = unavailablePiece(db, to);
-    if (unavailable) throw unavailable;
-    const fromCategory = pieceCategory(db, from);
-    const toCategory = pieceCategory(db, to);
-    if (!fromCategory || !toCategory || pieceGroup(fromCategory) !== pieceGroup(toCategory)) throw new HttpError(409, 'Вибери заміну з тієї самої групи речей');
-  }
-  const swap = (refs: SlotRef[]) => unique(db, refs.map((r) => pairs.find((p) => pieceKey(p.from) === pieceKey(normalizePiece(db, r)))?.to ?? r));
-  let pieces: SlotRef[];
-  if (body.pieces === null) throw new HttpError(400, 'Заміни потребують набору капсули');
-  if (body.pieces !== undefined) {
-    pieces = unique(db, refList(body.pieces));
-    const keys = new Set(pieces.map(pieceKey));
-    if (pairs.some((p) => !keys.has(pieceKey(p.to)) || keys.has(pieceKey(p.from)))) throw new HttpError(409, 'Набір капсули не збігається із замінами');
-  } else pieces = swap(capsulePieceRefs(db, capsule));
-  const keys = new Set(pieces.map(pieceKey));
-  const base = body.base !== undefined ? body.base : swap(capsule.base ?? []).filter((r) => keys.has(pieceKey(r)));
-
-  // A fresh array: the hidden-look cache is keyed on the array, so nothing computed earlier answers here.
-  const fresh: DB = { ...db, looks: [...db.looks] };
-  const visible = visibleCapsuleLooks(fresh, capsule);
-  const affected = withVariants(db, visible).filter((c) => pairs.some((p) => wearsPiece(db, c.comp.slots, p.from)));
-  // Always require the exact affected-target snapshot for replacements so concurrent look/variant edits cannot be clobbered.
-  const sent = affectedTargetKeys(body.affectedTargets);
-  const live = new Set(affected.map((c) => `${c.look.id}|${c.variant?.id ?? ''}|${c.comp.rev}`));
-  if (new Set(sent).size !== sent.length || sent.length !== live.size || sent.some((k) => !live.has(k))) throw staleLooks();
-
-  const planned = new Map<string, { c: Composition; slots: Slots; notes: string[] }>();
-  for (const c of affected) {
-    const next = replaceInSlots(db, c.comp.slots, pairs);
-    if (!next) throw new HttpError(409, `Заміна порушить склад образу «${c.look.name}»`);
-    planned.set(compositionKey(c), { c, slots: next.slots, notes: next.hit.map((p) => `«${pieceTitle(db, p.to)}» замість «${pieceTitle(db, p.from)}»`) });
-  }
-  assertProjectedCompositionsValid(db, fresh, capsule, visible, planned);
-
-  // The set, its base and the misfit check see the planned compositions; nothing has changed yet.
-  setCapsulePieces(db, capsule, pieces, base, [...planned.values()].map(({ c, slots }) => ({ lookId: c.look.id, variantId: c.variant?.id, nextSlots: slots })));
+  const plan = projectCapsuleReplacements(db, capsule, body);
+  if (!plan.ok) throw fail(plan);
+  capsule.pieces = plan.pieces;
+  if (plan.base.length) capsule.base = plan.base;
+  else delete capsule.base;
   const at = now();
   const changed: TargetIn[] = [];
-  for (const { c, slots, notes } of planned.values()) {
+  for (const { c, slots, notes } of plan.planned) {
     c.comp.version += 1;
     c.comp.slots = slots;
-    c.comp.versions.push({ version: c.comp.version, slots, at, note: `Набір капсули: ${notes.join('; ')}` });
+    c.comp.versions.push({ version: c.comp.version, slots, at, note: `Набір капсули: ${(notes ?? []).join('; ')}` });
     c.comp.rev += 1;
     c.comp.updatedAt = at;
     changed.push(targetOf(c.look, c.variant));
@@ -422,4 +253,56 @@ export function replaceCapsulePieces(db: DB, capsule: Capsule, body: { pieces?: 
   // Compositions changed: later checks in this mutation must not reuse the hidden-look list computed for the old ones.
   if (changed.length) db.looks = [...db.looks];
   return changed;
+}
+
+/**
+ * A set read from the looks is saved only against the set the owner saw: the union of pieces its visible looks use
+ * may have changed meanwhile (another tab, the advisor), and saving over it would silently drop or add pieces.
+ */
+export function assertDerivedSnapshot(db: DB, capsule: Capsule, raw: unknown) {
+  const expected = parseRefs(raw);
+  if (!expected) throw new HttpError(400, 'Потрібен склад капсули, який ти бачив');
+  if (normalizedSetKey(db, capsulePieceRefs(db, capsule)) !== normalizedSetKey(db, expected)) throw new HttpError(409, 'Склад капсули вже змінився — онови сторінку');
+}
+
+const badOps = () => new HttpError(400, 'Некоректна зміна набору капсули');
+
+/**
+ * Quick membership toggles (the item page): adds and removes computed against the set as it is now, inside the write,
+ * so nothing the owner did not see is dropped. A piece worn in a visible look or variant of the capsule never leaves
+ * (it is replaced from the capsule page); a new piece must be wearable; all three groups stay within the hard ceiling.
+ * An item waiting for confirmation joins as it is: its status is never changed here.
+ */
+export function applyPieceOps(db: DB, capsule: Capsule, raw: unknown) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw badOps();
+  const { add: rawAdd, remove: rawRemove, ...rest } = raw as { add?: unknown; remove?: unknown };
+  if (Object.keys(rest).length) throw badOps();
+  const add = rawAdd === undefined ? [] : parseRefs(rawAdd);
+  const remove = rawRemove === undefined ? [] : parseRefs(rawRemove);
+  if (!add || !remove || !(add.length + remove.length)) throw badOps();
+  const addN = unique(db, add);
+  const removeN = unique(db, remove);
+  if (addN.length !== add.length || removeN.length !== remove.length) throw badOps();
+  const removeKeys = new Set(removeN.map(pieceKey));
+  if (addN.some((r) => removeKeys.has(pieceKey(r)) || r.kind === 'product')) throw badOps();
+  const current = unique(db, capsule.pieces ?? capsulePieceRefs(db, capsule));
+  const held = new Set(current.map(pieceKey));
+  const fresh: DB = { ...db, looks: [...db.looks] };
+  const compositions = withVariants(db, visibleCapsuleLooks(fresh, capsule));
+  for (const r of removeN) {
+    if (!held.has(pieceKey(r))) throw new HttpError(409, `«${pieceTitle(db, r)}» уже не в наборі капсули`);
+    if (compositions.some((c) => wearsPiece(db, c.comp.slots, r))) throw new HttpError(409, `«${pieceTitle(db, r)}» є в образах капсули — заміни її на сторінці капсули`);
+  }
+  for (const r of addN) {
+    if (held.has(pieceKey(r))) throw new HttpError(409, `«${pieceTitle(db, r)}» уже в наборі капсули`);
+    const unavailable = unavailablePiece(db, r);
+    if (unavailable) throw unavailable;
+  }
+  const pieces = [...current.filter((r) => !removeKeys.has(pieceKey(r))), ...addN];
+  const base = (capsule.base ?? []).map((r) => normalizePiece(db, r)).filter((r) => !removeKeys.has(pieceKey(r)));
+  const err = pieceSetError(db, pieces, base, capsule);
+  if (err) throw new HttpError(422, err);
+  capsule.pieces = pieces;
+  if (base.length) capsule.base = base;
+  else delete capsule.base;
 }

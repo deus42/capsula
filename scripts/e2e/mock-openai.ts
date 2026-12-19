@@ -21,19 +21,21 @@ import { ADVISE_SCHEMA } from '../../app/server/advisor.ts';
 import { DISCOVER_SCHEMA } from '../../app/server/discover.ts';
 import { SHOP_SEARCH_SCHEMA, STORE_FIND_SCHEMA } from '../../app/server/shop-search.ts';
 import { WEAR_REVIEW_SCHEMA } from '../../app/server/wear-review.ts';
+import { BATCH_PLACE_SCHEMA } from '../../app/server/upload-batch.ts';
 import { siteLooks } from '../../app/src/lib.ts';
+import { fashionCapsules } from '../../app/src/capsule-pieces.ts';
 import { alreadySeen } from '../../app/src/look-memory.ts';
 import { sharp } from './deps.ts';
 import type { GarmentSpec } from './randomizer.ts';
 
 type Json = Record<string, unknown>;
-export type MockKind = 'intake' | 'visual_dedup' | 'garment_bounds' | 'face_check' | 'head_bounds' | 'fit_analysis' | 'capsule_bootstrap' | 'starter_looks' | 'advise' | 'analyze' | 'discover' | 'capsule_plan' | 'capsule_match' | 'shopsearch' | 'storefind' | 'wearreview' | 'unknown';
+export type MockKind = 'intake' | 'visual_dedup' | 'garment_bounds' | 'face_check' | 'head_bounds' | 'fit_analysis' | 'capsule_bootstrap' | 'starter_looks' | 'advise' | 'analyze' | 'discover' | 'capsule_plan' | 'capsule_match' | 'shopsearch' | 'storefind' | 'wearreview' | 'batch_place' | 'unknown';
 
 const KNOWN: [MockKind, object][] = [
   ['intake', INTAKE_SCHEMA], ['visual_dedup', VISUAL_DEDUP_SCHEMA], ['garment_bounds', GARMENT_BOUNDS_SCHEMA], ['face_check', FACE_CHECK_SCHEMA],
   ['head_bounds', HEAD_BOUNDS_SCHEMA], ['fit_analysis', FIT_ANALYSIS_SCHEMA], ['capsule_bootstrap', CAPSULE_BOOTSTRAP_SCHEMA], ['starter_looks', STARTER_LOOKS_SCHEMA],
   ['advise', ADVISE_SCHEMA], ['analyze', ANALYZE_SCHEMA], ['discover', DISCOVER_SCHEMA], ['capsule_plan', CAPSULE_PLAN_SCHEMA], ['capsule_match', CAPSULE_MATCH_SCHEMA],
-  ['shopsearch', SHOP_SEARCH_SCHEMA], ['storefind', STORE_FIND_SCHEMA], ['wearreview', WEAR_REVIEW_SCHEMA],
+  ['shopsearch', SHOP_SEARCH_SCHEMA], ['storefind', STORE_FIND_SCHEMA], ['wearreview', WEAR_REVIEW_SCHEMA], ['batch_place', BATCH_PLACE_SCHEMA],
 ];
 const SCHEMA_KIND = new Map(KNOWN.map(([k, s]) => [JSON.stringify(s), k] as const));
 /** Which job a structured request belongs to, from its schema (the server sends the exact constant). */
@@ -221,6 +223,31 @@ export function createMockEngine(opts: MockEngineOptions) {
     return { status: 'done', reason: '', looks };
   }
 
+  /** A photo burst's placement: every new piece into the first visible capsule, and one fresh look with it when one fits. */
+  function batchPlace(db: DB | null): Json {
+    const burst = db?.uploadBatches?.find((b) => b.status === 'processing' && b.placeJobId);
+    if (!db || !burst) return { status: 'done', reason: '', items: [], looks: [] };
+    const caps = fashionCapsules(db);
+    const created = burst.createdItemIds.map((id) => db.items.find((i) => i.id === id)).filter((i): i is Item => Boolean(i && !i.mergedInto && i.status !== 'inactive'));
+    const target = caps[0];
+    const items = created.map((i) => ({ itemId: i.id, capsuleIds: target ? [target.id] : [], why: 'Тримає палітру капсули.', coverNeedId: '' }));
+    const looks: Json[] = [];
+    if (target) {
+      const owned = db.items.filter((i) => i.status === 'confirmed' && !i.mergedInto);
+      const pick = (role: string) => [...created, ...owned].find((i) => roleOf(i.category) === role);
+      for (const fresh of created) {
+        const parts = new Map<string, Item>([[roleOf(fresh.category) ?? 'other', fresh]]);
+        for (const role of ['top', 'bottom', 'shoes']) if (!parts.has(role) && pick(role)) parts.set(role, pick(role)!);
+        if (!parts.has('top') || !parts.has('bottom') || !parts.has('shoes')) continue;
+        const slots: Slots = { ...emptySlots(), top: [{ kind: 'item', id: parts.get('top')!.id }], bottom: [{ kind: 'item', id: parts.get('bottom')!.id }], shoes: [{ kind: 'item', id: parts.get('shoes')!.id }] };
+        if (alreadySeen(db, slots, [])) continue;
+        looks.push({ capsuleId: target.id, name: 'Новий образ з фото', why: 'Нова річ у знайомому поєднанні.', pieceIds: [...parts.values()].map((i) => i.id) });
+        break;
+      }
+    }
+    return { status: 'done', reason: '', items, looks };
+  }
+
   function advise(db: DB | null): Json {
     const items = (db?.items ?? []).filter((i) => i.status !== 'inactive' && !i.mergedInto);
     const looks = db ? siteLooks(db) : [];
@@ -284,6 +311,7 @@ export function createMockEngine(opts: MockEngineOptions) {
         case 'starter_looks': return starterLooks(db, prompt);
         case 'advise': return advise(db);
         case 'discover': return discover(db);
+        case 'batch_place': return batchPlace(db);
         default: return schemaDefault(schema) as Json;
       }
     },

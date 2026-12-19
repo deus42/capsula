@@ -1,14 +1,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import type { DB, Item, Job, Slots, SnapshotSlot } from './schema.ts';
 import type { Store } from './store.ts';
 import { newId, now } from './store.ts';
-import { detectImageType, prewarm, resolveAllowed, thumbnail } from './media.ts';
+import { allowedRoots, detectImageType, prewarm, resolveAllowed, thumbnail } from './media.ts';
 import { ANALYZE_SCHEMA, INTAKE_SCHEMA, VISUAL_DEDUP_SCHEMA, analyzePrompt, applyAnalyze, applyIntake, intakeComparisonGroups, intakePrompt, lookPieces, needsVisualCheck, visualDedupPrompt, type IntakeReply } from './analysis.ts';
 import { coverNeed, dropOrphanSuggestionJobs, queueChangedLookRenders, queueMissingItemPackshots, queueMissingNeedPackshots, queueNewLookRenders, queueSuggestionRenders, resumeQueueDeferredTryons, resumeWaitingTryonsForRef, snapshotSlots, suggestionsToRender, wakeSuggestionRenders } from './routes.ts';
-import { QUEUE_FULL_PREFIX } from './quota.ts';
+import { PAUSED, QUEUE_FULL_PREFIX } from './quota.ts';
+import { BATCH_PLACE_SCHEMA, abandonedBatches, applyBatchPlacement, batchIntakeEnded, batchPlacePrompt, coverBlocked, findBatch, maybeEnqueueBatchPlacement, placementFailed, placementPictures, recordBatchIntake, stalledBatches, type PlacementPicture } from './upload-batch.ts';
 import { isEyewear, suggestionCover } from '../src/lib.ts';
 import { matchesProfileIdentity } from '../src/identity-match.ts';
 import { cleanupUnreferencedSuggestionRenders, suggestionPictures } from './suggestion-lifecycle.ts';
@@ -248,16 +250,28 @@ function staleIdentity(db: DB, j: Job) {
  * purchase always comes with one). A burst that changed nothing spends no advisor run.
  */
 export function finishIntakeBurst(db: DB, job: Job): Job | null {
-  if (job.kind !== 'intake') return null;
-  if (db.jobs.some((x) => x.kind === 'intake' && x.id !== job.id && (x.state === 'queued' || x.state === 'running'))) return null;
+  // Post-setup bursts («Перегляд») have their own end: their placement, then the review.
+  if (job.kind !== 'intake' || job.uploadBatchId) return null;
+  if (db.jobs.some((x) => x.kind === 'intake' && !x.uploadBatchId && x.id !== job.id && (x.state === 'queued' || x.state === 'running'))) return null;
   const lastAdvice = db.jobs.filter((x) => x.kind === 'advise').map((x) => x.createdAt).sort().at(-1) ?? '';
-  const burst = db.jobs.filter((x) => x.kind === 'intake' && x.state === 'done' && (x.finishedAt ?? '') > lastAdvice && (x.createdItemIds?.length || x.attachedItemIds?.length));
+  const burst = db.jobs.filter((x) => x.kind === 'intake' && !x.uploadBatchId && x.state === 'done' && (x.finishedAt ?? '') > lastAdvice && (x.createdItemIds?.length || x.attachedItemIds?.length));
   if (!burst.length) return null;
   const created = burst.reduce((n, x) => n + (x.createdItemIds?.length ?? 0), 0);
   const advice = queueAdvice(db, `Нові речі з фото: ${created}`);
   // The rating after the setup's own photos is the setup's (it may still run after an early exit).
   if (advice && burst.some((x) => x.starter)) advice.starter = true;
   return advice;
+}
+
+/**
+ * A job of photo intake ended in any way: a burst's photo is counted and its placement may start; a placement that
+ * will not finish leaves the burst ready without it; a plain upload closes its burst with one advisor run.
+ */
+export function intakeEnded(db: DB, j: Job) {
+  if (j.kind === 'batch_place') return void placementFailed(db, j);
+  if (j.kind !== 'intake') return;
+  if (!j.uploadBatchId) return void finishIntakeBurst(db, j);
+  if (batchIntakeEnded(db, j).advise) queueAdvice(db, 'Нові фото речей');
 }
 
 /** `fit`: the profile's fit rule (fitPromptBlock), applied to pieces still to buy. */
@@ -708,6 +722,25 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
       prompt = wearReviewPrompt(db0, job, { photos: photos.length, render: Boolean(render) });
       wearRenderId = render?.id;
       schema = WEAR_REVIEW_SCHEMA;
+    } else if (job.kind === 'batch_place') {
+      // Only catalogue pictures or face-free garment crops of the new pieces, never an uploaded photo.
+      const dir = path.join(jobDir, 'items');
+      fs.mkdirSync(dir, { recursive: true });
+      const burst = findBatch(db0, job.uploadBatchId);
+      for (const pic of burst ? placementPictures(db0, burst) : []) {
+        // A picture outside the allowed folders, aliasing a personal upload, or failing its digest check is not attached.
+        if (!verifiedPlacementFile(projectRoot, store.dataDir, pic, db0)) continue;
+        try {
+          const t = await thumbnail(projectRoot, store.dataDir, pic.path, pic.path, 320);
+          const dest = path.join(dir, `${pic.itemId}.jpg`);
+          fs.copyFileSync(t, dest);
+          images.push(dest);
+        } catch {
+          /* a missing picture only removes visual context */
+        }
+      }
+      prompt = batchPlacePrompt(db0, job, images);
+      schema = BATCH_PLACE_SCHEMA;
     } else if (job.kind === 'advise') {
       // The advisor sees the catalogue photos of the items it rates now (never personal photos).
       const dir = path.join(jobDir, 'items');
@@ -762,10 +795,10 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
       // Claimed by runSafe; cancelled since (or taken back by recover): nothing is sent.
       if (!j || j.state !== 'running') return false;
       if (deferArchivedIntake(db, j)) {
-        finishIntakeBurst(db, j);
+        intakeEnded(db, j);
         return false;
       }
-      j.stateNote = job.kind === 'intake' ? (job.intakeIntent === 'person' ? 'Перевіряю фото для примірок…' : 'Розпізнаю речі на фото…') : job.kind === 'shopsearch' ? 'Шукаю варіанти в магазинах…' : job.kind === 'storefind' ? 'Шукаю найближчі магазини…' : job.kind === 'discover' ? 'Шукаю нові образи…' : job.kind === 'capsule_plan' ? 'Підбираю капсули за запитом…' : job.kind === 'capsule_match' ? 'Розкладаю гардероб по капсулах…' : job.kind === 'capsule_bootstrap' ? 'Підбираю капсули з твоїх речей…' : job.kind === 'starter_looks' ? 'Складаю перші образи…' : job.kind === 'advise' ? 'Порадник оцінює гардероб…' : job.kind === 'fit_analysis' ? 'Визначаю крій по фігурі…' : job.kind === 'wearreview' ? 'Стиліст дивиться фото образу…' : 'Складаю образи з твоїх речей…';
+      j.stateNote = job.kind === 'intake' ? (job.intakeIntent === 'person' ? 'Перевіряю фото для примірок…' : 'Розпізнаю речі на фото…') : job.kind === 'shopsearch' ? 'Шукаю варіанти в магазинах…' : job.kind === 'storefind' ? 'Шукаю найближчі магазини…' : job.kind === 'discover' ? 'Шукаю нові образи…' : job.kind === 'capsule_plan' ? 'Підбираю капсули за запитом…' : job.kind === 'capsule_match' ? 'Розкладаю гардероб по капсулах…' : job.kind === 'capsule_bootstrap' ? 'Підбираю капсули з твоїх речей…' : job.kind === 'starter_looks' ? 'Складаю перші образи…' : job.kind === 'batch_place' ? 'Розкладаю нові речі по капсулах…' : job.kind === 'advise' ? 'Порадник оцінює гардероб…' : job.kind === 'fit_analysis' ? 'Визначаю крій по фігурі…' : job.kind === 'wearreview' ? 'Стиліст дивиться фото образу…' : 'Складаю образи з твоїх речей…';
       j.logPath = path.relative(projectRoot, logFile);
       return true;
     });
@@ -795,19 +828,19 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
     let coversBefore: string[] = [];
     await store.mutate((db) => {
       const j = db.jobs.find((x) => x.id === jobId)!;
-      if (deferArchivedIntake(db, j)) return void finishIntakeBurst(db, j);
+      if (deferArchivedIntake(db, j)) return void intakeEnded(db, j);
       coversBefore = suggestionPictures(db);
       j.finishedAt = now();
       if (!reply) {
         j.state = 'error';
         j.stateNote = exit.err || `Codex не повернув відповідь (код ${String(exit.code)}) — див. журнал`;
-        finishIntakeBurst(db, j);
+        intakeEnded(db, j);
         return;
       }
       if (reply.status === 'error') {
         j.state = 'error';
         j.stateNote = String(reply.reason || 'Codex не зміг виконати аналіз');
-        finishIntakeBurst(db, j);
+        intakeEnded(db, j);
         return;
       }
       if (j.kind === 'wearreview') {
@@ -824,6 +857,8 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
         const changed = [...out.modifiedLookIds];
         let closed = 0;
         for (const c of out.covered) {
+          // A purchase the person declined for this piece, or one a photo review is deciding, is left alone.
+          if (coverBlocked(db, c.itemId, c.needId)) continue;
           try {
             changed.push(...coverNeed(db, c.needId, c.itemId, false).looks);
             closed += 1;
@@ -896,6 +931,25 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
         j.stateNote = out.note;
         return;
       }
+      if (j.kind === 'batch_place') {
+        j.state = 'done';
+        j.stateNote = applyBatchPlacement(db, j, reply as never);
+        return;
+      }
+      if (j.kind === 'intake' && j.uploadBatchId) {
+        // A post-setup burst: new pieces wait for the review; covers are staged, never applied here.
+        const outcome = applyIntake(db, j, reply as never);
+        j.createdItemIds = outcome.created;
+        j.attachedItemIds = [...new Set([...outcome.attachedTo, ...(outcome.labelFor ? [outcome.labelFor] : [])])];
+        queueMissingItemPackshots(db, [...outcome.created, ...outcome.attachedTo]);
+        for (const id of outcome.attachedTo) resumeWaitingTryonsForRef(db, 'item', id, resume());
+        if (outcome.attachedTo.length) wakeSuggestionRenders(db, opts.autoTryOn, ...outcome.attachedTo.map((id) => ({ kind: 'item' as const, id })));
+        recordBatchIntake(db, j, outcome);
+        j.state = 'done';
+        j.stateNote = outcome.note;
+        if (maybeEnqueueBatchPlacement(db, j.uploadBatchId).advise) queueAdvice(db, 'Нові фото речей');
+        return;
+      }
       if (j.kind === 'intake') {
         const outcome = applyIntake(db, j, reply as never);
         j.createdItemIds = outcome.created;
@@ -911,6 +965,7 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
         // An upload that is an open recommendation leaves the shopping list and replaces the stand-in in looks and renders.
         const covered: string[] = [];
         for (const c of outcome.covers) {
+          if (coverBlocked(db, c.itemId, c.needId)) continue;
           try {
             const res = coverNeed(db, c.needId, c.itemId, opts.autoTryOn);
             covered.push(`закриває покупку «${res.need.title}»${res.looks.length ? `, образів оновлено: ${res.looks.length}` : ''}`);
@@ -1071,7 +1126,7 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
   async function runOne(jobId: string) {
     const db0 = store.read();
     const job = db0.jobs.find((j) => j.id === jobId)!;
-    if (job.kind === 'intake' || job.kind === 'analyze' || job.kind === 'shopsearch' || job.kind === 'advise' || job.kind === 'storefind' || job.kind === 'discover' || job.kind === 'wearreview' || job.kind === 'capsule_plan' || job.kind === 'capsule_match' || job.kind === 'fit_analysis' || job.kind === 'capsule_bootstrap' || job.kind === 'starter_looks') return runAnalysis(jobId);
+    if (job.kind === 'intake' || job.kind === 'analyze' || job.kind === 'shopsearch' || job.kind === 'advise' || job.kind === 'storefind' || job.kind === 'discover' || job.kind === 'wearreview' || job.kind === 'capsule_plan' || job.kind === 'capsule_match' || job.kind === 'fit_analysis' || job.kind === 'capsule_bootstrap' || job.kind === 'starter_looks' || job.kind === 'batch_place') return runAnalysis(jobId);
     if (job.kind === 'identity_prep') return runIdentityPrep(jobId);
     const isPackshot = job.kind === 'packshot';
     if (!isPackshot && (db0.profile.identity?.disabledReason || job.snapshot.identity?.disabledReason)) throw Error(db0.profile.identity?.disabledReason || job.snapshot.identity!.disabledReason);
@@ -1266,6 +1321,7 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
           id: newId('P'),
           kind: 'packshot' as const,
           path: path.relative(projectRoot, target),
+          sha256: createHash('sha256').update(fs.readFileSync(target)).digest('hex'),
           originalName: `${title} — packshot`,
           source: 'generated' as const,
           note: `Генеративна реконструкція (${opts.engine ? opts.engine.imageLabel : settings.codexModel}); не доказ складу, розміру чи прихованих деталей.${note ? ` ${note}` : ''}`,
@@ -1415,7 +1471,7 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
             j.state = 'error';
             j.stateNote = note;
             j.finishedAt = now();
-            finishIntakeBurst(db, j);
+            intakeEnded(db, j);
           }
         })
         .catch(() => undefined);
@@ -1520,7 +1576,24 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
         // What the owner starts by hand (photo intake, analyzer) goes first, then try-ons, then packshots.
         // Shop searches take minutes: they come after uploads and «Підібрати», one at a time, so a slot stays free.
         // The advisor is background text work: after try-ons, alongside packshots.
-        const batch = (k?: string) => (k === 'intake' || k === 'analyze' || k === 'discover' || k === 'wearreview' || k === 'identity_prep' || k === 'capsule_plan' || k === 'capsule_match' || k === 'fit_analysis' || k === 'capsule_bootstrap' || k === 'starter_looks' ? 0 : k === 'shopsearch' || k === 'storefind' ? 0.5 : k === 'packshot' || k === 'advise' ? 2 : 1);
+        // A placement that cannot start (the budget is paused) never holds a review back: the burst is ready without it.
+        const stuck = opts.canStart ? db.jobs.filter((j) => j.kind === 'batch_place' && j.state === 'queued' && !active.has(j.id) && !opts.canStart!(j)).map((j) => j.id) : [];
+        if (stuck.length) {
+          const settled = await store.mutate((d) => {
+            let n = 0;
+            for (const j of d.jobs) {
+              if (!stuck.includes(j.id) || j.state !== 'queued') continue;
+              j.state = 'needs_data';
+              j.finishedAt = now();
+              j.stateNote = PAUSED;
+              placementFailed(d, j);
+              n += 1;
+            }
+            return n;
+          }).catch(() => 0);
+          if (settled) continue;
+        }
+        const batch = (k?: string) => (k === 'intake' || k === 'batch_place' || k === 'analyze' || k === 'discover' || k === 'wearreview' || k === 'identity_prep' || k === 'capsule_plan' || k === 'capsule_match' || k === 'fit_analysis' || k === 'capsule_bootstrap' || k === 'starter_looks' ? 0 : k === 'shopsearch' || k === 'storefind' ? 0.5 : k === 'packshot' || k === 'advise' ? 2 : 1);
         const queued = db.jobs
           .filter((j) => j.state === 'queued' && !active.has(j.id) && (!opts.canStart || opts.canStart(j)))
           // Within try-ons the newest request goes first, so a picture the owner just asked for does not wait behind a batch.
@@ -1534,11 +1607,18 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
           // Uploads are triaged one at a time so the same garment on several photos is recognised as one item.
           const activeKinds = [...active].map((id) => db.jobs.find((x) => x.id === id)?.kind);
           // The advisor rates items with their catalogue pictures, so it waits for uploads and pictures still being made.
-          const photosPending = db.jobs.some((x) => (x.kind === 'packshot' || x.kind === 'intake') && (x.state === 'queued' || x.state === 'running'));
+          // Work the budget holds back does not count: a paused picture never blocks the advisor or a placement.
+          const runnable = (x: Job) => x.state === 'running' || (x.state === 'queued' && (!opts.canStart || opts.canStart(x)));
+          const photosPending = db.jobs.some((x) => (x.kind === 'packshot' || x.kind === 'intake') && runnable(x));
+          // A placement waits for its burst's recognition and the catalogue pictures of its new pieces.
+          const placementWaits = (j: Job) => {
+            const burst = findBatch(db, j.uploadBatchId);
+            return Boolean(burst && db.jobs.some((x) => runnable(x) && ((x.kind === 'intake' && x.uploadBatchId === burst.id) || (x.kind === 'packshot' && x.itemId && burst.createdItemIds.includes(x.itemId)))));
+          };
           // The starter looks wait for the concept pictures of the purchases just approved with the capsules: their
           // try-ons are queued at once and, without a picture, would stop at «needs_data» with nothing to wake them.
           const conceptsPending = db.jobs.some((x) => x.kind === 'packshot' && x.needId && (x.state === 'queued' || x.state === 'running'));
-          const idx = queued.findIndex((j) => !(j.kind === 'intake' && activeKinds.includes('intake')) && !((j.kind === 'shopsearch' || j.kind === 'storefind') && (activeKinds.includes('shopsearch') || activeKinds.includes('storefind'))) && !(j.kind === 'advise' && (activeKinds.includes('advise') || photosPending)) && !(j.kind === 'starter_looks' && conceptsPending));
+          const idx = queued.findIndex((j) => !(j.kind === 'intake' && activeKinds.includes('intake')) && !((j.kind === 'shopsearch' || j.kind === 'storefind') && (activeKinds.includes('shopsearch') || activeKinds.includes('storefind'))) && !(j.kind === 'advise' && (activeKinds.includes('advise') || photosPending)) && !(j.kind === 'starter_looks' && conceptsPending) && !(j.kind === 'batch_place' && placementWaits(j)));
           if (idx < 0) break;
           const next = queued.splice(idx, 1)[0];
           active.add(next.id);
@@ -1580,6 +1660,14 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
         for (const j of db.jobs) if (ownRunning(j)) {
           // A proposal closed while its try-on was interrupted: it is not started again.
           // If the image call had already produced a finished PNG before the restart, mark done so the allowance counts it.
+          // An interrupted placement is not repeated: its burst is ready for the review without it.
+          if (j.kind === 'batch_place') {
+            j.state = 'needs_data';
+            j.finishedAt = now();
+            j.stateNote = 'Перервано перезапуском сервера';
+            placementFailed(db, j);
+            continue;
+          }
           if (j.suggestionId && db.suggestions?.find((x) => x.id === j.suggestionId)?.status !== 'open') {
             const produced = path.join(store.dataDir, 'jobs', j.id, 'result.png');
             const madePng = fs.existsSync(produced) && detectImageType(fs.readFileSync(produced)) === 'png';
@@ -1601,10 +1689,46 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
     if (opts.autoTryOn !== false && suggestionsToRender(store.read()).length) {
       backfilled = await store.mutate((db) => queueSuggestionRenders(db, opts.autoTryOn).filter((j) => j.state === 'queued').length);
     }
+    // Checked synchronously first: an idle wardrobe recovers in the same few ticks as before.
+    const cur = alive() ? store.read() : null;
+    const hasQueuedSealed = (d: DB) => (d.uploadBatches ?? []).some((b) =>
+      b.status === 'processing' && Boolean(b.sealedAt) && b.intakeJobIds.some((id) => d.jobs.some((j) => j.id === id && j.state === 'queued')),
+    );
+    const sealed = cur && (abandonedBatches(cur).length || stalledBatches(cur).length) ? await sealAbandoned() : 0;
+    const queuedSealed = cur && hasQueuedSealed(cur) ? 1 : 0;
     // A restart between the last starter job and the setup's close: it closes now, unless a starter try-on parked
     // for queue room wakes first (it then counts as waiting in the queue).
     const woke = await settleEarlyExit();
-    return requeued + backfilled + (woke ? 1 : 0);
+    return requeued + backfilled + sealed + queuedSealed + (woke ? 1 : 0);
+  }
+
+  /**
+   * Bursts whose page closed mid-upload are sealed after two idle minutes, so their review still comes; a sealed burst
+   * whose recognition ended without queueing its placement (its last photo cancelled, a restart) gets it now. Also
+   * returns >0 when a sealed burst still has queued intake jobs waiting for drain().
+   */
+  async function sealAbandoned(): Promise<number> {
+    if (!alive()) return 0;
+    const first = store.read();
+    const queuedSealed = (first.uploadBatches ?? []).some((b) =>
+      b.status === 'processing' && Boolean(b.sealedAt) && b.intakeJobIds.some((id) => first.jobs.some((j) => j.id === id && j.state === 'queued')),
+    );
+    if (!abandonedBatches(first).length && !stalledBatches(first).length) return queuedSealed ? 1 : 0;
+    const n = await store.mutate((db) => {
+      const due = abandonedBatches(db);
+      for (const b of due) {
+        b.sealedAt = now();
+        b.updatedAt = b.sealedAt;
+      }
+      let count = 0;
+      for (const b of [...due, ...stalledBatches(db).filter((x) => !due.includes(x))]) {
+        const next = maybeEnqueueBatchPlacement(db, b.id);
+        if (next.advise) queueAdvice(db, 'Нові фото речей');
+        if (next.job || next.advise || due.includes(b)) count += 1;
+      }
+      return count;
+    });
+    return n || (queuedSealed ? 1 : 0);
   }
 
   // The weekly review (owner, 18.11): first checked two minutes after start, then hourly;
@@ -1629,7 +1753,11 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
       .then(() => drain())
       .catch(() => undefined);
   };
-  const timers = [setTimeout(weeklyCheck, opts.weeklyDelayMs ?? 2 * 60 * 1000), setInterval(weeklyCheck, 60 * 60 * 1000)];
+  const sealCheck = () => {
+    if (stopped) return;
+    void sealAbandoned().then((n) => (n ? drain() : undefined)).catch(() => undefined);
+  };
+  const timers = [setTimeout(weeklyCheck, opts.weeklyDelayMs ?? 2 * 60 * 1000), setInterval(weeklyCheck, 60 * 60 * 1000), setInterval(sealCheck, 30_000)];
   for (const t of timers) t.unref?.();
   /** A deleted account's queue stops: no new jobs start and the weekly review ends. */
   const stop = () => {
@@ -1639,4 +1767,57 @@ export function createRunner(baseStore: Store, projectRoot: string, codexBin = f
   };
 
   return { state, drain, recover, stop };
+}
+
+/**
+ * Whether a placement picture may be attached: inside the allowed canonical roots (never via a symlink escaping them),
+ * never resolving to the same canonical file or filesystem identity (`dev`, `ino` — catching case-insensitive APFS
+ * aliases and hard links) as any non-generated photo or its crop source, and matching its required SHA-256 digest for
+ * both packshots and crops. Anything else leaves the placement to the text alone.
+ */
+export function verifiedPlacementFile(projectRoot: string, dataDir: string, pic: PlacementPicture, db?: DB): string | null {
+  try {
+    if (!pic.sha256 || !/^[a-f0-9]{64}$/.test(pic.sha256)) return null;
+    const file = resolveAllowed(projectRoot, dataDir, pic.path);
+    const real = (p: string) => (fs.realpathSync.native ? fs.realpathSync.native(p) : fs.realpathSync(p));
+    const realFile = real(file);
+    const fileStat = fs.statSync(realFile);
+    const sameFile = (rel: string) => {
+      try {
+        // Resolve protected paths directly against projectRoot and never use fs.existsSync (which suppresses EPERM/EACCES).
+        // Only genuine ENOENT/ENOTDIR means the protected file does not exist; any permission or IO error fails closed.
+        const resolved = path.resolve(projectRoot, rel);
+        const st = fs.statSync(resolved);
+        if (st.dev === fileStat.dev && st.ino === fileStat.ino) return true;
+        return real(resolved) === realFile;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException)?.code;
+        return code !== 'ENOENT' && code !== 'ENOTDIR';
+      }
+    };
+    const realRoots = allowedRoots(projectRoot, dataDir).flatMap((r) => {
+      const dir = r.slice(0, -1);
+      if (!fs.existsSync(dir)) return [];
+      try {
+        return [real(dir) + path.sep];
+      } catch {
+        return [];
+      }
+    });
+    if (!realRoots.some((root) => realFile.startsWith(root))) return null;
+    if (pic.sourcePath && sameFile(pic.sourcePath)) return null;
+    if (db) {
+      for (const p of db.photos) {
+        if (p.source === 'generated') continue;
+        for (const rel of [p.path, ...(p.originalPath ? [p.originalPath] : [])]) {
+          if (sameFile(rel)) return null;
+        }
+      }
+    }
+    const actual = createHash('sha256').update(fs.readFileSync(realFile)).digest('hex');
+    if (actual !== pic.sha256) return null;
+    return realFile;
+  } catch {
+    return null;
+  }
 }

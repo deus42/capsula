@@ -655,7 +655,7 @@ test('Step 4 starter try-ons follow the free setup: none once its six are used, 
     ids.push(item.id);
   }
   const capsule: Capsule = await call('POST', '/api/capsules', { name: 'Weekend' });
-  await call('PATCH', `/api/capsules/${capsule.id}`, { rev: store.read().capsules[0].rev, pieces: ids.map((id) => ({ kind: 'item', id })) });
+  await call('PATCH', `/api/capsules/${capsule.id}`, { rev: store.read().capsules[0].rev, expectedDerivedPieces: [], pieces: ids.map((id) => ({ kind: 'item', id })) });
   const reply = { status: 'done', reason: '', looks: [
     { capsuleId: capsule.id, name: 'One', why: '', pieceIds: [ids[0], ids[3], ids[6]] },
     { capsuleId: capsule.id, name: 'Two', why: '', pieceIds: [ids[1], ids[4], ids[7]] },

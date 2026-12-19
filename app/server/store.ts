@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { DB } from './schema.ts';
 import { validateDb } from './schema.ts';
 import { hasLegacyVariants, migrateLookVariants } from './variants.ts';
+import { reconcileUploadBatches, reviewFingerprints } from './upload-batch.ts';
 
 export class HttpError extends Error {
   status: number;
@@ -274,7 +275,12 @@ export function createStore(dataDir: string, seed: () => DB): Store {
         const lock = await acquireStoreLock(dataDir);
         try {
           const db = load(lock);
+          // The review fingerprints before the change: a change made elsewhere (a piece confirmed in the wardrobe, a
+          // duplicate target taken out) moves the revision of a ready review.
+          const reviews = reviewFingerprints(db);
           const out = fn(db);
+          // After the change (and an account's trim, which runs inside fn), before validation: never queues work.
+          reconcileUploadBatches(db, reviews);
           db.revision += 1;
           db.updatedAt = new Date().toISOString();
           const err = validateDb(db);

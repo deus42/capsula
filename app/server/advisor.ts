@@ -15,6 +15,7 @@ import { alreadySeen, refusedPieces, sameComposition } from '../src/look-memory.
 import { CAPSULE_LIMITS, buysFitSet, buysFitSlots, capsuleSet, fashionCapsules, inSavedSet, lookFitsSet, matchingNeed, pieceGroup, pieceKey, piecesOutsideSet, sameTitle } from '../src/capsule-pieces.ts';
 import { addVariant, closeLook, exactComposition } from './variants.ts';
 import { fitPromptBlock } from './fit.ts';
+import { coverBlocked } from './upload-batch.ts';
 import { allCompositions, targetOf, uniqueTargets, type TargetIn } from '../src/look-variation.ts';
 
 const str = { type: 'string' } as const;
@@ -398,6 +399,8 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
     const reason = text(c.reason, 200);
     if (!item || item.status !== 'confirmed' || !need || !reason || need.category !== item.category || need.replaces === item.id) continue;
     if (covered.some((x) => x.needId === need.id || x.itemId === item.id)) continue;
+    // A purchase the person declined for this piece, or one a photo review is deciding, stays open.
+    if (coverBlocked(db, item.id, need.id)) continue;
     covered.push({ itemId: item.id, needId: need.id, reason });
   }
   const parts = [`Оцінено речей: ${rated}`, added ? `пропозицій: ${added}` : '', replaced ? `замінити: ${replaced}` : '', gaps ? `для капсул: ${gaps}` : ''].filter(Boolean);

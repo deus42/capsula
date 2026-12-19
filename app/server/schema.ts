@@ -359,7 +359,7 @@ export interface SnapshotSlot {
 export interface Job {
   id: string;
   /** Missing kind means a try-on (records created before packshots). */
-  kind?: 'tryon' | 'packshot' | 'intake' | 'analyze' | 'shopsearch' | 'advise' | 'storefind' | 'discover' | 'wearreview' | 'identity_prep' | 'capsule_plan' | 'capsule_match' | 'fit_analysis' | 'capsule_bootstrap' | 'starter_looks';
+  kind?: 'tryon' | 'packshot' | 'intake' | 'analyze' | 'shopsearch' | 'advise' | 'storefind' | 'discover' | 'wearreview' | 'identity_prep' | 'capsule_plan' | 'capsule_match' | 'fit_analysis' | 'capsule_bootstrap' | 'starter_looks' | 'batch_place';
   lookId?: string;
   /** tryon: the variant of `lookId` this picture is for; absent for the look itself. */
   variantId?: string;
@@ -372,6 +372,10 @@ export interface Job {
   intakeIntent?: 'auto' | 'person' | 'garments';
   /** intake: batch upload during onboarding defers per-photo background advisor runs. */
   batch?: boolean;
+  /** intake / batch_place: the post-setup upload burst (UploadBatch) this job belongs to. */
+  uploadBatchId?: string;
+  /** intake: its burst was closed and pruned; the job is never retried into a new burst. */
+  uploadBatchClosed?: true;
   /** identity_prep: original photos and preferences for building the candidate base portrait + headless body crop. */
   identityInput?: { facePhotoId: string; bodyPhotoId: string; noGlasses: boolean; hairstyle?: string };
   /** capsule_match: optional subset of capsule ids to match wardrobe pieces onto; starter_looks: the approved capsules. */
@@ -685,6 +689,69 @@ export interface OnboardingState {
   pendingCharges?: PendingStarterCharge[];
 }
 
+/** A purchase an uploaded piece may cover, staged for the person's decision in «Перегляд». */
+export interface StagedCover {
+  itemId: string;
+  needId: string;
+  source: 'created' | 'attached';
+  /** The upload photo that suggested it (a split or detached photo drops the cover). */
+  photoId?: string;
+}
+
+export interface BatchItemDraft {
+  itemId: string;
+  suggestedCapsuleIds: string[];
+  why?: string;
+}
+
+/** A first look for a new piece, made only of confirmed items and the burst's new pieces; saved only on «Застосувати». */
+export interface BatchLookDraft {
+  id: string;
+  capsuleId: string;
+  name: string;
+  why: string;
+  slots: Slots;
+  featuredItemIds: string[];
+}
+
+/**
+ * One post-setup upload burst (a file-picker selection): its photos are recognised, then one placement proposes where
+ * the new pieces go; nothing reaches capsules, looks or purchases until the person applies the review.
+ */
+export interface UploadBatch {
+  id: string;
+  key: string;
+  rev: number;
+  createdAt: string;
+  updatedAt: string;
+  sealedAt?: string;
+  placementSettledAt?: string;
+  photoIds: string[];
+  intakeJobIds: string[];
+  createdItemIds: string[];
+  /** Batch item id → the upload photo it came from. */
+  itemPhotoMap?: Record<string, string>;
+  attachedItemIds: string[];
+  /** New pieces whose upload photo was split off or detached: the burst proposes nothing for them any more. */
+  invalidatedItemIds?: string[];
+  skippedPhotoIds?: string[];
+  stagedCovers?: StagedCover[];
+  itemDrafts?: BatchItemDraft[];
+  lookDrafts?: BatchLookDraft[];
+  placeJobId?: string;
+  placementNote?: string;
+  appliedTargets?: { lookId: string; variantId?: string; lookVersion: number }[];
+  appliedTryonJobIds?: string[];
+  status: 'processing' | 'ready' | 'applied' | 'dismissed';
+  seenAt?: string;
+  appliedAt?: string;
+  dismissedAt?: string;
+  tryonNotifDismissedAt?: string;
+}
+
+export const UPLOAD_BATCH_STATUSES = ['processing', 'ready', 'applied', 'dismissed'] as const;
+export const BATCH_KEY = /^[a-zA-Z0-9_-]{12,48}$/;
+
 export interface DB {
   schemaVersion: number;
   revision: number;
@@ -714,6 +781,12 @@ export interface DB {
   wears?: Wear[];
   /** Step-by-step setup drafts and progress (optional: older databases have none). */
   onboarding?: OnboardingState;
+  /** Post-setup upload bursts waiting for, or past, their review (optional). */
+  uploadBatches?: UploadBatch[];
+  /** Keys of closed and pruned bursts: a late photo never reopens one (FIFO, at most 200). */
+  closedBatchKeys?: string[];
+  /** «Не закриває»: purchases the person said a piece does not cover; never proposed again for that piece. */
+  declinedCovers?: { itemId: string; needId: string; at: string }[];
 }
 
 export function emptySlots(): Slots {
@@ -737,6 +810,55 @@ function versionsError(versions: unknown, current: number, kept: number | undefi
   }
   if (!seen.has(current)) return 'немає поточної версії';
   if (kept !== undefined && !seen.has(kept)) return 'немає збереженої версії';
+  return null;
+}
+
+type Has = (c: (typeof COLLECTIONS)[number], id: string) => boolean;
+const isDate = (v: unknown) => typeof v === 'string' && Number.isFinite(Date.parse(v));
+const strList = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+
+function validSlots(slots: unknown, has: Has): boolean {
+  if (!slots || typeof slots !== 'object') return false;
+  return SLOT_KEYS.every((k) => Array.isArray((slots as Slots)[k]) && (slots as Slots)[k].every((r) => r && (r.kind === 'item' || r.kind === 'need' || r.kind === 'product') && typeof r.id === 'string'
+    && has(r.kind === 'item' ? 'items' : r.kind === 'need' ? 'needs' : 'products', r.id)));
+}
+
+/** Upload bursts, closed keys and declined covers: well formed and pointing only at records that exist. */
+function uploadBatchesError(d: DB, has: Has): string | null {
+  if (d.closedBatchKeys !== undefined && (!strList(d.closedBatchKeys) || d.closedBatchKeys.length > 200)) return 'Партії фото: некоректні закриті ключі';
+  if (d.declinedCovers !== undefined) {
+    if (!Array.isArray(d.declinedCovers)) return 'Партії фото: некоректні відхилені покупки';
+    for (const x of d.declinedCovers) if (!x || typeof x.itemId !== 'string' || typeof x.needId !== 'string' || !isDate(x.at)) return 'Партії фото: некоректна відхилена покупка';
+  }
+  if (d.uploadBatches === undefined) return null;
+  if (!Array.isArray(d.uploadBatches)) return 'Колекція uploadBatches пошкоджена';
+  const ids = new Set<string>();
+  const keys = new Set<string>();
+  for (const b of d.uploadBatches) {
+    if (!b || typeof b.id !== 'string' || !b.id || ids.has(b.id)) return 'uploadBatches: запис без id або повторний id';
+    ids.add(b.id);
+    const e = (m: string) => `Партія фото ${b.id}: ${m}`;
+    if (typeof b.key !== 'string' || !BATCH_KEY.test(b.key) || keys.has(b.key)) return e('некоректний ключ');
+    keys.add(b.key);
+    if (!Number.isInteger(b.rev) || b.rev < 1) return e('некоректна ревізія');
+    if (!UPLOAD_BATCH_STATUSES.includes(b.status)) return e('невідомий стан');
+    if (!isDate(b.createdAt) || !isDate(b.updatedAt)) return e('некоректна дата');
+    for (const f of ['sealedAt', 'placementSettledAt', 'seenAt', 'appliedAt', 'dismissedAt', 'tryonNotifDismissedAt'] as const) if (b[f] !== undefined && !isDate(b[f])) return e('некоректна дата');
+    if (!strList(b.photoIds) || b.photoIds.some((id) => !has('photos', id))) return e('немає фото');
+    if (!strList(b.intakeJobIds) || b.intakeJobIds.some((id) => !has('jobs', id))) return e('немає завдання');
+    if (!strList(b.createdItemIds) || b.createdItemIds.some((id) => !has('items', id))) return e('немає речі');
+    if (!strList(b.attachedItemIds) || b.attachedItemIds.some((id) => !has('items', id))) return e('немає речі');
+    if (b.invalidatedItemIds !== undefined && (!strList(b.invalidatedItemIds) || b.invalidatedItemIds.some((id) => !b.createdItemIds.includes(id)))) return e('немає речі');
+    if (b.skippedPhotoIds !== undefined && (!strList(b.skippedPhotoIds) || b.skippedPhotoIds.some((id) => !has('photos', id)))) return e('немає фото');
+    if (b.itemPhotoMap !== undefined && (!b.itemPhotoMap || typeof b.itemPhotoMap !== 'object' || Object.entries(b.itemPhotoMap).some(([item, photo]) => typeof photo !== 'string' || !has('items', item) || !has('photos', photo)))) return e('некоректне походження речей');
+    if (b.placeJobId !== undefined && (typeof b.placeJobId !== 'string' || !d.jobs.some((j) => j.id === b.placeJobId && j.kind === 'batch_place'))) return e('немає завдання розміщення');
+    if (b.placementNote !== undefined && typeof b.placementNote !== 'string') return e('некоректна примітка');
+    if (b.stagedCovers !== undefined && (!Array.isArray(b.stagedCovers) || b.stagedCovers.some((c) => !c || !has('items', c.itemId) || !has('needs', c.needId) || (c.source !== 'created' && c.source !== 'attached') || (c.photoId !== undefined && !has('photos', c.photoId))))) return e('некоректна покупка');
+    if (b.itemDrafts !== undefined && (!Array.isArray(b.itemDrafts) || b.itemDrafts.some((x) => !x || !has('items', x.itemId) || !strList(x.suggestedCapsuleIds) || x.suggestedCapsuleIds.some((id) => !has('capsules', id)) || (x.why !== undefined && typeof x.why !== 'string')))) return e('некоректна пропозиція речі');
+    if (b.lookDrafts !== undefined && (!Array.isArray(b.lookDrafts) || b.lookDrafts.some((x) => !x || typeof x.id !== 'string' || !has('capsules', x.capsuleId) || typeof x.name !== 'string' || typeof x.why !== 'string' || !validSlots(x.slots, has) || !strList(x.featuredItemIds) || x.featuredItemIds.some((id) => !has('items', id))))) return e('некоректна пропозиція образу');
+    if (b.appliedTargets !== undefined && (!Array.isArray(b.appliedTargets) || b.appliedTargets.some((t) => !t || !has('looks', t.lookId) || !Number.isInteger(t.lookVersion) || (t.variantId !== undefined && !(d.variants ?? []).some((v) => v.id === t.variantId && v.lookId === t.lookId))))) return e('некоректні застосовані образи');
+    if (b.appliedTryonJobIds !== undefined && (!strList(b.appliedTryonJobIds) || b.appliedTryonJobIds.some((id) => !has('jobs', id)))) return e('немає примірки');
+  }
   return null;
 }
 
@@ -856,6 +978,7 @@ export function validateDb(db: unknown): string | null {
   }
   for (const c of d.capsules) {
     if (!SEASONS.includes(c.season)) return `Капсула ${c.id}: невідомий сезон`;
+    if (c.periods !== undefined && (!Array.isArray(c.periods) || c.periods.some((p) => !PERIODS.includes(p)) || new Set(c.periods).size !== c.periods.length)) return `Капсула ${c.id}: невідомий період`;
     for (const lid of c.lookIds) if (!has('looks', lid)) return `Капсула ${c.id}: немає образу ${lid}`;
     if (c.disliked !== undefined && typeof c.disliked !== 'boolean') return `Капсула ${c.id}: некоректна оцінка`;
     if (c.disliked && c.favorite) return `Капсула ${c.id}: лайк і дизлайк одночасно`;
@@ -867,6 +990,8 @@ export function validateDb(db: unknown): string | null {
       if (err) return `Капсула ${c.id}: ${err}`;
     }
   }
+  const batchErr = uploadBatchesError(d, has);
+  if (batchErr) return batchErr;
   if (d.suggestions !== undefined && !Array.isArray(d.suggestions)) return 'Колекція suggestions пошкоджена';
   const suggestionIds = new Set((d.suggestions ?? []).map((s) => s?.id).filter((id): id is string => typeof id === 'string' && Boolean(id)));
   for (const j of d.jobs) {
@@ -893,6 +1018,9 @@ export function validateDb(db: unknown): string | null {
     if (j.starter !== undefined && typeof j.starter !== 'boolean') return `Завдання ${j.id}: некоректна ознака стартового завдання`;
     if (j.starterCharge !== undefined && !['identity', 'identityRedo', 'starterPhotos', 'triageRerender', 'capsuleBootstrap', 'starterTryon'].includes(j.starterCharge)) return `Завдання ${j.id}: невідомий стартовий ліміт`;
     if (j.resultId && !has('results', j.resultId)) return `Завдання ${j.id}: немає результату`;
+    if (j.uploadBatchId !== undefined && (typeof j.uploadBatchId !== 'string' || !(d.uploadBatches ?? []).some((x) => x.id === j.uploadBatchId) || (j.kind !== 'intake' && j.kind !== 'batch_place'))) return `Завдання ${j.id}: немає партії фото`;
+    if (j.uploadBatchClosed !== undefined && (j.uploadBatchClosed !== true || j.kind !== 'intake' || j.uploadBatchId !== undefined)) return `Завдання ${j.id}: некоректна ознака закритої партії`;
+    if (j.kind === 'batch_place' && !j.uploadBatchId) return `Завдання ${j.id}: немає партії фото`;
     if (j.snapshot.identity && !validIdentity(j.snapshot.identity)) return `Завдання ${j.id}: некоректний оригінал зовнішності`;
   }
   for (const s of d.suggestions ?? []) {

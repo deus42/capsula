@@ -212,7 +212,9 @@ export function promoteVariant(db: DB, look: Look, variant: LookVariant): LookVa
     if (variantMarked) looks.push(look.id);
     n.coveredLookIds = [...new Set(looks)];
   }
-  for (const row of [...db.jobs, ...db.results, ...(db.wears ?? [])]) {
+  // Upload reviews point at the compositions they changed (their try-on jobs move with the rows above).
+  const appliedTargets = (db.uploadBatches ?? []).flatMap((b) => b.appliedTargets ?? []);
+  for (const row of [...db.jobs, ...db.results, ...(db.wears ?? []), ...appliedTargets]) {
     if (row.lookId !== look.id) continue;
     if (row.variantId === oldVariantId) delete row.variantId;
     else if (!row.variantId) row.variantId = demotedId;

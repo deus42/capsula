@@ -6,7 +6,7 @@ import { api, media, thumb } from '../api.ts';
 import { go, useApp, useDb } from '../store.tsx';
 import { Badge, CategoryIcon, ConfirmButton, Empty, JobBar, LookArt, Missing, Modal, PageHead, PhotoPicker, SubNav, UploadButton } from '../components/ui.tsx';
 import { CATEGORY_LABEL, capsuleCount, isBlockedEyewear, itemArt, itemPlacements, itemRating, itemSearchOptions, itemVerdict, openSuggestions, scoreLabel, usageLabel, wardrobeCapsule, weakPiece } from '../lib.ts';
-import { fashionCapsules } from '../capsule-pieces.ts';
+import { capsulePieceRefs, capsuleSet, fashionCapsules, pieceSetError } from '../capsule-pieces.ts';
 import { itemCoverOptions, primaryPhotoFirst } from '../item-images.ts';
 
 import { InfoMark, TermInfo } from './Glossary.tsx';
@@ -35,6 +35,33 @@ function usePackshotState() {
  * question answers «Ношу · Не ношу · Не моя»; a piece one no longer wears goes
  * to «Неактуальні» with a quiet «Не ношу»; «Не моя» deletes it.
  */
+/**
+ * Which capsules hold the piece, as quiet toggles: a tap adds it to a capsule's set or takes it out. A piece worn in a
+ * capsule's looks shows how many and opens the capsule, where it is replaced; a full capsule says so.
+ */
+function ItemCapsules({ item }: { item: Item }) {
+  const db = useDb();
+  const { act } = useApp();
+  const capsules = fashionCapsules(db);
+  if (item.status === 'inactive' || item.mergedInto || isBlockedEyewear(db, item.title) || !capsules.length) return null;
+  const ref = { kind: 'item' as const, id: item.id };
+  const change = (id: string, rev: number, op: 'add' | 'remove') => void act(() => api('PATCH', `/api/capsules/${id}`, { rev, pieceOps: { [op]: [ref] } }), t('Збережено'));
+  return (
+    <div className="item-capsules">
+      <span className="eyebrow-sm">{t('Капсули')}</span>
+      <div className="filters" role="group" aria-label={t('Капсули')}>
+        {capsules.map((c) => {
+          const piece = capsuleSet(db, c).pieces.find((p) => p.ref.kind === 'item' && p.ref.id === item.id);
+          if (piece && piece.looks > 0) return <a key={c.id} className="on" href={`/capsules/${c.id}`}>{c.name} · {piece.looks}</a>;
+          if (piece) return <button key={c.id} type="button" className="on" aria-pressed="true" onClick={() => change(c.id, c.rev, 'remove')}>{c.name}</button>;
+          const full = pieceSetError(db, [...capsulePieceRefs(db, c), ref], c.base ?? [], c) !== null;
+          return <button key={c.id} type="button" aria-pressed="false" disabled={full} title={full ? t('У капсулі немає місця') : undefined} aria-label={full ? `${c.name}: ${t('У капсулі немає місця')}` : undefined} onClick={() => change(c.id, c.rev, 'add')}>{c.name}</button>;
+        })}
+      </div>
+    </div>
+  );
+}
+
 function ItemPage({ item }: { item: Item }) {
   const db = useDb();
   const { act, refresh } = useApp();
@@ -49,7 +76,7 @@ function ItemPage({ item }: { item: Item }) {
   const dupTarget = duplicateTarget(db.items, item);
   const dupArt = dupTarget && itemArt(db, dupTarget.id);
   const dupPath = dupArt?.art ?? dupArt?.photo;
-  const { looks, capsules } = itemPlacements(db, item.id);
+  const { looks } = itemPlacements(db, item.id);
   const covers = db.needs.filter((n) => n.coveredByItem === item.id);
   const verdict = itemVerdict(db, item);
   const patch = (body: Record<string, unknown>, msg: string) => act(() => api('PATCH', `/api/items/${item.id}`, { rev: item.rev, ...body }), msg);
@@ -165,11 +192,9 @@ function ItemPage({ item }: { item: Item }) {
           <ChevronRight size={15} />
         </a>
       ))}
+      <ItemCapsules item={item} />
       {looks.length > 0 && <div className="section-head">
         <h2 className="h2">{t('Образи')} <span className="count">{looks.length}</span></h2>
-      </div>}
-      {capsules.length > 0 && <div className="row wrap" style={{ gap: 6, marginBottom: 12 }}>
-        {capsules.map((c) => <a className="btn sm" key={c.id} href={`/capsules/${c.id}`}>{c.name} <span className="count">{c.looks.length}</span></a>)}
       </div>}
       {looks.length > 0 && (
         <div className="sib-strip">

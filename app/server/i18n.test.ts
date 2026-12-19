@@ -11,8 +11,9 @@ import { en } from '../src/i18n/en.ts';
 import { setLanguage, t, plural, LOOKS } from '../src/i18n.ts';
 
 const SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'src');
-// capsule-pieces.ts builds the server's set errors; their full texts are English keys in en.ts.
-const OWN_TEXT = new Set(['pages/Legal.tsx', 'style-catalogue.ts', 'look-memory.ts', 'capsule-pieces.ts', 'i18n.ts', 'i18n/en.ts']);
+// capsule-pieces.ts and capsule-replace.ts build the server's set errors; their full texts are English keys or
+// patterns in en.ts.
+const OWN_TEXT = new Set(['pages/Legal.tsx', 'style-catalogue.ts', 'look-memory.ts', 'capsule-pieces.ts', 'capsule-replace.ts', 'i18n.ts', 'i18n/en.ts']);
 const CYR = /[А-Яа-яІіЇїЄєҐґ]/;
 
 function files(dir: string): string[] {

@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react';
 import { Plus, ShoppingBag, Sparkles, ThumbsDown, ThumbsUp } from 'lucide-react';
-import { api, uploadFile } from '../api.ts';
+import { ApiError, api, uploadFile } from '../api.ts';
 import { useApp, useDb } from '../store.tsx';
 import { Composer, LookArt, Missing, RenderPlaceholder } from '../components/ui.tsx';
 import { capsuleLooks, capsuleRating, currentPeriod, distinctLooks, isAutoCapsule, lookRating, openSuggestions, periodLine, purchaseRanking, rankCapsules, readyLine, scoreLabel, WARDROBE_CAPSULE_ID } from '../lib.ts';
@@ -8,7 +8,7 @@ import { STYLE_CATALOGUE, stylePieces, type CatalogueStyle } from '../style-cata
 import { LOOKS, currentLanguage, plural, t } from '../i18n.ts';
 import type { DB, Look } from '../api.ts';
 import { isCapsuleHidden, type CapsuleView } from '../rating.ts';
-import { starterPendingStage, starterTryonProgress } from '../starter-activation.ts';
+import { inSetup, starterPendingStage, starterTryonProgress } from '../starter-activation.ts';
 
 /** A tile's looks: a hidden capsule still shows its looks (never empty); the automatic ones keep their own order. */
 const tileLooks = (db: DB, c: CapsuleView) => (isCapsuleHidden(db, c) || isAutoCapsule(c.id) ? capsuleLooks(db, c.lookIds) : distinctLooks(db, capsuleLooks(db, c.lookIds)));
@@ -81,8 +81,15 @@ function StyleTile({ s }: { s: CatalogueStyle }) {
 }
 
 /** Starts photo intake with the intent of the upload surface. */
+/** One key per file-picker selection: the server gathers its photos into one review. */
+function newBatchKey() {
+  const c = globalThis.crypto;
+  if (c?.randomUUID) return c.randomUUID();
+  return Array.from({ length: 24 }, () => 'abcdefghijklmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 36)]).join('');
+}
+
 export function useIntake(intent: 'garments' | 'person' | 'auto' = 'garments') {
-  const { act } = useApp();
+  const { act, state, toast, refresh } = useApp();
   const input = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const pick = () => input.current?.click();
@@ -97,19 +104,53 @@ export function useIntake(intent: 'garments' | 'person' | 'auto' = 'garments') {
         const files = Array.from(e.target.files ?? []);
         if (!files.length) return;
         setBusy(true);
-        await act(async () => {
-          // Every photo of a batch is queued before the runner starts, so the burst ends with one advisor run.
-          let sent = 0;
+        // After the setup, garment photos of one selection become one burst with its own review («Перегляд»).
+        const batchKey = intent === 'garments' && state && !inSetup(state.db) ? newBatchKey() : undefined;
+        const last = files.length - 1;
+        // Every photo of a batch is queued before the runner starts, so the burst ends with one advisor run.
+        let attempted = 0;
+        let succeeded = 0;
+        let sawPaywall = false;
+        const done = await act(async () => {
+          let repeated = false;
+          let sealFailed = false;
           try {
             for (const [i, f] of files.entries()) {
-              await uploadFile(f, { kind: 'intake', intent, ...(files.length > 1 ? { batch: '1' } : {}), ...(i < files.length - 1 ? { run: '0' } : {}) });
-              sent += 1;
+              const step: Record<string, string> = batchKey
+                ? { batchKey, run: '0', ...(i === last ? { seal: '1' } : {}) }
+                : i < last ? { run: '0' } : {};
+              attempted += 1;
+              try {
+                await uploadFile(f, { kind: 'intake', intent, ...(files.length > 1 ? { batch: '1' } : {}), ...step });
+              } catch (e) {
+                if (e instanceof ApiError && e.status === 402) sawPaywall = true;
+                throw e;
+              }
+              succeeded += 1;
             }
           } finally {
-            // A failed upload partway: the photos already queued still get processed.
-            if (sent > 0 && sent < files.length) await api('POST', '/api/runner/run').catch(() => undefined);
+            // Sealed whatever happened (a failed response may still have queued its photo): a burst cut short still
+            // gets its review. Only a first photo stopped by the paywall leaves nothing to seal. No burst means every
+            // photo was already known.
+            if (batchKey && (succeeded > 0 || (attempted > 0 && !sawPaywall))) {
+              const sealed = await api<{ sealed: boolean }>('POST', '/api/upload-batches/seal', { batchKey }).catch(() => null);
+              if (sealed) repeated = succeeded === files.length && sealed.sealed === false;
+              else {
+                // Even if the first upload response was lost after server queueing, wake the runner so nothing stalls.
+                sealFailed = true;
+                await api('POST', '/api/runner/run').catch(() => undefined);
+              }
+            } else if (!batchKey && succeeded > 0 && succeeded < files.length) {
+              // A failed upload partway: the photos already queued still get processed.
+              await api('POST', '/api/runner/run').catch(() => undefined);
+            }
           }
-        }, files.length > 1 ? t('Додано фото: {n}', { n: files.length }) : t('Фото додано'));
+          if (sealFailed) throw new Error(t('Фото завантажено, але перегляд не вдалося підготувати — він зʼявиться трохи пізніше'));
+          return { repeated };
+        });
+        // Any partial failure: the page reads the wardrobe again, so the process bar and polling pick up what queued.
+        if (!done || succeeded < files.length) await refresh();
+        if (done) toast(done.repeated ? t('Це фото вже є в гардеробі') : files.length > 1 ? t('Додано фото: {n}', { n: files.length }) : t('Фото додано'));
         setBusy(false);
         if (input.current) input.current.value = '';
       }}

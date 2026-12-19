@@ -21,7 +21,8 @@ export function quotaKind(job: Pick<Job, 'kind'>): QuotaKind {
     case 'identity_prep': return 'tryon';
     case 'packshot': return 'packshot';
     case 'intake': return 'intake';
-    case 'advise': return 'advice';
+    case 'advise':
+    case 'batch_place': return 'advice';
     default: return 'styling';
   }
 }

@@ -1,16 +1,16 @@
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import type { Capsule, DB, FitType, Item, Job, JobState, Look, LookVariant, Need, Photo, PhotoKind, Suggestion, ReworkReason, SlotKey, SlotRef, Slots, SnapshotSlot, Language, WardrobeFocus, Wear } from './schema.ts';
-import { CATEGORIES, FIT_TYPES, ITEM_STATUSES, LANGUAGES, MEASURE_KEYS, PERIODS, PHOTO_KINDS, REWORK_REASONS, SEASONS, SLOT_KEYS, WARDROBE_FOCUS } from './schema.ts';
+import type { Capsule, DB, FitType, Item, Job, JobState, Look, LookVariant, Need, Photo, PhotoKind, Suggestion, ReworkReason, SlotKey, SlotRef, Slots, SnapshotSlot, Language, UploadBatch, WardrobeFocus, Wear } from './schema.ts';
+import { CATEGORIES, FIT_TYPES, ITEM_STATUSES, LANGUAGES, MEASURE_KEYS, PERIODS, PHOTO_KINDS, REWORK_REASONS, SEASONS, SLOT_KEYS, WARDROBE_FOCUS, validateDb } from './schema.ts';
 import type { Store } from './store.ts';
 import { HttpError, bump, findOr404, newId, now } from './store.ts';
 import { computeDhash, dhashDistance, folderBytesAsync, prewarm, resolveAllowed, sameVisualPhoto, saveUpload, type StorageLimits } from './media.ts';
 import { pickTheme } from './analysis.ts';
 import { acceptSuggestion, dropReplacementsFor, keepItem, queueAdvice, rememberDeclined } from './advisor.ts';
 import { rendersPaused, targetsNeedingRender } from '../src/render-need.ts';
-import { hiddenLookIds } from '../src/rating.ts';
-import { normalizePiece, pieceKey, resolveSuggestionSlots } from '../src/capsule-pieces.ts';
+import { hiddenLookIds, isCapsuleHidden } from '../src/rating.ts';
+import { normalizePiece, pieceCategory, pieceKey, resolveSuggestionSlots } from '../src/capsule-pieces.ts';
 import { itemCoverOptions, primaryPhotoFirst } from '../src/item-images.ts';
 import { SLOT_CATEGORIES, eyewearBlocked, hasPieces, isBlockedEyewear, isEyewear, needGarmentPhotos, openSuggestions, resolveRef, suggestionCover, suggestionJob, suggestionRender } from '../src/lib.ts';
 import { matchesProfileIdentity } from '../src/identity-match.ts';
@@ -23,9 +23,12 @@ import { canEnterWardrobeEarly, inSetup, starterActivationPending } from '../src
 import { publicOnboarding } from './state-view.ts';
 import { allCompositions, compositionSlots, findVariant, rowKey, targetKey, targetLookId, targetOf, uniqueTargets, variantsOf, type TargetIn } from '../src/look-variation.ts';
 import { addVariant, closeLook, exactComposition, lookToVariant, promoteVariant, pruneCovered, reparentVariant, variantToLook } from './variants.ts';
+import { assertBatchOpen, findBatch, joinUploadBatch, lookDraftProblem, maybeEnqueueBatchPlacement, outstandingItems, parseBatchKey, reconcileUploadBatches, sealBatch } from './upload-batch.ts';
+import { compositionKey, resolvedKey, validateProjectedCompositions, type PlannedComposition } from '../src/capsule-replace.ts';
+import { capsulePieceRefs, fashionCapsules, pieceSetError } from '../src/capsule-pieces.ts';
 import { queueDiscover } from './discover.ts';
 import { sameIdentity } from './identity.ts';
-import { addLookPieceToSet, assertFitsCapsule, assertLookFits, placeLook, replaceCapsulePieces, replaceInSets, requireParentCapsule, setCapsulePieces, stripFromSets } from './capsule-membership.ts';
+import { addLookPieceToSet, applyPieceOps, assertDerivedSnapshot, unavailablePiece, assertFitsCapsule, assertLookFits, placeLook, replaceCapsulePieces, replaceInSets, requireParentCapsule, setCapsulePieces, stripFromSets } from './capsule-membership.ts';
 import { MAX_WEAR_PHOTOS, newWearId, queueWearReview, reviewPending, wearRender } from './wear-review.ts';
 import { approveIdentityDraft, queueIdentityPrep } from './identity-prep.ts';
 import { approveBootstrapCapsules, approveCapsules, approveSets, queueCapsuleBootstrap, queueCapsuleMatch, queueCapsulePlan, type ApprovedSetInput, type BootstrapApproval } from './onboarding.ts';
@@ -752,6 +755,8 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
   const kind = (intake ? 'item' : (query.get('kind') ?? 'item')) as PhotoKind;
   if (!PHOTO_KINDS.includes(kind) || kind === 'source' || kind === 'packshot') throw new HttpError(400, 'Невідомий тип фото');
   const intent = intake ? parseIntakeIntent(query.get('intent')) : 'auto';
+  // A post-setup burst of garment photos («Перегляд»): one key per file-picker selection.
+  const batchKey = intake && intent === 'garments' && query.get('batchKey') !== null ? parseBatchKey(query.get('batchKey')) : undefined;
   // After the free setup a `free` account uploads with Capsula Pro. During it a new wardrobe photo is a starter
   // photo, counted inside the write after the duplicate check (a repeat never uses one).
   ctx.paywall?.();
@@ -777,6 +782,8 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
       // Rechecked under the lock: a setup closed (or left early) while this upload was on its way answers 402
       // before anything is saved, unarchived or attached.
       ctx.paywall?.();
+      const burst = batchKey && !inSetup(db) ? batchKey : undefined;
+      if (burst) assertBatchOpen(db, burst);
       let photo = known(db);
       if (!photo) {
         if (!saved) return;
@@ -816,9 +823,14 @@ export async function upload(ctx: Ctx, query: URLSearchParams, buf: Buffer, file
         j.kind === 'intake' && j.inputPhotoIds?.includes(photo.id) && ['queued', 'running', 'done'].includes(j.state)))) {
         ctx.admit?.('intake');
         ctx.admitStarter?.('starterPhotos');
-        intakeJobId = intakeJob(db, photo, intent, str(query.get('note')) ?? '', query.get('batch') === '1').id;
+        const job = intakeJob(db, photo, intent, str(query.get('note')) ?? '', query.get('batch') === '1');
+        // The burst exists only once a photo was admitted and queued: a refused or repeated photo leaves none.
+        if (burst) joinUploadBatch(db, burst, photo.id, job);
+        intakeJobId = job.id;
         queued = true;
       }
+      // The last photo of a burst seals it (the browser seals it again when it is done: both are idempotent).
+      if (burst && query.get('seal') === '1' && sealBatch(db, burst).advise) queueAdvice(db, 'Нові фото речей');
       return photo;
     };
 
@@ -1099,8 +1111,9 @@ on('PATCH', '/api/items/:id', async (ctx, [id], b) => {
 
 const MERGE_FIELDS = ['brand', 'model', 'color', 'size', 'fit', 'composition'] as const;
 
-function repointMergedItems(db: DB, ids: string[], target: Item) {
-  const changed = new Set(replaceRefs(db, (r) => r.kind === 'item' && ids.includes(r.id), { kind: 'item', id: target.id }, `Обʼєднання речей → ${target.id}`).map(targetKey));
+function repointMergedItems(db: DB, ids: string[], target: Item): TargetIn[] {
+  const repointed = replaceRefs(db, (r) => r.kind === 'item' && ids.includes(r.id), { kind: 'item', id: target.id }, `Обʼєднання речей → ${target.id}`);
+  const changed = new Set(repointed.map(targetKey));
   // A duplicate changes the catalogue link. Its approved picture still shows the same outfit.
   for (const { look, variant, comp } of allCompositions(db)) {
     const key = rowKey({ lookId: look.id, variantId: variant?.id });
@@ -1129,6 +1142,7 @@ function repointMergedItems(db: DB, ids: string[], target: Item) {
       bump(item, undefined);
     }
   }
+  return repointed;
 }
 
 function markMerged(source: Item, target: Item) {
@@ -1162,28 +1176,34 @@ function dropUnusedAbsorbedPackshot(db: DB, source: Item) {
   db.photos = db.photos.filter((photo) => photo.id !== id);
 }
 
+/** «Додати фото до …»: the source's photos join the target, which takes its place everywhere. Returns the looks and variants it repointed. */
+function absorbItem(db: DB, target: Item, source: Item): TargetIn[] {
+  if (target.id === source.id) throw new HttpError(400, 'Вибери іншу річ для обʼєднання');
+  if (target.mergedInto || source.mergedInto) throw new HttpError(409, 'Ці речі вже обʼєднано');
+  busyJob(db, (j) => j.itemId === source.id);
+  target.photoIds = [...new Set([...target.photoIds, ...mergedPhotoIds(db, [source])])];
+  for (const field of [...MERGE_FIELDS, 'confirmedFact'] as const) if (!target[field] && source[field]) target[field] = source[field];
+  if (source.sport) target.sport = true;
+  if (!target.packshotId && source.packshotId) target.packshotId = source.packshotId;
+  if (!target.tryonReference) {
+    const crop = mergedCrop(db, [source], target.photoIds);
+    if (crop) target.tryonReference = crop;
+  }
+  target.mergedFrom = [...new Set([...(target.mergedFrom ?? []), source.id])];
+  markMerged(source, target);
+  const changed = repointMergedItems(db, [source.id], target);
+  dropJobs(db, (j) => j.kind === 'packshot' && j.itemId === source.id && j.state === 'queued');
+  dropUnusedAbsorbedPackshot(db, source);
+  bump(target, undefined);
+  history(target, 'merged', source.id);
+  return changed;
+}
+
 on('POST', '/api/items/:id/absorb', async (ctx, [id], b) => {
   const out = await ctx.store.mutate((db) => {
     const target = findOr404(db.items, id, 'Річ');
     const source = findOr404(db.items, str(b.sourceId) ?? '', 'Річ');
-    if (target.id === source.id) throw new HttpError(400, 'Вибери іншу річ для обʼєднання');
-    if (target.mergedInto || source.mergedInto) throw new HttpError(409, 'Ці речі вже обʼєднано');
-    busyJob(db, (j) => j.itemId === source.id);
-    target.photoIds = [...new Set([...target.photoIds, ...mergedPhotoIds(db, [source])])];
-    for (const field of [...MERGE_FIELDS, 'confirmedFact'] as const) if (!target[field] && source[field]) target[field] = source[field];
-    if (source.sport) target.sport = true;
-    if (!target.packshotId && source.packshotId) target.packshotId = source.packshotId;
-    if (!target.tryonReference) {
-      const crop = mergedCrop(db, [source], target.photoIds);
-      if (crop) target.tryonReference = crop;
-    }
-    target.mergedFrom = [...new Set([...(target.mergedFrom ?? []), source.id])];
-    markMerged(source, target);
-    repointMergedItems(db, [source.id], target);
-    dropJobs(db, (j) => j.kind === 'packshot' && j.itemId === source.id && j.state === 'queued');
-    dropUnusedAbsorbedPackshot(db, source);
-    bump(target, undefined);
-    history(target, 'merged', source.id);
+    absorbItem(db, target, source);
     queueAdvice(db, `Обʼєднано речі: ${target.title}`);
     return target;
   });
@@ -1332,26 +1352,41 @@ on('POST', '/api/capsules', (ctx, _p, b) =>
   }),
 );
 
+/** `periods` as sent: omitted keeps them, [] clears them, otherwise known weather periods (each once). */
+function parsePeriods(raw: unknown): Capsule['periods'] | null {
+  if (!Array.isArray(raw) || raw.some((p) => !PERIODS.includes(p as never))) throw new HttpError(400, 'Некоректний період');
+  const periods = [...new Set(raw as NonNullable<Capsule['periods']>)];
+  return periods.length ? periods : null;
+}
+
+const COMPOSITION_FIELDS = ['pieces', 'base', 'replacements', 'pieceOps'] as const;
+
 on('PATCH', '/api/capsules/:id', async (ctx, [id], b) => {
   let changed: TargetIn[] = [];
   const out = await ctx.store.mutate((db) => {
     const c = findOr404(db.capsules, id, 'Капсула');
-    bump(c, b.rev);
-    pick(c, b, ['name', 'description']);
-    if (!c.name) throw new HttpError(400, 'Назва не може бути порожньою');
-    if (typeof b.favorite === 'boolean') rate(c, b.favorite ? 'like' : null);
-    if (b.season && SEASONS.includes(b.season as never)) c.season = b.season as typeof c.season;
-    if (Array.isArray(b.situations)) c.situations = (b.situations as string[]).map((s) => String(s).trim()).filter(Boolean);
+    // 1. Every precondition first, so a refused write changes nothing (metadata included).
+    const composition = COMPOSITION_FIELDS.some((f) => f in b && !(f === 'replacements' && b.replacements === null));
+    if ('pieceOps' in b && ['pieces', 'base', 'replacements', 'affectedTargets', 'expectedDerivedPieces'].some((f) => f in b)) throw new HttpError(400, 'Некоректна зміна набору капсули');
+    if (composition) {
+      if (!Number.isInteger(b.rev)) throw new HttpError(400, 'Потрібна ревізія капсули');
+      if (isCapsuleHidden(db, c)) throw new HttpError(409, 'Спочатку поверни приховану капсулу');
+      if (b.rev !== c.rev) throw new HttpError(409, 'Запис уже змінено в іншому місці — оновіть сторінку', c);
+    }
+    const replacing = b.replacements !== undefined && b.replacements !== null;
+    if (!c.pieces && ((b.pieces !== undefined && b.pieces !== null) || replacing)) assertDerivedSnapshot(db, c, b.expectedDerivedPieces);
+    const periods = 'periods' in b ? parsePeriods(b.periods) : undefined;
+    const name = 'name' in b ? str(b.name, 80) : c.name;
+    if (!name) throw new HttpError(400, 'Назва не може бути порожньою');
     if (Array.isArray(b.lookIds)) {
       const ids: unknown[] = b.lookIds;
       if (ids.length !== c.lookIds.length || new Set(ids).size !== ids.length || ids.some((id) => typeof id !== 'string' || !c.lookIds.includes(id))) {
         throw new HttpError(400, 'Переносити образ між капсулами можна зі сторінки образу');
       }
-      c.lookIds = ids as string[];
     }
-    // Legacy multisport flag: still accepted, it changes no limit.
-    setAccessoryLimit(c, b.accessoryLimit);
-    if (b.replacements !== undefined && b.replacements !== null) {
+    // 2. The set (all or nothing), then 3. the metadata.
+    if ('pieceOps' in b) applyPieceOps(db, c, b.pieceOps);
+    else if (replacing) {
       // One-click replacement across the capsule's looks: all or nothing, separate from purchases and their undo.
       changed = replaceCapsulePieces(db, c, b);
       if (changed.length) {
@@ -1359,6 +1394,17 @@ on('PATCH', '/api/capsules/:id', async (ctx, [id], b) => {
         queueAdvice(db, `Замінено речі в капсулі «${c.name}»`);
       }
     } else if ('pieces' in b || 'base' in b) setCapsulePieces(db, c, b.pieces, b.base);
+    bump(c, b.rev);
+    pick(c, b, ['name', 'description']);
+    if (!c.name) throw new HttpError(400, 'Назва не може бути порожньою');
+    if (typeof b.favorite === 'boolean') rate(c, b.favorite ? 'like' : null);
+    if (b.season && SEASONS.includes(b.season as never)) c.season = b.season as typeof c.season;
+    if (periods === null) delete c.periods;
+    else if (periods) c.periods = periods;
+    if (Array.isArray(b.situations)) c.situations = (b.situations as string[]).map((s) => String(s).trim()).filter(Boolean);
+    if (Array.isArray(b.lookIds)) c.lookIds = b.lookIds as string[];
+    // Legacy multisport flag: still accepted, it changes no limit.
+    setAccessoryLimit(c, b.accessoryLimit);
     return c;
   });
   if (changed.length) ctx.drain();
@@ -1880,10 +1926,18 @@ on('POST', '/api/jobs/:id/retry', async (ctx, [id], b) => {
     const prev = findOr404(db.jobs, id, 'Завдання');
     if (prev.state === 'queued' || prev.state === 'running') throw new HttpError(409, 'Завдання ще виконується');
     if (prev.kind === 'intake' || prev.kind === 'analyze') {
+      // A photo of a sealed or closed burst is uploaded again instead: its review may already be decided.
+      const burst = findBatch(db, prev.uploadBatchId);
+      if (prev.uploadBatchClosed || (prev.uploadBatchId && (!burst || burst.sealedAt || burst.status !== 'processing'))) throw new HttpError(409, 'Партію вже закрито — завантаж фото знову');
       ctx.admit?.(quotaKind(prev));
       if (prev.kind === 'intake') ctx.admitStarter?.('starterPhotos');
-      const j: Job = { id: newId('J'), kind: prev.kind, inputPhotoIds: prev.inputPhotoIds, lookVersion: 0, snapshot: prev.snapshot, instructions: [prev.instructions, str(b.instructions)].filter(Boolean).join('\n'), state: 'queued', origin: 'site', retryOf: prev.id, createdAt: now(), ...(prev.kind === 'intake' && inSetup(db) ? { starter: true } : {}) };
+      const j: Job = { id: newId('J'), kind: prev.kind, inputPhotoIds: prev.inputPhotoIds, ...(prev.intakeIntent ? { intakeIntent: prev.intakeIntent } : {}), ...(prev.batch ? { batch: prev.batch } : {}), lookVersion: 0, snapshot: prev.snapshot, instructions: [prev.instructions, str(b.instructions)].filter(Boolean).join('\n'), state: 'queued', origin: 'site', retryOf: prev.id, createdAt: now(), ...(prev.kind === 'intake' && inSetup(db) ? { starter: true } : {}) };
       db.jobs.push(j);
+      if (burst) {
+        j.uploadBatchId = burst.id;
+        burst.intakeJobIds.push(j.id);
+        burst.updatedAt = now();
+      }
       return j;
     }
     if (prev.kind === 'wearreview') {
@@ -2765,11 +2819,18 @@ on('DELETE', '/api/needs/:id', async (ctx, [id]) => {
 on('DELETE', '/api/jobs/:id', async (ctx, [id]) => {
   let pictures: string[] = [];
   let woken: string[] = [];
+  let placed = false;
   const closed = await ctx.store.mutate((db) => {
     const j = findOr404(db.jobs, id, 'Завдання');
     if (j.state === 'running') throw new HttpError(409, 'Завдання виконується');
     pictures = suggestionPictures(db);
     dropJobs(db, (x) => x.id === id);
+    // The last photo of a sealed burst cancelled: its placement (or its review) comes now, not never.
+    if (j.kind === 'intake' && j.uploadBatchId) {
+      const next = maybeEnqueueBatchPlacement(db, j.uploadBatchId);
+      if (next.advise) queueAdvice(db, 'Нові фото речей');
+      placed = Boolean(next.job || next.advise);
+    }
     // Queue room may have opened: a try-on parked only because the queue was full wakes first, so the setup is not
     // closed while its starter try-on still had a place to run (one that still finds no room keeps waiting).
     if (resumeOk(ctx)) woken = resumeQueueDeferredTryons(db, true).map((x) => x.id);
@@ -2781,10 +2842,296 @@ on('DELETE', '/api/jobs/:id', async (ctx, [id]) => {
     return false;
   }, { starterWake: true });
   if (closed) ctx.completeOnboarding?.();
-  if (woken.length && ctx.store.read().jobs.some((x) => woken.includes(x.id) && x.state === 'queued')) ctx.drain();
+  if ((woken.length && ctx.store.read().jobs.some((x) => woken.includes(x.id) && x.state === 'queued')) || placed) ctx.drain();
   // A proposal's picture goes with its try-on, unless a look's result still shows it.
   cleanupUnreferencedSuggestionRenders(ctx.projectRoot, ctx.store.dataDir, ctx.store.read(), pictures);
 });
+
+// ── Post-setup upload bursts («Перегляд») ─────────────────────────────────
+/** Ends a burst (the browser's last upload, or a partial one): idempotent; no burst means every photo was already known. */
+on('POST', '/api/upload-batches/seal', async (ctx, _p, b) => {
+  const key = parseBatchKey(b.batchKey);
+  const out = await ctx.store.mutate((db) => {
+    const sealed = sealBatch(db, key);
+    if (sealed.advise) queueAdvice(db, 'Нові фото речей');
+    return { sealed: sealed.sealed, ...(sealed.batchId ? { batchId: sealed.batchId } : {}) };
+  });
+  ctx.drain();
+  return out;
+});
+
+type ItemAction = 'confirm' | 'merge' | 'inactive' | 'delete';
+interface ItemDecision { itemId: string; action: ItemAction; mergeIntoId?: string; capsuleIds: string[] }
+interface CoverDecision { itemId: string; needId: string; accept: boolean }
+
+const badReview = (m = 'Некоректне рішення в перегляді') => new HttpError(400, m);
+
+function itemDecisions(raw: unknown): ItemDecision[] {
+  if (!Array.isArray(raw)) throw badReview();
+  return raw.map((x) => {
+    const { itemId, action, mergeIntoId, capsuleIds } = (x ?? {}) as Record<string, unknown>;
+    if (typeof itemId !== 'string' || !['confirm', 'merge', 'inactive', 'delete'].includes(action as string)) throw badReview();
+    if ((action === 'merge') !== (typeof mergeIntoId === 'string' && Boolean(mergeIntoId))) throw badReview();
+    if (capsuleIds !== undefined && (!Array.isArray(capsuleIds) || capsuleIds.some((id) => typeof id !== 'string') || (action !== 'confirm' && capsuleIds.length))) throw badReview();
+    return { itemId, action: action as ItemAction, ...(action === 'merge' ? { mergeIntoId: mergeIntoId as string } : {}), capsuleIds: [...new Set((capsuleIds as string[] | undefined) ?? [])] };
+  });
+}
+
+function coverDecisions(raw: unknown): CoverDecision[] {
+  if (!Array.isArray(raw)) throw badReview();
+  return raw.map((x) => {
+    const { itemId, needId, accept } = (x ?? {}) as Record<string, unknown>;
+    if (typeof itemId !== 'string' || typeof needId !== 'string' || typeof accept !== 'boolean') throw badReview();
+    return { itemId, needId, accept };
+  });
+}
+
+/** Replaces every field of the wardrobe being written with the validated projection. */
+function commitProjection(db: DB, proj: DB) {
+  for (const key of new Set([...Object.keys(db), ...Object.keys(proj)]) as Set<keyof DB>) {
+    if (key in proj) (db as unknown as Record<string, unknown>)[key] = proj[key];
+    else delete db[key];
+  }
+}
+
+/**
+ * «Застосувати»: every decision of the review in one write, projected on a copy first. Merges, then pieces taken out,
+ * confirmations and declined covers, then accepted covers (every changed look checked against the composition rules),
+ * then capsule additions and the chosen first looks against the cumulative set of each capsule. Only a projection
+ * that passes everything replaces the wardrobe; nothing else changes on a refusal.
+ */
+on('POST', '/api/upload-batches/:id/apply', async (ctx, [id], b) => {
+  const out = await ctx.store.mutate((db) => {
+    const batch = findOr404(db.uploadBatches ?? [], id, 'Партію фото');
+    if (batch.status !== 'ready') throw new HttpError(409, 'Цю партію вже закрито');
+    if (!Number.isInteger(b.rev)) throw badReview('Потрібна ревізія перегляду');
+    if (b.rev !== batch.rev) throw new HttpError(409, 'Перегляд уже змінився — онови сторінку');
+    const items = itemDecisions(b.items);
+    const covers = coverDecisions(b.covers);
+    if (!Array.isArray(b.lookDraftIds) || b.lookDraftIds.some((x) => typeof x !== 'string')) throw badReview();
+    const lookDraftIds = b.lookDraftIds as string[];
+    // Exact coverage: each waiting piece once, each staged cover once, each chosen look once.
+    const outstanding = outstandingItems(db, batch);
+    if (items.length !== outstanding.length || new Set(items.map((x) => x.itemId)).size !== items.length || items.some((x) => !outstanding.includes(x.itemId))) throw badReview('Потрібне рішення для кожної нової речі');
+    const decided = new Map(items.map((x) => [x.itemId, x] as const));
+    const fashion = new Set(fashionCapsules(db).map((c) => c.id));
+    for (const x of items) {
+      if (x.action === 'merge') {
+        const target = db.items.find((i) => i.id === x.mergeIntoId);
+        if (!target || target.mergedInto || target.status === 'inactive' || target.id === x.itemId || batch.createdItemIds.includes(target.id)) throw new HttpError(409, 'Обʼєднати можна лише з чинною річчю гардероба');
+      }
+      if (x.capsuleIds.some((cid) => !fashion.has(cid))) throw new HttpError(409, 'Капсулу вже приховано або видалено');
+    }
+    const staged = batch.stagedCovers ?? [];
+    const pairKey = (c: { itemId: string; needId: string }) => `${c.itemId}|${c.needId}`;
+    const sent = new Set(covers.map(pairKey));
+    if (sent.size !== covers.length || covers.length !== staged.length || staged.some((c) => !sent.has(pairKey(c)))) throw badReview('Потрібне рішення для кожної покупки');
+    const discarded = (itemId: string) => ['merge', 'inactive', 'delete'].includes(decided.get(itemId)?.action ?? '');
+    if (covers.some((c) => c.accept && discarded(c.itemId))) throw new HttpError(409, 'Річ, яку прибрано, не закриває покупку');
+    if (new Set(lookDraftIds).size !== lookDraftIds.length || lookDraftIds.some((x) => !(batch.lookDrafts ?? []).some((d) => d.id === x))) throw badReview('Некоректний вибір образів');
+    const drafts = lookDraftIds.map((x) => batch.lookDrafts!.find((d) => d.id === x)!);
+    if (drafts.some((d) => Object.values(d.slots).flat().some((r) => discarded(r.id)))) throw new HttpError(409, 'Образ має річ, яку прибрано');
+
+    const proj = structuredClone(db);
+    const at = now();
+    const projItem = (itemId: string) => proj.items.find((i) => i.id === itemId)!;
+    // 1. Merges, 2. pieces taken out — with the same clean-up as in the wardrobe; every look or variant they change
+    // settles its try-ons after the commit.
+    const changed: TargetIn[] = [];
+    for (const x of items) if (x.action === 'merge') changed.push(...absorbItem(proj, projItem(x.mergeIntoId!), projItem(x.itemId)));
+    for (const x of items) {
+      if (x.action === 'inactive') {
+        const item = projItem(x.itemId);
+        item.status = 'inactive';
+        history(item, 'status:inactive', 'Перегляд фото');
+        bump(item, undefined);
+        for (const n of proj.needs) if (n.coveredByItem === item.id && n.status === 'covered' && !proj.products.some((p) => p.needId === n.id && p.status === 'purchased')) changed.push(...uncoverNeed(proj, n.id, false).looks);
+        changed.push(...dropReplacementsFor(proj, item.id));
+      } else if (x.action === 'delete') {
+        changed.push(...dropReplacementsFor(proj, x.itemId));
+        changed.push(...deleteItem(proj, x.itemId));
+      }
+    }
+    // 3. Confirmations and declined covers.
+    const confirmed = items.filter((x) => x.action === 'confirm').map((x) => x.itemId);
+    for (const itemId of confirmed) {
+      const item = projItem(itemId);
+      item.status = 'confirmed';
+      delete item.possibleDuplicateOf;
+      history(item, 'status:confirmed', 'Перегляд фото');
+      bump(item, undefined);
+    }
+    for (const c of covers) {
+      if (c.accept || !proj.items.some((i) => i.id === c.itemId)) continue;
+      (proj.declinedCovers ??= []).push({ itemId: c.itemId, needId: c.needId, at });
+    }
+    // 4. Accepted covers, then validate EVERY composition changed directly or indirectly (e.g. coveredByItem moving on merge) against the pre-merge wardrobe.
+    for (const c of covers) if (c.accept) changed.push(...coverNeed(proj, c.needId, c.itemId, false).looks);
+    const resolvedSig = (d: DB, s: Slots) => SLOT_KEYS.map((k) => (s[k] ?? []).map((r) => resolvedKey(d, r)).join(',')).join('|');
+    const indirectTargets: TargetIn[] = [];
+    for (const look of db.looks) {
+      const nextLook = proj.looks.find((l) => l.id === look.id);
+      if (nextLook && resolvedSig(db, look.slots) !== resolvedSig(proj, nextLook.slots)) indirectTargets.push(look.id);
+      for (const v of variantsOf(db, look.id)) {
+        const nextV = findVariant(proj, v.id);
+        if (nextV && resolvedSig(db, v.slots) !== resolvedSig(proj, nextV.slots)) indirectTargets.push({ lookId: look.id, variantId: v.id });
+      }
+    }
+    const byCapsule = new Map<string, Map<string, PlannedComposition>>();
+    const allPlanned = new Map<string, PlannedComposition>();
+    const resolvedCat = (d: DB, r: SlotRef) => {
+      const n = normalizePiece(d, r);
+      if (n.kind === 'need') {
+        const cov = d.needs.find((x) => x.id === n.id)?.coveredByItem;
+        if (cov) return d.items.find((i) => i.id === cov)?.category;
+      }
+      return pieceCategory(d, n);
+    };
+    for (const t of uniqueTargets([...changed, ...indirectTargets])) {
+      const lookId = targetLookId(t);
+      const variantId = typeof t === 'string' ? undefined : t.variantId;
+      const look = db.looks.find((l) => l.id === lookId);
+      const comp = variantId ? findVariant(proj, variantId) : proj.looks.find((l) => l.id === lookId);
+      if (!look || !comp) continue;
+      // Every changed composition must keep valid slot categories (following coveredByItem), cardinality, and physical-piece uniqueness across all slots.
+      const seenPieces = new Set<string>();
+      for (const slot of SLOT_KEYS) {
+        const list = comp.slots[slot] ?? [];
+        if (list.length > (slot === 'accessories' ? 2 : 1)) throw new HttpError(409, `Заміна порушить склад образу «${look.name}»`);
+        for (const r of list) {
+          const idKey = resolvedKey(proj, r);
+          if (seenPieces.has(idKey)) throw new HttpError(409, `Заміна порушить склад образу «${look.name}»`);
+          seenPieces.add(idKey);
+          const cat = resolvedCat(proj, r);
+          if (!cat || !SLOT_CATEGORIES[slot].includes(cat)) throw new HttpError(409, `Заміна порушить склад образу «${look.name}»`);
+        }
+      }
+      if (comp.slots.bottom.length && comp.slots.top.some((r) => resolvedCat(proj, r) === 'dresses')) {
+        throw new HttpError(409, `Заміна порушить склад образу «${look.name}»`);
+      }
+      const variant = variantId ? findVariant(db, variantId) : undefined;
+      const plan: PlannedComposition = { c: { look, variant, comp: variant ?? look }, slots: comp.slots };
+      allPlanned.set(compositionKey({ look, variant }), plan);
+      if (!look.capsuleId) continue;
+      if (!byCapsule.has(look.capsuleId)) byCapsule.set(look.capsuleId, new Map());
+      byCapsule.get(look.capsuleId)!.set(compositionKey({ look, variant }), plan);
+    }
+    // Each capsule is checked against the whole projected wardrobe (`proj`), with `db` as baseline: merges or covers across capsules can never make looks/variants alike or hide another capsule's look.
+    for (const [capsuleId, planned] of byCapsule) {
+      const capsule = db.capsules.find((c) => c.id === capsuleId);
+      const invalid = capsule && validateProjectedCompositions(db, capsule, planned, allPlanned, proj);
+      if (invalid) throw new HttpError(409, invalid.error);
+    }
+    if (allPlanned.size && !byCapsule.size) {
+      const hiddenBefore = hiddenLookIds({ ...db, looks: [...db.looks] });
+      const hiddenAfter = hiddenLookIds({ ...proj, looks: db.looks.map((l) => { const p = allPlanned.get(compositionKey({ look: l })); return p ? { ...l, slots: p.slots } : l; }) });
+      if (db.looks.some((l) => !hiddenBefore.has(l.id) && hiddenAfter.has(l.id))) throw new HttpError(409, 'Заміна зробить образ надто схожим на прихований');
+    }
+    // 5. Capsule additions and chosen first looks, against each capsule's cumulative set.
+    const additions = new Map<string, SlotRef[]>();
+    const add = (capsuleId: string, refs: SlotRef[]) => additions.set(capsuleId, [...(additions.get(capsuleId) ?? []), ...refs]);
+    for (const x of items) for (const cid of x.capsuleIds) add(cid, [{ kind: 'item', id: x.itemId }]);
+    const explicit = new Set(additions.keys());
+    for (const d of drafts) add(d.capsuleId, Object.values(d.slots).flat());
+    for (const [capsuleId, refs] of additions) {
+      const c = proj.capsules.find((x) => x.id === capsuleId);
+      if (!c || !fashionCapsules(proj).some((x) => x.id === capsuleId)) throw new HttpError(409, 'Капсулу вже приховано або видалено');
+      const current = capsulePieceRefs(proj, c);
+      const held = new Set(current.map(pieceKey));
+      const union = [...current];
+      for (const r of refs) {
+        if (held.has(pieceKey(r))) continue;
+        const unavailable = unavailablePiece(proj, r);
+        if (unavailable) throw unavailable;
+        held.add(pieceKey(r));
+        union.push(r);
+      }
+      const err = pieceSetError(proj, union, c.base ?? [], c);
+      if (err) throw new HttpError(422, err);
+      if (c.pieces || explicit.has(capsuleId)) {
+        if (union.length !== (c.pieces ?? []).length || !c.pieces) {
+          c.pieces = union;
+          bump(c, undefined);
+        }
+      }
+    }
+    const newLooks: Look[] = [];
+    for (const d of drafts) {
+      const c = proj.capsules.find((x) => x.id === d.capsuleId)!;
+      const problem = lookDraftProblem(proj, batch, d, newLooks.map((l) => l.slots));
+      if (problem) throw new HttpError(409, problem);
+      assertFitsCapsule(proj, d.slots, c);
+      const look: Look = { id: newId('L'), rev: 1, capsuleId: c.id, name: d.name, ...(d.why ? { note: d.why } : {}), slots: d.slots, version: 1, versions: [{ version: 1, slots: d.slots, at, note: 'Перегляд фото' }], favorite: false, origin: 'agent', sourceNote: 'Перегляд фото', createdAt: at, updatedAt: at };
+      proj.looks.push(look);
+      c.lookIds.push(look.id);
+      bump(c, undefined);
+      newLooks.push(look);
+    }
+    // 6. The whole projection must be a valid wardrobe before it replaces the one being written.
+    const projBatch = proj.uploadBatches!.find((x) => x.id === batch.id)!;
+    projBatch.status = 'applied';
+    projBatch.appliedAt = at;
+    projBatch.updatedAt = at;
+    projBatch.rev += 1;
+    delete projBatch.stagedCovers;
+    delete projBatch.lookDrafts;
+    reconcileUploadBatches(proj);
+    const err = validateDb(proj);
+    if (err) throw new HttpError(422, err);
+    commitProjection(db, proj);
+
+    // After the commit: try-ons of changed compositions settle (even where try-ons start by hand), new ones queue.
+    settleChangedCompositions(db, changed, ctx.autoTryOn);
+    if (ctx.autoTryOn !== false && newLooks.length) queueNewLookRenders(db, newLooks.map((l) => l.id));
+    const applied = db.uploadBatches!.find((x) => x.id === batch.id)!;
+    const targets: NonNullable<UploadBatch['appliedTargets']> = [
+      ...newLooks.map((l) => ({ lookId: l.id, lookVersion: 1 })),
+      ...uniqueTargets(changed).flatMap((tg) => {
+        const lookId = targetLookId(tg);
+        const variantId = typeof tg === 'string' ? undefined : tg.variantId;
+        const comp = variantId ? findVariant(db, variantId) : db.looks.find((l) => l.id === lookId);
+        return comp ? [{ lookId, ...(variantId ? { variantId } : {}), lookVersion: comp.version }] : [];
+      }),
+    ];
+    if (targets.length) applied.appliedTargets = targets;
+    const tryons = db.jobs.filter((j) => (j.kind ?? 'tryon') === 'tryon' && (j.state === 'queued' || j.state === 'needs_data')
+      && targets.some((tg) => tg.lookId === j.lookId && (tg.variantId ?? undefined) === (j.variantId ?? undefined) && tg.lookVersion === j.lookVersion)).map((j) => j.id);
+    if (tryons.length) applied.appliedTryonJobIds = tryons;
+    queueMissingItemPackshots(db, confirmed);
+    queueAdvice(db, `Перегляд фото: нових речей ${confirmed.length}`);
+    return { batch: applied, lookIds: newLooks.map((l) => l.id) };
+  });
+  ctx.drain();
+  return out;
+});
+
+/** «Пізніше»: the review closes; unconfirmed pieces stay in the wardrobe under «Звірити», no cover is declined. */
+on('POST', '/api/upload-batches/:id/dismiss', (ctx, [id]) =>
+  ctx.store.mutate((db) => {
+    const batch = findOr404(db.uploadBatches ?? [], id, 'Партію фото');
+    if (batch.status !== 'ready') throw new HttpError(409, 'Цю партію вже закрито');
+    const at = now();
+    batch.status = 'dismissed';
+    batch.dismissedAt = at;
+    batch.updatedAt = at;
+    batch.rev += 1;
+    delete batch.stagedCovers;
+    delete batch.lookDrafts;
+    delete batch.itemDrafts;
+    return batch;
+  }),
+);
+
+/** The «Це я?» line after applying: dismissed without touching the burst's state. */
+on('POST', '/api/upload-batches/:id/dismiss-tryon-notif', (ctx, [id]) =>
+  ctx.store.mutate((db) => {
+    const batch = findOr404(db.uploadBatches ?? [], id, 'Партію фото');
+    if (batch.status !== 'applied') throw new HttpError(409, 'Партію ще не застосовано');
+    batch.tryonNotifDismissedAt = now();
+    batch.updatedAt = batch.tryonNotifDismissedAt;
+    return batch;
+  }),
+);
 
 export function decodeParam(raw: string): string {
   try {

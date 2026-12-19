@@ -12,9 +12,9 @@ import { resolveAllowed } from '../../app/server/media.ts';
 import { capsuleLimits, pieceCategory, pieceGroup, pieceKey } from '../../app/src/capsule-pieces.ts';
 import { sameComposition, tooClose } from '../../app/src/look-memory.ts';
 import { canRenderSuggestion, needGarmentPhotos, openSuggestions, suggestionRender } from '../../app/src/lib.ts';
-import { activeCapsules, activeItems, evaluateWardrobeInvariants, stem, touchTargetProblems, verifyAllRoutesUi, verifyCapsuleUiInvariants, visibleMains, type AssertionResult } from './assertions.ts';
+import { activeCapsules, activeItems, evaluateWardrobeInvariants, stem, touchTargetProblems, verifyAllRoutesUi, verifyCapsuleUiInvariants, verifyCompactPhoneUi, verifyEditingUi, verifyReviewUi, visibleMains, type AssertionResult } from './assertions.ts';
 import { launchBrowser } from './browser.ts';
-import type { Browser, BrowserContext, Page } from './deps.ts';
+import { sharp, type Browser, type BrowserContext, type Page } from './deps.ts';
 import { readTenantDb } from './mock-openai.ts';
 import { ROOT } from './mock-stack.ts';
 import { sha256File, type PersonaPlan } from './randomizer.ts';
@@ -866,6 +866,72 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
     newLooksChecks.push(pass('console-3', 'No console or page errors during «Нові» suggestion flow', consoleSince(consoleMark3)));
     phases.push({ name: 'Phase 3 — «Нові» suggestion renders', checks: newLooksChecks });
     timed('Phase 3 — «Нові» suggestion renders');
+
+    // ── Phase 4: a post-setup photo burst, its placement, «Перегляд» and one «Застосувати» ──
+    const consoleMark4 = consoleErrors.length;
+    const reviewChecks: AssertionResult[] = [];
+    {
+      // Live AI needs a real held-out garment photo (synthetic noise has no garment); mock mode reads a fresh PNG as one new garment.
+      let file = cfg.mode === 'live' ? plan.stagedExtra?.file : undefined;
+      if (!file) {
+        file = path.join(reportDir, 'review-photo.png');
+        const raw = Buffer.alloc(96 * 96 * 3);
+        let x = (plan.seed * 7919 + 17) & 0x7fffffff;
+        for (let i = 0; i < raw.length; i++) raw[i] = (x = (x * 1103515245 + 12345) & 0x7fffffff) & 0xff;
+        await sharp(raw, { raw: { width: 96, height: 96, channels: 3 } }).png().toFile(file);
+      }
+      const beforePhotos = new Set(db().photos.map((p) => p.id));
+      const known = new Set((db().uploadBatches ?? []).map((b) => b.id));
+      let uploadedId: string | undefined;
+      const onUpload = (r: { url(): string; request(): { method(): string }; status(): number; json(): Promise<unknown> }) => {
+        try {
+          if (r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/upload' && r.status() === 200) {
+            void r.json().then((b) => { if (b && typeof (b as { id?: unknown }).id === 'string') uploadedId = (b as { id: string }).id; }).catch(() => undefined);
+          }
+        } catch { /* ignore non-URL responses */ }
+      };
+      page.on('response', onUpload);
+      const [chooser4] = await Promise.all([page.waitForEvent('filechooser'), page.locator('.rail-upload').click()]);
+      await chooser4.setFiles(file);
+      const d6 = await waitDb('Phase 4: burst ready for review', (d) => (d.uploadBatches ?? []).some((b) => !known.has(b.id) && (b.status === 'ready' || b.status === 'applied')), 300);
+      page.off('response', onUpload);
+      const burst = d6.uploadBatches!.find((b) => !known.has(b.id))!;
+      const photoId = uploadedId ?? d6.photos.find((p) => !beforePhotos.has(p.id) && p.source === 'upload')?.id;
+      const liveNoGarment = cfg.mode === 'live' && !plan.stagedExtra && burst.status === 'applied' && burst.createdItemIds.length === 0;
+      if (liveNoGarment) {
+        reviewChecks.push(pass('review-burst', 'Phase 4 skipped garment review (no held-out photo in dataset pool)', []));
+      } else {
+        reviewChecks.push(pass('review-burst', 'The upload became one sealed burst, placed before its review', [
+          ...(photoId && burst.photoIds.includes(photoId) ? [] : [`the uploaded photo ${photoId ?? '(none)'} is not in the burst`]),
+          ...(burst.sealedAt ? [] : ['the burst was not sealed']),
+          ...(burst.createdItemIds.length ? [] : ['no new piece in the burst']),
+          ...(burst.status === 'ready' ? [] : [`expected burst ready, got ${burst.status}`]),
+          ...(d6.jobs.some((j) => j.kind === 'batch_place' && j.uploadBatchId === burst.id && j.state === 'done') ? [] : [`no finished placement (${burst.placementNote ?? 'no note'})`]),
+        ]));
+        await page.goto(`${cfg.baseUrl}/home`, { waitUntil: 'networkidle' });
+        reviewChecks.push(pass('review-bar', 'The process bar shows the ready review', await page.locator('.process-bar').isVisible() ? [] : ['no process bar on /home']));
+        // Phones, while every review control is mounted: overflow and touch targets in uk and en, before applying.
+        reviewChecks.push(...await verifyReviewUi(page, cfg.baseUrl, burst.id, 'before'));
+        await page.goto(`${cfg.baseUrl}/review/${burst.id}`, { waitUntil: 'networkidle' });
+        await page.locator('.review-actions .btn.primary').waitFor();
+        await shot('Phase 4 — photo review');
+        await page.locator('.review-actions .btn.primary').click();
+        const d7 = await waitDb('Phase 4: review applied', (d) => d.uploadBatches?.find((b) => b.id === burst.id)?.status === 'applied', 60);
+        const created = burst.createdItemIds.map((id) => d7.items.find((i) => i.id === id));
+        reviewChecks.push(pass('review-apply', '«Застосувати» confirms the new pieces in one step', created.every((i) => i?.status === 'confirmed') ? [] : created.map((i, k) => `${burst.createdItemIds[k]}: ${i?.status ?? 'missing'}`)));
+        const dbErr = validateDb(d7);
+        reviewChecks.push(pass('review-db-valid', 'Database valid after the review', dbErr ? [dbErr] : []));
+        await waitIdle('Phase 4: after applying the review', 300);
+        reviewChecks.push(...await verifyReviewUi(page, cfg.baseUrl, burst.id, 'after'));
+      }
+      const cap = activeCapsules(db())[0];
+      if (cap) reviewChecks.push(...await verifyEditingUi(page, cfg.baseUrl, { capsuleId: cap.id, batchId: burst.id }));
+      if (cap) reviewChecks.push(...await verifyCompactPhoneUi(page, cfg.baseUrl, cap.id));
+      else reviewChecks.push(pass('v4-ui-present', 'A capsule to probe the set editor on', ['no active capsule']));
+    }
+    reviewChecks.push(pass('console-4', 'No console or page errors during the photo review', consoleSince(consoleMark4)));
+    phases.push({ name: 'Phase 4 — photo review', checks: reviewChecks });
+    timed('Phase 4 — photo review');
   } catch (e) {
     errors.push(String((e as Error)?.stack ?? e));
     await shot('Failure');
@@ -886,7 +952,7 @@ export async function runPersona(plan: PersonaPlan, cfg: RunConfig): Promise<Per
   if (account && !cfg.keepAccount && !accountDeleted) errors.push(`test account ${account.id} was not deleted`);
   if (cfg.serverLog && fs.existsSync(cfg.serverLog)) fs.copyFileSync(cfg.serverLog, path.join(reportDir, 'server.log'));
 
-  const expected = ['Phase 1 — zero to value', 'Paywall gate', 'Phase 2 — pro, Batch 2 and recalculation', 'Phase 3 — «Нові» suggestion renders'];
+  const expected = ['Phase 1 — zero to value', 'Paywall gate', 'Phase 2 — pro, Batch 2 and recalculation', 'Phase 3 — «Нові» suggestion renders', 'Phase 4 — photo review'];
   for (const name of expected) if (!phases.some((p) => p.name === name)) phases.push({ name, checks: [pass('not-reached', 'Phase reached', ['the run stopped before this phase'])] });
   const passed = errors.length === 0 && phases.every((p) => p.checks.every((c) => c.passed));
   const quotaExceeded = vision.some((v) => v.summary.quotaExceeded)

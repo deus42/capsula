@@ -27,7 +27,14 @@ import { MAX_OPEN_REPLACEMENTS, SCORE_SCALE, sameTitle, adviceDue, advisePrompt,
 import { alreadySeen, refusedPieces, tooClose } from '../src/look-memory.ts';
 import { applyDiscover, discoverPrompt } from './discover.ts';
 import { stylistContext } from './stylist-context.ts';
-import { CAPSULE_LIMITS, capsuleCombinations, capsuleSet, combinationGains } from '../src/capsule-pieces.ts';
+import { CAPSULE_LIMITS, capsuleCombinations, capsulePieceRefs, capsuleSet, combinationGains } from '../src/capsule-pieces.ts';
+
+/** A set write as the editor sends it (v4.2): the capsule's revision, and the derived set it saw while none is saved. */
+function setWrite(store: { read(): DB }, id: string, body: Record<string, unknown>) {
+  const db = store.read();
+  const c = db.capsules.find((x) => x.id === id)!;
+  return { rev: c.rev, ...(c.pieces ? {} : { expectedDerivedPieces: capsulePieceRefs(db, c) }), ...body };
+}
 import { capsuleSetsReport, formatReport } from './capsule-sets.ts';
 import { computeDhash, dhashDistance } from './media.ts';
 import { DHASH_MAX_DISTANCE, queueMissingNeedPackshots, queueNewLookRenders, resumeWaitingTryonsForRef } from './routes.ts';
@@ -359,7 +366,7 @@ test('sports tagging preserves item categories; the legacy multisport flag is ac
   const capsule = await call('POST', '/api/capsules', { name: 'Pool and road' });
   const url = `/api/capsules/${capsule.id}`;
   // Five accessories fit any capsule now (ceiling 8); the flag is kept for old wardrobes only.
-  const saved = await call('PATCH', url, { pieces: refs });
+  const saved = await call('PATCH', url, setWrite(store, capsule.id, { pieces: refs }));
   assert.equal(capsuleSet(store.read(), saved).counts.accessories, 5);
   assert.equal((await call('PATCH', url, { accessoryLimit: 4 })).accessoryLimit, 4);
   for (const accessoryLimit of [null, 3]) {
@@ -1790,7 +1797,7 @@ test('already own can add a new item with an optional photo, match it, and undo 
   const need = original.needs[0];
   const cover = (newItem: Record<string, unknown>) => call('POST', `/api/needs/${need.id}/cover`, { newItem });
   const ref = { kind: 'need', id: need.id };
-  await call('PATCH', '/api/capsules/C-1', { pieces: [ref, { kind: 'item', id: 'W-1' }] });
+  await call('PATCH', '/api/capsules/C-1', setWrite(store, 'C-1', { pieces: [ref, { kind: 'item', id: 'W-1' }] }));
   await assert.rejects(cover({ title: '  ' }), /Назва не може бути порожньою/);
   await assert.rejects(cover({ title: 'New tee', photoId: 'P-1' }), /Додай власне фото речі/);
   await assert.rejects(cover({ title: 'New tee', photoId: 'P-missing' }), (error: unknown) => error instanceof HttpError && error.status === 404);
@@ -2575,7 +2582,7 @@ test('an unsaved capsule set is read from its visible looks; roles come from the
 test('a look can explicitly add its chosen piece to the set in the same revision-guarded operation', async () => {
   const { store, call } = setup();
   const ref = (id: string) => ({ kind: 'item' as const, id });
-  await call('PATCH', '/api/capsules/C-1', { pieces: [ref('W-1'), { kind: 'need', id: 'N-1' }] });
+  await call('PATCH', '/api/capsules/C-1', setWrite(store, 'C-1', { pieces: [ref('W-1'), { kind: 'need', id: 'N-1' }] }));
   const before = store.read();
   const look = before.looks[0];
   const capsule = before.capsules[0];
@@ -2611,10 +2618,10 @@ test('a saved set keeps its limits, its base and its looks: nothing outside the 
   });
   // The hard ceiling: 25 garments (23 tees, the chinos and the planned tee) are one too many.
   const tees = Array.from({ length: 23 }, (_, i) => ({ kind: 'item', id: `G-${i}` }));
-  await assert.rejects(call('PATCH', '/api/capsules/C-1', { pieces: [...tees, { kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }] }), { status: 422, message: /до 24 речей одягу/ });
-  await assert.rejects(call('PATCH', '/api/capsules/C-1', { pieces: [{ kind: 'item', id: 'W-1' }] }), /Образів поза набором: 1 \(Молочна футболка\)/, 'a visible look still uses a piece left out');
-  await assert.rejects(call('PATCH', '/api/capsules/C-1', { pieces: [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }], base: [{ kind: 'item', id: 'W-2' }] }), /База капсули має бути з її набору/);
-  const saved = await call('PATCH', '/api/capsules/C-1', { pieces: [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }, { kind: 'item', id: 'G-0' }], base: [{ kind: 'item', id: 'W-1' }] });
+  await assert.rejects(call('PATCH', '/api/capsules/C-1', setWrite(store, 'C-1', { pieces: [...tees, { kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }] })), { status: 422, message: /до 24 речей одягу/ });
+  await assert.rejects(call('PATCH', '/api/capsules/C-1', setWrite(store, 'C-1', { pieces: [{ kind: 'item', id: 'W-1' }] })), /Образів поза набором: 1 \(Молочна футболка\)/, 'a visible look still uses a piece left out');
+  await assert.rejects(call('PATCH', '/api/capsules/C-1', setWrite(store, 'C-1', { pieces: [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }], base: [{ kind: 'item', id: 'W-2' }] })), /База капсули має бути з її набору/);
+  const saved = await call('PATCH', '/api/capsules/C-1', setWrite(store, 'C-1', { pieces: [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }, { kind: 'item', id: 'G-0' }], base: [{ kind: 'item', id: 'W-1' }] }));
   assert.deepEqual(saved.base, [{ kind: 'item', id: 'W-1' }]);
   assert.equal(capsuleSet(store.read(), store.read().capsules[0]).saved, true);
   // Looks: a piece outside the set is refused in edits and new looks; a piece inside passes.
@@ -2625,16 +2632,16 @@ test('a saved set keeps its limits, its base and its looks: nothing outside the 
   await assert.rejects(call('POST', '/api/looks', { capsuleId: 'C-1', name: 'New', slots: { ...emptySlots(), top: [{ kind: 'item', id: 'G-7' }] } }), /Поза набором/);
   assert.equal(store.read().looks.length, 1, 'a refused look is not saved');
   // Saving keeps the base inside the set; null clears set and base.
-  const trimmed = await call('PATCH', '/api/capsules/C-1', { pieces: [{ kind: 'item', id: 'G-0' }, { kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }] });
+  const trimmed = await call('PATCH', '/api/capsules/C-1', setWrite(store, 'C-1', { pieces: [{ kind: 'item', id: 'G-0' }, { kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }] }));
   assert.deepEqual(trimmed.base, [{ kind: 'item', id: 'W-1' }]);
-  const cleared = await call('PATCH', '/api/capsules/C-1', { pieces: null });
+  const cleared = await call('PATCH', '/api/capsules/C-1', setWrite(store, 'C-1', { pieces: null }));
   assert.equal(cleared.pieces, undefined);
   assert.equal(cleared.base, undefined);
 });
 
 test('capsule sets follow merges and deletions, and the stored set is validated', async () => {
   const { call, store } = setup();
-  await call('PATCH', '/api/capsules/C-1', { pieces: [{ kind: 'item', id: 'W-1' }, { kind: 'item', id: 'W-2' }, { kind: 'need', id: 'N-1' }], base: [{ kind: 'item', id: 'W-2' }] });
+  await call('PATCH', '/api/capsules/C-1', setWrite(store, 'C-1', { pieces: [{ kind: 'item', id: 'W-1' }, { kind: 'item', id: 'W-2' }, { kind: 'need', id: 'N-1' }], base: [{ kind: 'item', id: 'W-2' }] }));
   await call('DELETE', '/api/items/W-2');
   let c = store.read().capsules[0];
   assert.deepEqual(c.pieces, [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }]);

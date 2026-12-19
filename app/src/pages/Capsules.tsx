@@ -1,15 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import { EyeOff, ImageOff, Pencil, Plus, Sparkles, Trash2 } from 'lucide-react';
-import type { Capsule, Look, LookVariant, Season, SlotRef, SlotKey } from '../api.ts';
+import type { Capsule, Look, LookVariant, Period, Season, SlotRef, SlotKey } from '../api.ts';
 import { api } from '../api.ts';
 import { go, useApp, useDb, useRoute } from '../store.tsx';
 import { Badge, ConfirmButton, Empty, LookArt, Missing, Modal, PieceBlocks, RateButtons } from '../components/ui.tsx';
-import { SEASON_LABEL, SLOT_CATEGORIES, SLOT_LABEL, isBlockedEyewear, openSuggestions, periodLine, bestLooks, capsuleLooks, capsuleRating, distinctLooks, hasPieces, isBestLook, resolveRef, scoreLabel, isComplete, piecesOf, rankCapsules, rankLooks, readyLine, sharedAdvice, wardrobeCapsule, BEST_CAPSULE_NAME, WARDROBE_CAPSULE_NAME } from '../lib.ts';
+import { PERIOD_LABEL, SEASON_LABEL, SLOT_CATEGORIES, SLOT_LABEL, isBlockedEyewear, openSuggestions, periodLine, bestLooks, capsuleLooks, capsuleRating, distinctLooks, hasPieces, isBestLook, resolveRef, scoreLabel, isComplete, piecesOf, rankCapsules, rankLooks, readyLine, sharedAdvice, wardrobeCapsule, BEST_CAPSULE_NAME, WARDROBE_CAPSULE_NAME } from '../lib.ts';
 import { capsulePieceRefs, pieceKey } from '../capsule-pieces.ts';
 import { hiddenLookIds, isCapsuleArchived, isCapsuleHidden } from '../rating.ts';
 import { CapsuleTile, tileCovers } from './Home.tsx';
 import { NewLooks } from './NewLooks.tsx';
-import { CapsuleSetEditor, CapsuleSetSection, initialSetDraft, sameSetDraft, setDraftPayload } from '../components/CapsuleSet.tsx';
+import { CapsuleSetSection } from '../components/CapsuleSet.tsx';
 import { t } from '../i18n.ts';
 
 
@@ -227,20 +227,21 @@ function LookCard({ look, mark = false }: { look: Look; mark?: boolean }) {
   );
 }
 
+const PERIOD_KEYS = Object.keys(PERIOD_LABEL) as Period[];
+
+/** The pencil: the capsule's name, words, weather periods, season and situations. Its pieces are edited in place. */
 function EditCapsule({ capsule, onClose }: { capsule: Capsule; onClose: () => void }) {
   const { act } = useApp();
-  const db = useDb();
-  const isSelection = capsule.kind === 'selection';
-  // The set and revision the editor opened with: a concurrent rename or edit cannot be overwritten silently.
-  const [{ initialSet, rev }] = useState(() => ({ initialSet: initialSetDraft(db, capsule), rev: capsule.rev }));
-  const [setDraft, setSetDraft] = useState(initialSet);
+  // The revision the editor opened with: a concurrent rename or edit cannot be overwritten silently.
+  const [rev] = useState(capsule.rev);
   const [name, setName] = useState(capsule.name);
   const [description, setDescription] = useState(capsule.description);
+  const [periods, setPeriods] = useState<Period[]>(capsule.periods ?? []);
   const [season, setSeason] = useState<Season>(capsule.season);
   const [situations, setSituations] = useState(capsule.situations.join('\n'));
+  const togglePeriod = (p: Period) => setPeriods((list) => (list.includes(p) ? list.filter((x) => x !== p) : PERIOD_KEYS.filter((x) => x === p || list.includes(x))));
   const save = async () => {
-    const set = !isSelection && !sameSetDraft(setDraft, initialSet) ? setDraftPayload(setDraft) : {};
-    const ok = await act(() => api('PATCH', `/api/capsules/${capsule.id}`, { rev, name, description, season, situations: situations.split('\n'), ...set }), t('Збережено'));
+    const ok = await act(() => api('PATCH', `/api/capsules/${capsule.id}`, { rev, name, description, periods, season, situations: situations.split('\n') }), t('Збережено'));
     if (ok) onClose();
   };
   return (
@@ -262,13 +263,19 @@ function EditCapsule({ capsule, onClose }: { capsule: Capsule; onClose: () => vo
           </ConfirmButton>
           <span style={{ flex: 1 }} />
           <button className="btn" onClick={onClose}>{t('Скасувати')}</button>
-          <button className="btn primary" disabled={Boolean(setDraft.pending || setDraft.replacing)} onClick={() => void save()}>{t('Зберегти')}</button>
+          <button className="btn primary" onClick={() => void save()}>{t('Зберегти')}</button>
         </>
       }
     >
       <div className="grid-form">
         <label className="field full"><span>{t('Назва')}</span><input className="input" value={name} onChange={(e) => setName(e.target.value)} /></label>
         <label className="field full"><span>{t('Опис')}</span><textarea className="textarea" value={description} onChange={(e) => setDescription(e.target.value)} /></label>
+        <div className="field full">
+          <span>{t('Погода')}</span>
+          <div className="filters set-filters" role="group" aria-label={t('Погода')}>
+            {PERIOD_KEYS.map((p) => <button key={p} type="button" className={periods.includes(p) ? 'on' : undefined} aria-pressed={periods.includes(p)} onClick={() => togglePeriod(p)}>{t(PERIOD_LABEL[p])}</button>)}
+          </div>
+        </div>
         <label className="field">
           <span>{t('Сезон')}</span>
           <select className="select" value={season} onChange={(e) => setSeason(e.target.value as Season)}>
@@ -276,7 +283,6 @@ function EditCapsule({ capsule, onClose }: { capsule: Capsule; onClose: () => vo
           </select>
         </label>
         <label className="field full"><span>{t('Ситуації (по рядку)')}</span><textarea className="textarea" value={situations} onChange={(e) => setSituations(e.target.value)} /></label>
-        {!isSelection && <CapsuleSetEditor capsule={capsule} draft={setDraft} onChange={setSetDraft} />}
       </div>
     </Modal>
   );
@@ -287,6 +293,8 @@ export function CapsuleDetail({ id }: { id: string }) {
   const { query } = useRoute();
   const [editing, setEditing] = useState(false);
   const [creating, setCreating] = useState(false);
+  // While the set is edited in place, nothing else on the page changes the capsule under the draft.
+  const [editingSet, setEditingSet] = useState(false);
   const capsule = db.capsules.find((c) => c.id === id);
   const allLooks = useMemo(() => capsuleLooks(db, capsule?.lookIds ?? []), [capsule, db]);
   if (!capsule) return <div className="page"><Empty icon={<ImageOff />} title={t('Не знайдено')} /></div>;
@@ -333,13 +341,13 @@ export function CapsuleDetail({ id }: { id: string }) {
           </div>
         </div>
         <div className="actions">
-          <RateButtons kind="capsule" target={capsule} />
-          <button className="icon-btn" aria-label={t('Редагувати')} onClick={() => setEditing(true)}><Pencil size={14} /></button>
-          <button className="btn primary" onClick={() => setCreating(true)}><Plus size={16} /> {t('Образ')}</button>
+          <RateButtons kind="capsule" target={capsule} disabled={editingSet} />
+          <button className="icon-btn" aria-label={t('Редагувати')} disabled={editingSet} onClick={() => setEditing(true)}><Pencil size={14} /></button>
+          <button className="btn primary" disabled={editingSet} onClick={() => setCreating(true)}><Plus size={16} /> {t('Образ')}</button>
         </div>
       </div>
       <LookGrid looks={looks} filter={!hidden && <div className="filters" role="group" aria-label={t('Фільтр образів')}><Filter active={readyOnly} href={`/capsules/${capsule.id}${readyOnly ? '' : '?owned=1'}`}>{t(WARDROBE_CAPSULE_NAME)}</Filter></div>} />
-      {isSelection ? <PieceBlocks pieces={pieces} ownTitle={t('Речі капсули')} /> : <CapsuleSetSection capsule={capsule} />}
+      {isSelection ? <PieceBlocks pieces={pieces} ownTitle={t('Речі капсули')} /> : <CapsuleSetSection key={capsule.id} capsule={capsule} editing={editingSet} onEditing={setEditingSet} />}
       {editing && <EditCapsule capsule={capsule} onClose={() => setEditing(false)} />}
       {creating && <CreateLook capsule={capsule} onClose={() => setCreating(false)} />}
     </div>

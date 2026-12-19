@@ -4,6 +4,7 @@ import type { AppState, Session } from './api.ts';
 import { ApiError, getSession, getState, setUploadConversion, type StarterBucket } from './api.ts';
 import { t } from './i18n.ts';
 import { PaywallModal } from './components/Paywall.tsx';
+import { createHistoryIndex } from './history-index.ts';
 
 interface Ctx {
   state: AppState | null;
@@ -15,10 +16,14 @@ interface Ctx {
   refresh: () => Promise<void>;
   /** Runs a mutation, refreshes state and reports errors as a toast. */
   act: <T>(fn: () => Promise<T>, okMessage?: string) => Promise<T | undefined>;
+  /** Like `act`, but says how it ended: a page keeps its draft when the server refuses it (409 and friends). */
+  actResult: <T>(fn: () => Promise<T>, okMessage?: string) => Promise<ActResult<T>>;
   toast: (msg: string, bad?: boolean, href?: string) => void;
   /** Opens the Capsula Pro prompt (any 402 with `paywall` from `act` opens it too). */
   showPaywall: (bucket?: StarterBucket) => void;
 }
+
+export type ActResult<T> = { ok: true; value: T } | { ok: false; status?: number; error: string };
 
 const AppCtx = createContext<Ctx | null>(null);
 
@@ -41,14 +46,19 @@ export function AppProvider({ children }: { children: ReactNode }) {
     timer.current = window.setTimeout(() => setToast(null), bad || href ? 6000 : 2600);
   }, []);
 
+  // Only the newest refresh lands: an older answer arriving late never rolls the page back.
+  const refreshSeq = useRef(0);
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeq.current;
     try {
       const [next, s] = await Promise.all([getState(), accounts.current ? getSession().catch(() => null) : null]);
+      if (seq !== refreshSeq.current) return;
       setState(next);
       if (s) setSession(s);
       setError(null);
       setSignedOut(false);
     } catch (e) {
+      if (seq !== refreshSeq.current) return;
       if (e instanceof ApiError && e.status === 401) setSignedOut(true);
       else setError((e as Error).message);
     }
@@ -57,27 +67,32 @@ export function AppProvider({ children }: { children: ReactNode }) {
     void getSession().then((s) => { accounts.current = s.mode === 'accounts'; setUploadConversion(accounts.current); setSession(s); }).catch(() => setSession({ mode: 'local', user: null }));
   }, []);
 
-  const act = useCallback(
-    async <T,>(fn: () => Promise<T>, okMessage?: string) => {
+  const actResult = useCallback(
+    async <T,>(fn: () => Promise<T>, okMessage?: string): Promise<ActResult<T>> => {
       try {
-        const out = await fn();
+        const value = await fn();
         await refresh();
         if (okMessage) toast(okMessage);
-        return out;
+        return { ok: true, value };
       } catch (e) {
+        const status = e instanceof ApiError ? e.status : undefined;
         // A gated request of a `free` account: the calm Capsula Pro prompt instead of an error.
         if (e instanceof ApiError && e.status === 402 && e.paywall) {
           setPaywall({ bucket: e.bucket });
           await refresh();
-          return undefined;
+          return { ok: false, status, error: '' };
         }
-        if (e instanceof ApiError && (e.status === 409 || e.status === 429)) await refresh();
+        if (status === 409 || status === 429) await refresh();
         toast((e as Error).message, true);
-        return undefined;
+        return { ok: false, status, error: (e as Error).message };
       }
     },
     [refresh, toast],
   );
+  const act = useCallback(async <T,>(fn: () => Promise<T>, okMessage?: string) => {
+    const r = await actResult(fn, okMessage);
+    return r.ok ? r.value : undefined;
+  }, [actResult]);
 
   useEffect(() => {
     void refresh();
@@ -88,12 +103,29 @@ export function AppProvider({ children }: { children: ReactNode }) {
 
   // Queued work counts too: between two chained jobs (photo → item picture → advisor) nothing runs for a moment.
   // Try-ons are left out: they can wait for the owner for a long time.
-  const busy = Boolean(state?.runner.running || state?.db.jobs.some((j) => j.state === 'running' || (j.state === 'queued' && j.kind !== 'tryon')));
+  // While the budget is paused queued work cannot start: the page looks again now and then, not every few seconds.
+  const paused = Boolean(session?.quota?.paused);
+  const running = Boolean(state?.runner.running || state?.db.jobs.some((j) => j.state === 'running'));
+  // A photo burst being read, and the try-ons its review queued, keep the process bar current too.
+  const reviewTryons = new Set((state?.db.uploadBatches ?? []).filter((b) => b.status === 'applied' && !b.tryonNotifDismissedAt).flatMap((b) => b.appliedTryonJobIds ?? []));
+  const busy = running || Boolean(state?.db.jobs.some((j) => j.state === 'queued' && (j.kind !== 'tryon' || reviewTryons.has(j.id))))
+    || Boolean(state?.db.uploadBatches?.some((b) => b.status === 'processing'));
+  const every = busy && paused && !running ? 30_000 : 2500;
+  // Serialize polling so slow responses (>2.5s) are never discarded by an overlapping interval tick.
   useEffect(() => {
     if (!busy) return;
-    const id = window.setInterval(() => void refresh(), 2500);
-    return () => window.clearInterval(id);
-  }, [busy, refresh]);
+    let alive = true;
+    let id: number | undefined;
+    const step = async () => {
+      await refresh();
+      if (alive) id = window.setTimeout(() => void step(), every);
+    };
+    id = window.setTimeout(() => void step(), every);
+    return () => {
+      alive = false;
+      window.clearTimeout(id);
+    };
+  }, [busy, every, refresh]);
 
   // Where an uploaded photo went (criterion 7): said once, as a toast with a link, when its recognition finishes.
   const uploads = useRef(new Set<string>());
@@ -113,7 +145,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
         }
         continue;
       }
-      if (j.kind !== 'intake') continue;
+      // A photo of a review burst speaks through the process bar and its review page instead.
+      if (j.kind !== 'intake' || j.uploadBatchId) continue;
       if (j.state === 'queued' || j.state === 'running') uploads.current.add(j.id);
       else if (uploads.current.delete(j.id)) {
         const created = (j.createdItemIds ?? []).map((id) => state.db.items.find((i) => i.id === id)?.title).filter(Boolean);
@@ -130,7 +163,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }
   }, [state, toast]);
 
-  const value = useMemo(() => ({ state, session, signedOut, error, refresh, act, toast, showPaywall }), [state, session, signedOut, error, refresh, act, toast, showPaywall]);
+  const value = useMemo(() => ({ state, session, signedOut, error, refresh, act, actResult, toast, showPaywall }), [state, session, signedOut, error, refresh, act, actResult, toast, showPaywall]);
   return (
     <AppCtx.Provider value={value}>
       {children}
@@ -156,12 +189,49 @@ export function useDb() {
 const ROUTE_EVENT = 'capsula:route';
 
 /**
+ * Unsaved work on a page (a capsule set being edited): leaving it asks first, for in-app links, the browser's
+ * back and forward, and closing the tab.
+ */
+let leaveGuard: (() => boolean) | null = null;
+let shownUrl = window.location.pathname + window.location.search;
+const LEAVE_QUESTION = 'Зміни складу не збережено. Вийти без збереження?';
+const mayLeave = () => !leaveGuard || leaveGuard();
+
+/** Each history entry carries its position, so a refused back or forward keeps the entries ahead. */
+const entries = createHistoryIndex(window.history);
+
+export function useLeaveGuard(dirty: boolean) {
+  useEffect(() => {
+    if (!dirty) return;
+    const guard = () => window.confirm(t(LEAVE_QUESTION));
+    leaveGuard = guard;
+    const onUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      if (leaveGuard === guard) leaveGuard = null;
+      window.removeEventListener('beforeunload', onUnload);
+    };
+  }, [dirty]);
+}
+
+// Registered before any page listens: a refused back/forward puts the address back and stops the route change.
+window.addEventListener('popstate', (e) => {
+  const next = window.location.pathname + window.location.search;
+  const outcome = entries.pop(e.state, next === shownUrl, mayLeave, shownUrl);
+  if (outcome === 'ignored' || outcome === 'refused') e.stopImmediatePropagation();
+  else if (outcome === 'moved') shownUrl = next;
+});
+
+/**
  * Clean addresses (/capsules/C-1, /looks/L-1). Old #/ links still work: they
  * are rewritten to the clean address on arrival.
  */
 function currentRoute() {
   const h = window.location.hash;
-  if (h.startsWith('#/')) window.history.replaceState(null, '', h.slice(1));
+  if (h.startsWith('#/')) window.history.replaceState(window.history.state, '', h.slice(1));
   const p = window.location.pathname + window.location.search;
   return p === '/' ? '/home' : p;
 }
@@ -187,7 +257,10 @@ export function go(path: string, replace = false, keepScroll = false) {
   const to = path.startsWith('#') ? path.slice(1) : path;
   const from = window.location.pathname;
   if (to === from + window.location.search) return;
-  window.history[replace ? 'replaceState' : 'pushState'](null, '', to);
+  if (!mayLeave()) return;
+  if (replace) entries.replace(to);
+  else entries.push(to);
+  shownUrl = window.location.pathname + window.location.search;
   if (!keepScroll && to.split('?')[0] !== from) window.scrollTo(0, 0);
   window.dispatchEvent(new Event(ROUTE_EVENT));
 }

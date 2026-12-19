@@ -365,7 +365,8 @@ export function touchTargetProblems(): string[] {
   for (const el of document.querySelectorAll<HTMLElement>('button, a[href], select, [role="button"], input:not([type="hidden"]), textarea')) {
     const rect0 = el.getBoundingClientRect();
     const style = getComputedStyle(el);
-    if (rect0.width === 0 || rect0.height === 0 || style.visibility === 'hidden' || el.closest('[hidden], [aria-hidden="true"]')) continue;
+    // A page behind an open dialog is inert: it takes no taps, so its targets are not measured.
+    if (rect0.width === 0 || rect0.height === 0 || style.visibility === 'hidden' || el.closest('[hidden], [aria-hidden="true"], [inert]')) continue;
     if (style.pointerEvents === 'none' && !(el as HTMLButtonElement).disabled) {
       out.push(label(el, rect0.width, rect0.height, ' — pointer-events: none (it takes no taps)'));
       continue;
@@ -528,5 +529,220 @@ export async function verifyAllRoutesUi(page: Page, baseUrl: string, detail: { l
     check('routes-touch', 'Every control on every swept route has a clipped, unobstructed ≥44 px hit box it owns (elementFromPoint) at 390px and 320px', smallTargets),
     check('routes-http', 'Zero HTTP ≥400 responses across all primary routes', badResponses),
     check('routes-console', 'Zero console or page errors across all primary routes', errors),
+  ];
+}
+
+/**
+ * Plan v4 mounted states at 1440×900, 390×844 and 320×568, in Ukrainian and English: the capsule page with its set
+ * in view and in edit mode, the add and replace pickers (rendered on the body, the page behind inert, Escape closing
+ * them and the focus coming back), the photo review and the process bar. No horizontal overflow and no small or
+ * overlapping touch target in any of them.
+ */
+/**
+ * «Перегляд» on phones while a review is open (before «Застосувати»): every review control (item actions, capsule
+ * chips, cover and look toggles, the burst switcher) and the process bar on /home measured at 390 and 320px in uk
+ * and en — no horizontal overflow, every target ≥44×44 and apart. After applying, the process bar (when it shows)
+ * and the review's look links are measured in en.
+ */
+export async function verifyReviewUi(page: Page, baseUrl: string, batchId: string, stage: 'before' | 'after'): Promise<AssertionResult[]> {
+  const result = (id: string, label: string, details: string[]): AssertionResult => ({ id, label, passed: details.length === 0, details });
+  const overflow: string[] = [];
+  const small: string[] = [];
+  const missing: string[] = [];
+  const initial = page.viewportSize();
+  const probe = touchTargetProblems.toString();
+  const measure = async (at: string) => {
+    await settle(page);
+    const snap = await page.evaluate((source) => {
+      const doc = document.documentElement;
+      const touch = new Function(`return (${source})`)() as () => string[];
+      // The shared probe lets a text control be narrower than 44px; here even a short word («Ні», "Look") is 44×44.
+      const strict = [...document.querySelectorAll<HTMLElement>('.review-toggles button, .review-switch a, .review-link, .process-bar a, .process-bar button')]
+        .map((el) => ({ el, r: el.getBoundingClientRect() }))
+        .filter(({ r }) => r.width > 0 && r.height > 0 && (r.width + 0.5 < 44 || r.height + 0.5 < 44))
+        .map(({ el, r }) => `${el.tagName.toLowerCase()}.${el.className || ''} «${(el.textContent ?? '').trim().slice(0, 24) || el.getAttribute('aria-label')}» ${Math.round(r.width)}×${Math.round(r.height)} (under 44×44)`);
+      return { overflow: doc.scrollWidth - doc.clientWidth, small: [...touch(), ...strict] };
+    }, probe);
+    if (snap.overflow > 1) overflow.push(`${at} horizontal overflow +${snap.overflow}px`);
+    for (const s of snap.small) small.push(`${at} ${s}`);
+  };
+  const setLanguage = (language: 'uk' | 'en') => page.evaluate(async (lang) => {
+    await fetch('/api/profile', { method: 'PATCH', headers: { 'x-capsula': '1', 'content-type': 'application/json' }, body: JSON.stringify({ language: lang }) });
+  }, language);
+  try {
+    for (const language of stage === 'before' ? (['uk', 'en'] as const) : (['en'] as const)) {
+      await setLanguage(language);
+      for (const vp of [{ name: 'mobile', width: 390, height: 844 }, { name: 'narrow', width: 320, height: 568 }]) {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        const at = (what: string) => `[${stage} ${language} ${vp.name} ${what}]`;
+        await page.goto(`${baseUrl}/review/${batchId}`, { waitUntil: 'networkidle' });
+        if (stage === 'before') {
+          const ready = await page.locator('.review-actions .btn.primary').waitFor({ timeout: 10_000 }).then(() => true, () => false);
+          if (!ready) missing.push(`${at('review')} the review is not open`);
+          if (!(await page.locator('.review-toggles button').count())) missing.push(`${at('review')} no review toggles`);
+        } else {
+          const done = await page.locator('.review-done').waitFor({ timeout: 10_000 }).then(() => true, () => false);
+          if (!done) missing.push(`${at('review')} applied review state is not mounted`);
+        }
+        await measure(at('review'));
+        await page.goto(`${baseUrl}/home`, { waitUntil: 'networkidle' });
+        const bar = await page.locator('.process-bar').isVisible();
+        if (stage === 'before') {
+          if (!bar) missing.push(`${at('home')} no process bar while the review waits`);
+          else if (!(await page.locator('.process-bar a').count())) missing.push(`${at('home')} no link in the process bar`);
+        } else if (bar && !(await page.locator('.process-bar a').count())) {
+          missing.push(`${at('home')} process bar visible after apply without a link`);
+        }
+        if (bar) await measure(at('home process bar'));
+      }
+    }
+  } finally {
+    await setLanguage('uk').catch(() => undefined);
+    if (initial) await page.setViewportSize(initial).catch(() => undefined);
+  }
+  const when = stage === 'before' ? 'before «Застосувати» (uk and en)' : 'after «Застосувати» (en)';
+  return [
+    result(`review-ui-present-${stage}`, `The review controls and the process bar are mounted ${when}`, missing),
+    result(`review-ui-overflow-${stage}`, `No horizontal overflow on the review and the process bar at 390/320 ${when}`, overflow),
+    result(`review-ui-targets-${stage}`, `Review and process bar touch targets ≥44×44px and not overlapping at 390/320 ${when}`, small),
+  ];
+}
+
+/**
+ * Two phone layouts at 320 and 390px: a purchase with a long unbroken name on «Покупки» never widens the page, and the
+ * capsule set's sticky save bar stays one compact line (≤ 64px). The purchase is made for the check and removed after.
+ */
+export async function verifyCompactPhoneUi(page: Page, baseUrl: string, capsuleId: string): Promise<AssertionResult[]> {
+  const result = (id: string, label: string, details: string[]): AssertionResult => ({ id, label, passed: details.length === 0, details });
+  const overflow: string[] = [];
+  const tall: string[] = [];
+  const initial = page.viewportSize();
+  const title = `Overshirt${'X'.repeat(70)}`;
+  const needId = await page.evaluate(async (t) => {
+    const res = await fetch('/api/needs', { method: 'POST', headers: { 'x-capsula': '1', 'content-type': 'application/json' }, body: JSON.stringify({ title: t, category: 'shirts' }) });
+    return res.ok ? ((await res.json()) as { id: string }).id : '';
+  }, title);
+  try {
+    if (!needId) overflow.push('could not create the long-named purchase');
+    for (const vp of [{ name: 'narrow', width: 320, height: 568 }, { name: 'mobile', width: 390, height: 844 }]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.goto(`${baseUrl}/shopping`, { waitUntil: 'networkidle' });
+      await settle(page);
+      const shop = await page.evaluate((t) => ({ overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth, shown: document.body.innerText.includes(t.slice(0, 20)) }), title);
+      if (needId && !shop.shown) overflow.push(`[${vp.name} /shopping] the long-named purchase is not shown`);
+      if (shop.overflow > 1) overflow.push(`[${vp.name} /shopping] horizontal overflow +${shop.overflow}px`);
+      await page.goto(`${baseUrl}/capsules/${capsuleId}`, { waitUntil: 'networkidle' });
+      const edit = page.locator('.capsule-set .section-head .btn');
+      if (!(await edit.count())) {
+        tall.push(`[${vp.name}] no «Редагувати склад» button`);
+        continue;
+      }
+      await edit.click();
+      await page.locator('.set-savebar').waitFor({ timeout: 5000 }).catch(() => undefined);
+      await settle(page);
+      const h = await page.evaluate(() => (document.querySelector('.set-savebar') as HTMLElement | null)?.offsetHeight ?? -1);
+      if (h < 0) tall.push(`[${vp.name}] no save bar`);
+      else if (h > 64) tall.push(`[${vp.name}] the save bar is ${h}px tall`);
+      await page.locator('.set-savebar .btn.ghost').click().catch(() => undefined);
+    }
+  } finally {
+    if (needId) await page.evaluate((id) => fetch(`/api/needs/${id}`, { method: 'DELETE', headers: { 'x-capsula': '1' } }), needId).catch(() => undefined);
+    if (initial) await page.setViewportSize(initial).catch(() => undefined);
+  }
+  return [
+    result('phone-long-title', 'A purchase with a long unbroken name leaves «Покупки» without horizontal overflow at 320/390px', overflow),
+    result('phone-savebar', 'The capsule set\'s sticky save bar stays compact (≤ 64px) at 320/390px', tall),
+  ];
+}
+
+export async function verifyEditingUi(page: Page, baseUrl: string, target: { capsuleId: string; batchId?: string }): Promise<AssertionResult[]> {
+  const result = (id: string, label: string, details: string[]): AssertionResult => ({ id, label, passed: details.length === 0, details });
+  const overflow: string[] = [];
+  const small: string[] = [];
+  const modal: string[] = [];
+  const missing: string[] = [];
+  const initial = page.viewportSize();
+  const probe = touchTargetProblems.toString();
+  const measure = async (at: string, phone: boolean) => {
+    await settle(page);
+    const snap = await page.evaluate(({ measureTargets, source }) => {
+      const doc = document.documentElement;
+      const touch = new Function(`return (${source})`)() as () => string[];
+      return { overflow: doc.scrollWidth - doc.clientWidth, small: measureTargets ? touch() : [] };
+    }, { measureTargets: phone, source: probe });
+    if (snap.overflow > 1) overflow.push(`${at} horizontal overflow +${snap.overflow}px`);
+    for (const s of snap.small) small.push(`${at} ${s}`);
+  };
+  const setLanguage = (language: 'uk' | 'en') => page.evaluate(async (lang) => {
+    await fetch('/api/profile', { method: 'PATCH', headers: { 'x-capsula': '1', 'content-type': 'application/json' }, body: JSON.stringify({ language: lang }) });
+  }, language);
+  const modalOpen = async (at: string) => {
+    const state = await page.evaluate(() => ({
+      dialog: Boolean(document.body.querySelector(':scope > .scrim [role="dialog"]')),
+      inert: Boolean(document.querySelector('.shell')?.hasAttribute('inert')),
+      focusInside: Boolean(document.activeElement?.closest('.scrim')),
+    }));
+    if (!state.dialog) modal.push(`${at} the dialog is not rendered on the page body`);
+    if (!state.inert) modal.push(`${at} the page behind the dialog is not inert`);
+    if (!state.focusInside) modal.push(`${at} the focus is not inside the dialog`);
+  };
+  const modalClosed = async (at: string, opener: string) => {
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => !document.querySelector('.scrim'), undefined, { timeout: 5000 }).catch(() => modal.push(`${at} Escape did not close the dialog`));
+    const state = await page.evaluate((sel) => ({ inert: Boolean(document.querySelector('.shell')?.hasAttribute('inert')), back: Boolean(document.activeElement?.matches(sel)) }), opener);
+    if (state.inert) modal.push(`${at} the page stays inert after the dialog closed`);
+    if (!state.back) modal.push(`${at} the focus did not come back to ${opener}`);
+  };
+  try {
+    for (const language of ['uk', 'en'] as const) {
+      await setLanguage(language);
+      for (const vp of [{ name: 'desktop', width: 1440, height: 900 }, { name: 'mobile', width: 390, height: 844 }, { name: 'narrow', width: 320, height: 568 }]) {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        const phone = vp.width <= 600;
+        const at = (what: string) => `[${language} ${vp.name} ${what}]`;
+        await page.goto(`${baseUrl}/capsules/${target.capsuleId}`, { waitUntil: 'networkidle' });
+        await measure(at('capsule view'), phone);
+        const edit = page.locator('.capsule-set .section-head .btn');
+        if (!(await edit.count())) {
+          missing.push(`${at('capsule view')} no «Редагувати склад» button`);
+          continue;
+        }
+        await edit.click();
+        await page.locator('.set-savebar').waitFor({ timeout: 5000 }).catch(() => missing.push(`${at('capsule edit')} no save bar`));
+        await measure(at('capsule edit'), phone);
+        const add = page.locator('.set-tile.add').first();
+        if (await add.count()) {
+          await add.focus();
+          await add.click();
+          await page.locator('.scrim [role="dialog"]').waitFor({ timeout: 5000 }).catch(() => undefined);
+          await modalOpen(at('add picker'));
+          await measure(at('add picker'), phone);
+          await modalClosed(at('add picker'), '.set-tile.add');
+        } else missing.push(`${at('capsule edit')} no «+ Додати» tile`);
+        const replace = page.locator('.set-tile-actions .icon-btn:not([disabled])').first();
+        if (await replace.count()) {
+          await replace.focus();
+          await replace.click();
+          await page.locator('.scrim [role="dialog"]').waitFor({ timeout: 5000 }).catch(() => undefined);
+          await modalOpen(at('replace picker'));
+          await measure(at('replace picker'), phone);
+          await modalClosed(at('replace picker'), '.set-tile-actions .icon-btn');
+        }
+        await page.locator('.set-savebar .btn.ghost').click();
+        if (target.batchId) {
+          await page.goto(`${baseUrl}/review/${target.batchId}`, { waitUntil: 'networkidle' });
+          await measure(at('review'), phone);
+        }
+      }
+    }
+  } finally {
+    await setLanguage('uk').catch(() => undefined);
+    if (initial) await page.setViewportSize(initial).catch(() => undefined);
+  }
+  return [
+    result('v4-ui-present', 'The capsule set editor, its add tile and save bar are mounted', missing),
+    result('v4-ui-overflow', 'No horizontal overflow on the capsule view and edit, the pickers and the review (1440/390/320, uk and en)', overflow),
+    result('v4-ui-targets', 'Touch targets ≥44px and not overlapping on phones in those states (the inert page behind a dialog excluded)', small),
+    result('v4-ui-modal', 'Dialogs render on the page body, make the page inert, hold the focus and give it back on Escape', modal),
   ];
 }

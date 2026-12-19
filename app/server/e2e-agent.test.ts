@@ -549,6 +549,7 @@ test('e2e-agent --mode mock --seed 42: Phase 1, the 402 paywall and Phase 2 pass
     'Paywall gate': true,
     'Phase 2 — pro, Batch 2 and recalculation': true,
     'Phase 3 — «Нові» suggestion renders': true,
+    'Phase 4 — photo review': true,
   });
   const dir = path.dirname(persona.report);
   assert.ok(dir.startsWith(reports) && /seed42$/.test(dir), dir);

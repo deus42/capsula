@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { ArrowUp, Check, Footprints, ImagePlus, Layers, Loader2, PersonStanding, RefreshCw, Shirt, ThumbsDown, ThumbsUp, Upload, Watch, X } from 'lucide-react';
 import type { Category, Job, Look, Photo, PhotoKind, Slots, Suggestion } from '../api.ts';
 import { quotaNote, thumb, uploadFile } from '../api.ts';
@@ -40,19 +41,75 @@ export function Img({ path, w = 720, alt = '', className }: { path?: string; w?:
   return <img src={thumb(path, w)} alt={alt} loading="lazy" className={className} onError={() => setFailed(true)} />;
 }
 
-export function Overlay({ onClose, children }: { onClose: () => void; children: ReactNode }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
-  return (
-    <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      {children}
-    </div>
-  );
+/** Open overlays, oldest first: only the topmost answers Escape and holds the focus. */
+const overlayStack: symbol[] = [];
+const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function setShellInert(on: boolean) {
+  const shell = document.querySelector<HTMLElement>('.shell');
+  if (!shell) return;
+  if (on) {
+    shell.setAttribute('inert', '');
+    shell.setAttribute('aria-hidden', 'true');
+  } else {
+    shell.removeAttribute('inert');
+    shell.removeAttribute('aria-hidden');
+  }
 }
 
+/**
+ * A dialog layer rendered on the page body: the page behind is inert, Tab stays inside, Escape closes the topmost
+ * layer only, and the focus returns to where it was when the layer closes.
+ */
+export function Overlay({ onClose, children }: { onClose: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const close = useRef(onClose);
+  close.current = onClose;
+  useEffect(() => {
+    const id = Symbol('overlay');
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    overlayStack.push(id);
+    setShellInert(true);
+    const first = ref.current?.querySelector<HTMLElement>('[autofocus], input, textarea') ?? ref.current?.querySelector<HTMLElement>(FOCUSABLE);
+    (first ?? ref.current)?.focus({ preventScroll: true });
+    const onKey = (e: KeyboardEvent) => {
+      if (overlayStack.at(-1) !== id) return;
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close.current();
+        return;
+      }
+      if (e.key !== 'Tab' || !ref.current) return;
+      const items = [...ref.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (!items.length) {
+        e.preventDefault();
+        return;
+      }
+      const at = items.indexOf(document.activeElement as HTMLElement);
+      if (e.shiftKey && at <= 0) {
+        e.preventDefault();
+        items.at(-1)!.focus();
+      } else if (!e.shiftKey && (at === -1 || at === items.length - 1)) {
+        e.preventDefault();
+        items[0].focus();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      const i = overlayStack.indexOf(id);
+      if (i >= 0) overlayStack.splice(i, 1);
+      if (!overlayStack.length) setShellInert(false);
+      if (opener?.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
+  return createPortal(
+    <div className="scrim" ref={ref} tabIndex={-1} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      {children}
+    </div>,
+    document.body,
+  );
+}
 export function Modal({ title, onClose, children, footer, wide }: { title: ReactNode; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
   return (
     <Overlay onClose={onClose}>
@@ -217,16 +274,16 @@ export function CategoryIcon({ category, size = 18 }: { category?: Category; siz
   return <Shirt size={size} />;
 }
 
-export function Piece({ r, w = 520 }: { r: ResolvedRef; w?: number }) {
+export function Piece({ r, w = 520, marked = false }: { r: ResolvedRef; w?: number; marked?: boolean }) {
   if (r.art) {
     return (
-      <div className="piece" title={`${r.title} — ${t(REF_KIND_LABEL[r.kind])}`}>
+      <div className={`piece${marked ? ' marked' : ''}`} title={`${r.title} — ${t(REF_KIND_LABEL[r.kind])}`}>
         <img src={thumb(r.art, w)} alt={r.title} loading="lazy" />
       </div>
     );
   }
   return (
-    <div className="piece ph" title={`${r.title} — ${t(REF_KIND_LABEL[r.kind])}`}>
+    <div className={`piece ph${marked ? ' marked' : ''}`} title={`${r.title} — ${t(REF_KIND_LABEL[r.kind])}`}>
       <span className="ico"><CategoryIcon category={r.category} size={18} /></span>
     </div>
   );
@@ -418,17 +475,27 @@ export function Missing({ look }: { look: Look }) {
   </>;
 }
 
-export function LookCollage({ slots, max = 5 }: { slots: Slots; max?: number }) {
+/** A look's pieces as a collage; `marked` (`kind-id` keys) outlines the pieces to notice, such as the new ones. */
+export function LookCollage({ slots, max = 5, marked }: { slots: Slots; max?: number; marked?: Set<string> }) {
   const db = useDb();
-  const pieces = piecesOf(db, slots).slice(0, max);
+  const on = (r: ResolvedRef) => Boolean(marked?.has(`${r.ref.kind}-${r.ref.id}`));
+  // Marked pieces are never the ones cut: the last unmarked ones give way to them, in their own order.
+  const all = piecesOf(db, slots);
+  let pieces = all.filter((r, i) => i < max || on(r));
+  while (pieces.length > max) {
+    const drop = pieces.findLastIndex((r) => !on(r));
+    if (drop < 0) break;
+    pieces = pieces.filter((_, i) => i !== drop);
+  }
+  pieces = pieces.slice(0, max);
   if (pieces.length === 0) return <div className="collage n1"><div className="piece ph"><Shirt size={20} /><span>{t('Образ порожній')}</span></div></div>;
-  if (pieces.length <= 2) return <div className={`collage n${pieces.length}`}>{pieces.map((r) => <Piece key={r.ref.id} r={r} />)}</div>;
+  if (pieces.length <= 2) return <div className={`collage n${pieces.length}`}>{pieces.map((r) => <Piece key={r.ref.id} r={r} marked={on(r)} />)}</div>;
   const [first, ...rest] = pieces;
   return (
     <div className="collage">
-      <Piece r={first} w={720} />
+      <Piece r={first} w={720} marked={on(first)} />
       <div className="side" style={{ gridTemplateRows: `repeat(${rest.length}, minmax(0, 1fr))` }}>
-        {rest.map((r) => <Piece key={`${r.ref.kind}-${r.ref.id}`} r={r} w={360} />)}
+        {rest.map((r) => <Piece key={`${r.ref.kind}-${r.ref.id}`} r={r} w={360} marked={on(r)} />)}
       </div>
     </div>
   );
@@ -551,7 +618,7 @@ export function RenderPlaceholder({ lookIds }: { lookIds: string[] }) {
  * restorable in «Капсули → Приховані»); like ranks first. Pressing the active
  * button again clears it.
  */
-export function RateButtons({ kind, target, size = 'md' }: { kind: 'look' | 'capsule'; target: { id: string; favorite: boolean; disliked?: boolean }; size?: 'sm' | 'md' }) {
+export function RateButtons({ kind, target, size = 'md', disabled = false }: { kind: 'look' | 'capsule'; target: { id: string; favorite: boolean; disliked?: boolean }; size?: 'sm' | 'md'; disabled?: boolean }) {
   const { act } = useApp();
   const rating = ratingOf(target);
   const set = (next: 'like' | 'dislike') => {
@@ -562,10 +629,10 @@ export function RateButtons({ kind, target, size = 'md' }: { kind: 'look' | 'cap
   const ic = size === 'sm' ? 14 : 16;
   return (
     <div className={`rate ${size}`} role="group" aria-label={t('Оцінка')}>
-      <button className={`rate-btn${rating === 'like' ? ' on' : ''}`} aria-pressed={rating === 'like'} aria-label={t('Подобається')} onClick={(e) => { e.preventDefault(); e.stopPropagation(); set('like'); }}>
+      <button className={`rate-btn${rating === 'like' ? ' on' : ''}`} disabled={disabled} aria-pressed={rating === 'like'} aria-label={t('Подобається')} onClick={(e) => { e.preventDefault(); e.stopPropagation(); set('like'); }}>
         <ThumbsUp size={ic} fill={rating === 'like' ? 'currentColor' : 'none'} />
       </button>
-      <button className={`rate-btn${rating === 'dislike' ? ' on' : ''}`} aria-pressed={rating === 'dislike'} aria-label={t('Не подобається — сховати')} onClick={(e) => { e.preventDefault(); e.stopPropagation(); set('dislike'); }}>
+      <button className={`rate-btn${rating === 'dislike' ? ' on' : ''}`} disabled={disabled} aria-pressed={rating === 'dislike'} aria-label={t('Не подобається — сховати')} onClick={(e) => { e.preventDefault(); e.stopPropagation(); set('dislike'); }}>
         <ThumbsDown size={ic} fill={rating === 'dislike' ? 'currentColor' : 'none'} />
       </button>
     </div>
