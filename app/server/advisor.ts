@@ -12,7 +12,7 @@ import { SCORE_SCALE, SLOT_CATEGORIES, currentPeriod, eyewearBlocked, hasPieces,
 import { hiddenLookIds, isCapsuleHidden } from '../src/rating.ts';
 import { assertFitsCapsule, placeLook, placePurchaseInSet, requireParentCapsule, setCapsulePieces, stripFromSets } from './capsule-membership.ts';
 import { alreadySeen, refusedPieces, sameComposition } from '../src/look-memory.ts';
-import { capsuleSet, fashionCapsules, freePlaces, inSavedSet, matchingNeed, pieceGroup, pieceKey, piecesOutsideSet, sameTitle } from '../src/capsule-pieces.ts';
+import { CAPSULE_LIMITS, buysFitSet, buysFitSlots, capsuleSet, fashionCapsules, inSavedSet, lookFitsSet, matchingNeed, pieceGroup, pieceKey, piecesOutsideSet, sameTitle } from '../src/capsule-pieces.ts';
 import { addVariant, closeLook, exactComposition } from './variants.ts';
 import { fitPromptBlock } from './fit.ts';
 import { allCompositions, targetOf, uniqueTargets, type TargetIn } from '../src/look-variation.ts';
@@ -363,25 +363,29 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
     const capsule = db.capsules.find((c) => c.id === g.capsuleId);
     const category = (CATEGORIES as readonly string[]).includes(g.category) ? (g.category as Need['category']) : null;
     const title = text(g.title, 80);
-    if (!capsule || isCapsuleHidden(db, capsule) || !category || !title) continue;
-    const free = freePlaces(db, capsule);
-    if (free) {
-      // Do not fill the last place with a purchase while offering it to a wardrobe piece.
-      const group = pieceGroup(category);
-      const reserved = db.suggestions.some((s) => {
-        if (s.status !== 'open' || s.capsuleId !== capsule.id || !s.proposedItemId) return false;
-        const item = owned.get(s.proposedItemId);
-        return item && pieceGroup(item.category) === group && !inSavedSet(db, capsule, { kind: 'item', id: item.id });
-      });
-      if (free[group] <= (reserved ? 1 : 0)) continue;
-    }
+    if (!capsule || isCapsuleHidden(db, capsule) || !category || !title || isBlockedEyewear(db, title)) continue;
+    // A gap purchase only while the set — saved or read from its looks — is under its soft guide (and the ceiling).
+    const group = pieceGroup(category);
+    const set = capsuleSet(db, capsule);
+    // For a derived set, also count open `forCapsule` purchases not yet worn in any look (across replies and within this one).
+    const inSetNeeds = new Set(set.pieces.filter((p) => p.ref.kind === 'need').map((p) => p.ref.id));
+    const floatingNeeds = capsule.pieces ? 0 : db.needs.filter((n) => n.status === 'open' && n.forCapsule === capsule.id && pieceGroup(n.category) === group && !inSetNeeds.has(n.id)).length;
+    const count = set.counts[group] + floatingNeeds;
+    const room = Math.min(CAPSULE_LIMITS[group] - count, set.guide[group] - count);
+    // Do not fill the last place with a purchase while offering it to a wardrobe piece.
+    const reserved = db.suggestions.some((s) => {
+      if (s.status !== 'open' || s.capsuleId !== capsule.id || !s.proposedItemId) return false;
+      const item = owned.get(s.proposedItemId);
+      return item && pieceGroup(item.category) === group && (capsule.pieces ? !inSavedSet(db, capsule, { kind: 'item', id: item.id }) : !set.pieces.some((p) => p.ref.kind === 'item' && p.ref.id === item.id));
+    });
+    if (room <= (reserved ? 1 : 0)) continue;
     if (db.needs.filter((n) => n.status === 'open' && n.forCapsule).length >= 3) break;
     if (planned.has(norm(title))) continue;
     planned.add(norm(title));
     const need: Need = { id: newId('N'), rev: 1, title, category, priority: 'optional', description: '', why: text(g.why, 240), fitCheck: '', status: 'open', origin: 'agent', forCapsule: capsule.id, sourceNote: `Порадник ${at.slice(0, 10)}: бракує в капсулі «${capsule.name}»`, createdAt: at, updatedAt: at };
     db.needs.push(need);
     // A gap of a saved closed set takes its free place, so the purchase belongs to the set instead of floating beside it.
-    if (free) placePurchaseInSet(db, capsule, { kind: 'need', id: need.id });
+    if (capsule.pieces) placePurchaseInSet(db, capsule, { kind: 'need', id: need.id });
     createdNeedIds.push(need.id);
     gaps += 1;
   }
@@ -402,20 +406,34 @@ export function applyAdvice(db: DB, job: Job, reply: AdviseReply, seen?: Map<str
 
 /**
  * Closed capsule sets (owner, 20.11): new outfits and swaps for such a capsule use only its set; a purchase for it
- * («newNeeds») only fills a free place. The set piece making the fewest looks is named so a replacement can target it.
+ * («newNeeds») only while the set is under its soft guide. Each set shows its size against the guide and the ceiling,
+ * and the owned pieces no look wears yet (ballast). The set piece making the fewest looks is named so a replacement
+ * can target it. Capsules without a saved set show their size too, so their gap purchases stop at the guide as well.
  */
 function closedSets(db: DB, capsules: DB['capsules']): string[] {
+  const size = (c: Capsule) => {
+    const set = capsuleSet(db, c);
+    return (Object.keys(CAPSULE_LIMITS) as (keyof typeof CAPSULE_LIMITS)[])
+      .map((g) => `${g} ${set.counts[g]} (guide ${set.guide[g]}, ceiling room ${Math.max(0, CAPSULE_LIMITS[g] - set.counts[g])})`).join(', ');
+  };
   const withSets = capsules.filter((c) => c.pieces);
-  if (!withSets.length) return [];
-  const unplaced = unplacedItems(db);
-  return ['', 'Closed sets — for these capsules newLooks and swapTo use ONLY item ids of the set; newNeeds only when the set has a free place of that kind:',
-    unplaced.length ? `Exception for newLooks only: prioritize these newly acquired pieces, newest first: ${unplaced.join(', ')}. Propose ONE of them per outfit outside the set only if the style and season fit and a place of its kind is free. Use the set for every other piece. Leave that place free in newNeeds. Never replace a set piece.` : '',
-    ...withSets.map((c) => {
-      const set = capsuleSet(db, c);
-      const free = freePlaces(db, c)!;
-      const weakest = set.pieces.filter((p) => p.owned).sort((a, b) => a.looks - b.looks)[0];
-      return `${c.id} set: ${set.pieces.map((p) => `${pieceKey(p.ref)} (${p.role}, ${p.looks} looks${p.base ? ', base' : ''})`).join('; ')}. Free places: garments ${free.garments}, shoes ${free.shoes}, accessories ${free.accessories}.${weakest ? ` Fewest looks: ${weakest.ref.id}.` : ''}`;
-    })];
+  const derived = capsules.filter((c) => !c.pieces && c.kind !== 'selection');
+  const out: string[] = [];
+  if (withSets.length) {
+    const unplaced = unplacedItems(db);
+    out.push('', 'Closed sets — for these capsules newLooks and swapTo use ONLY item ids of the set; newNeeds only while the set is under its soft guide for that kind. Prefer owned and planned pieces of the set over anything new; owned pieces with 0 looks are ballast to use or leave out:',
+      unplaced.length ? `Exception for newLooks only: prioritize these newly acquired pieces, newest first: ${unplaced.join(', ')}. Propose ONE of them per outfit outside the set only if the style and season fit and the set has ceiling room of its kind (an owned piece may take the set past its soft guide). Use the set for every other piece. Leave that place free in newNeeds. Never replace a set piece.` : '',
+      ...withSets.map((c) => {
+        const set = capsuleSet(db, c);
+        const weakest = set.pieces.filter((p) => p.owned).sort((a, b) => a.looks - b.looks)[0];
+        const ballast = set.pieces.filter((p) => p.owned && p.looks === 0).map((p) => p.ref.id);
+        return `${c.id} set: ${set.pieces.map((p) => `${pieceKey(p.ref)} (${p.role}, ${p.looks} looks${p.base ? ', base' : ''})`).join('; ')}. Size: ${size(c)}.${ballast.length ? ` Owned with 0 looks: ${ballast.join(', ')}.` : ''}${weakest ? ` Fewest looks: ${weakest.ref.id}.` : ''}`;
+      }));
+  }
+  if (derived.length) {
+    out.push('Capsules without a saved set — newNeeds only while that kind is under its soft guide:', ...derived.map((c) => `${c.id} size: ${size(c)}.`));
+  }
+  return out;
 }
 
 /**
@@ -546,6 +564,12 @@ export function acceptSuggestion(db: DB, s: Suggestion): { href: string; lookIds
     target = `/capsules/${id}`;
   } else {
     const capsule = requireParentCapsule(db, s.capsuleId ?? undefined);
+    // The same room rule that showed the card: saved sets check buys (keeping specific «Поза набором» errors on owned slots);
+    // derived sets check the full projected union of owned slots + buys against ceiling and guide.
+    const explicit = s.source === 'search' && s.explicit === true;
+    const room = s.proposedItemId ? previewItem(db, capsule, s.proposedItemId) ?? capsule : capsule;
+    const fits = (l: Suggestion['looks'][number]) => (room.pieces ? buysFitSlots(l.slots, l.buy) && buysFitSet(db, room, l.buy, explicit) : lookFitsSet(db, room, l.slots, l.buy, explicit));
+    if (s.looks.some((l) => !fits(l))) throw new HttpError(409, 'Пропозиція вже неактуальна');
     if (s.proposedItemId) {
       if (!openSuggestions(db, s.proposedItemId).includes(s)) throw new HttpError(409, 'Пропозиція вже неактуальна');
       if (capsule.pieces && !inSavedSet(db, capsule, { kind: 'item', id: s.proposedItemId })) {

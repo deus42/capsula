@@ -327,14 +327,14 @@ export interface Capsule {
   ratedAt?: string;
   lookIds: string[];
   /**
-   * The capsule's closed set (owner, 20.11): up to 10 garments, 3 pairs of shoes and 3 accessories,
-   * owned items or purchases to buy. Once saved, the capsule's looks use only these pieces;
-   * until then the set is read from its visible looks.
+   * The capsule's closed set (owner, 20.11): owned items or purchases to buy, under a seasonal soft guide and a hard
+   * ceiling of 24 garments, 8 pairs of shoes and 8 accessories. Once saved, the capsule's looks use only these
+   * pieces; until then the set is read from its visible looks.
    */
   pieces?: SlotRef[];
   /** One or two pieces of the set the capsule's looks are built on, like Karan's bodysuit. */
   base?: SlotRef[];
-  /** Multisport equipment can use a fourth accessory place. */
+  /** Legacy multisport flag (a fourth accessory place): still accepted from old wardrobes, it changes no limit. */
   accessoryLimit?: 4;
   /** A retired capsule's old URL leads to the capsules that received its looks. */
   redirectCapsuleIds?: string[];
@@ -579,6 +579,8 @@ export interface Suggestion {
   source?: 'search';
   /** The only owned piece this proposal may add to a saved set on acceptance. */
   proposedItemId?: string;
+  /** A search the owner asked for in words: its new purchases may take a set past the soft guide, up to the ceiling. */
+  explicit?: true;
   jobId: string;
   /** The try-on of `looks[0]` (one cover per card). */
   render?: SuggestionRender;
@@ -616,7 +618,7 @@ export interface CapsuleDraft {
   selected: boolean;
 }
 
-/** Proposed closed set (≤10 garments, ≤3 shoes, ≤3 accessories) per capsule awaiting human review. */
+/** Proposed closed set (starter size: ≤12 garments, ≤4 shoes, ≤4 accessories) per capsule awaiting human review. */
 export interface CapsuleMatchDraft {
   capsuleId: string;
   ownedItemIds: string[];
@@ -894,6 +896,7 @@ export function validateDb(db: unknown): string | null {
     if (j.snapshot.identity && !validIdentity(j.snapshot.identity)) return `Завдання ${j.id}: некоректний оригінал зовнішності`;
   }
   for (const s of d.suggestions ?? []) {
+    if (s?.explicit !== undefined && s.explicit !== true) return `Пропозиція ${s.id}: некоректна ознака явного запиту`;
     if (!s?.render) continue;
     // A proposal's picture is the finished try-on made for exactly this proposal.
     const job = d.jobs.find((j) => j.id === s.render!.jobId);

@@ -347,16 +347,16 @@ test('Step 3: garment batch intake flags a duplicate and absorb preserves the co
   assert.equal(validateDb(after), null);
 });
 
-test('Step 4: match and approve four accessories for multisport and three for standard capsules', async (t) => {
+test('Step 4: match and approve trims every capsule to the starter size; the legacy multisport flag changes nothing', async (t) => {
   const { dir, store, call } = setup();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const multisport: Capsule = await call('POST', '/api/capsules', { name: 'Multisport', accessoryLimit: 4 });
   const standard: Capsule = await call('POST', '/api/capsules', { name: 'Studio Minimal' });
   const accessories: Item[] = [];
-  for (const title of ['Helmet', 'Gloves', 'Cap', 'Watch', 'Belt']) {
+  for (const title of ['Helmet', 'Gloves', 'Cap', 'Watch', 'Belt', 'Scarf']) {
     accessories.push(await call('POST', '/api/items', { title, category: 'accessories' }));
   }
-  const missing = ['Backpack', 'Scarf', 'Socks'].map((title) => ({ title, category: 'accessories', priority: 'core', why: '' }));
+  const missing = ['Backpack', 'Tote', 'Socks'].map((title) => ({ title, category: 'accessories', priority: 'core', why: '' }));
   const caps = [multisport, standard];
   let ownedItemIds: string[] = [];
   let prompt = '';
@@ -368,28 +368,28 @@ test('Step 4: match and approve four accessories for multisport and three for st
     },
   } as never;
   const runner = createRunner(store, dir, '/usr/bin/false', { engine, canStart: (j) => j.kind === 'capsule_match' });
-  for (const ownedCount of [5, 2]) {
+  const limit = 4;
+  for (const ownedCount of [6, 2]) {
     ownedItemIds = accessories.slice(0, ownedCount).map((item) => item.id);
     await call('POST', '/api/onboarding/match-capsules', { capsuleIds: caps.map((c) => c.id) });
     await runner.drain();
-    const lines = prompt.split('\n');
-    assert.ok(lines.some((line) => line.startsWith(`${multisport.id} | Multisport |`) && line.endsWith(' | limits: 10/3/4')));
-    assert.ok(lines.some((line) => line.startsWith(`${standard.id} | Studio Minimal |`) && line.endsWith(' | limits: 10/3/3')));
+    assert.match(prompt, /A starter capsule holds up to 12 garments .*, 4 pairs of shoes, and 4 accessories/);
+    assert.doesNotMatch(prompt, /limits: |Multisport capsules may/);
 
     const drafts = store.read().onboarding?.matchDrafts;
     assert.ok(drafts);
     assert.equal(drafts.length, 2);
-    for (const [cap, limit] of [[multisport, 4], [standard, 3]] as const) {
+    for (const cap of caps) {
       const draft: CapsuleMatchDraft | undefined = drafts.find((d) => d.capsuleId === cap.id);
       assert.ok(draft);
       assert.deepEqual(draft.ownedItemIds, ownedItemIds.slice(0, limit));
       assert.deepEqual(draft.missing.map((m) => m.title), missing.slice(0, Math.max(0, limit - ownedCount)).map((m) => m.title));
     }
-    await call('POST', '/api/onboarding/approve-sets', { sets: drafts });
+    // An approval asking for more than the starter size is trimmed, never saved past it.
+    await call('POST', '/api/onboarding/approve-sets', { sets: drafts.map((d) => ({ ...d, ownedItemIds: accessories.map((a) => a.id) })) });
     const db = store.read();
     assert.equal(validateDb(db), null);
-    assert.equal(db.capsules.find((c) => c.id === multisport.id)?.pieces?.length, 4);
-    assert.equal(db.capsules.find((c) => c.id === standard.id)?.pieces?.length, 3);
+    for (const cap of caps) assert.equal(db.capsules.find((c) => c.id === cap.id)?.pieces?.length, limit);
   }
 });
 

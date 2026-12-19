@@ -3,26 +3,37 @@ import { hiddenLookIds, isCapsuleArchived, isCapsuleHidden } from './rating.ts';
 
 /**
  * A capsule is a fashion style plus a closed set of pieces (owner, 20.11; spec
- * 2026-11-20-capsule-system-design.md): ten garments (top, layer, bottom), and
- * apart from them up to three pairs of shoes and three accessories. The set may
- * hold owned items and purchases still to buy. Until a capsule's set is saved,
- * it is read from the pieces its visible looks use. Shared by the server and the site.
+ * 2026-11-20-capsule-system-design.md): garments (top, layer, bottom), shoes and accessories,
+ * owned items and purchases still to buy. Until a capsule's set is saved, it is read from the
+ * pieces its visible looks use. Shared by the server and the site.
+ *
+ * Sizes are soft: a seasonal guide says what a compact capsule holds, and new purchases stop there unless the owner
+ * asks for more; the hard ceiling only keeps a set technically sane. Onboarding starts capsules at the starter size.
  */
-export const CAPSULE_LIMITS = { garments: 10, shoes: 3, accessories: 3 } as const;
+export const CAPSULE_LIMITS = { garments: 24, shoes: 8, accessories: 8 } as const;
+export const STARTER_CAPSULE_LIMITS = { garments: 12, shoes: 4, accessories: 4 } as const;
 export const MAX_BASE_PIECES = 2;
 
 export type PieceGroup = keyof typeof CAPSULE_LIMITS;
 export type PieceRole = 'top' | 'layer' | 'bottom' | 'shoes' | 'accessories';
 type Limits = Record<PieceGroup, number>;
-type LimitOptions = Pick<Capsule, 'accessoryLimit'>;
+/** Legacy `accessoryLimit: 4` is still read from old wardrobes, but no longer changes any limit. */
+type LimitOptions = Partial<Pick<Capsule, 'accessoryLimit'>>;
 
-export const capsuleLimits = (capsule: LimitOptions): Limits => ({ ...CAPSULE_LIMITS, accessories: capsule.accessoryLimit ?? CAPSULE_LIMITS.accessories });
+/** The hard technical ceiling of every set. */
+export const capsuleLimits = (_capsule?: LimitOptions): Limits => ({ ...CAPSULE_LIMITS });
+
+/** The seasonal soft guide: a capsule for three or more weather periods (or all year) holds a little more. */
+export function capsuleGuide(capsule: Pick<Capsule, 'periods' | 'season'>): Record<PieceGroup, number> {
+  const periods = capsule.periods?.length ?? 0;
+  return periods >= 3 || (!periods && capsule.season === 'all') ? { garments: 16, shoes: 5, accessories: 5 } : { garments: 12, shoes: 4, accessories: 4 };
+}
 
 type PieceDb = Pick<DB, 'items' | 'needs' | 'products'>;
 
 const SLOT_ORDER: SlotKey[] = ['layer', 'top', 'bottom', 'shoes', 'accessories'];
 const GARMENT_ROLES = ['top', 'layer', 'bottom'] as const;
-const DEFAULT_ROLE: Record<Category, PieceRole> = {
+export const DEFAULT_ROLE: Record<Category, PieceRole> = {
   outerwear: 'layer', knitwear: 'top', shirts: 'top', tees: 'top', dresses: 'top', trousers: 'bottom', shorts: 'bottom', skirts: 'bottom', shoes: 'shoes', accessories: 'accessories',
 };
 
@@ -101,8 +112,12 @@ export interface CapsuleSet {
   counts: Record<PieceGroup, number>;
   roles: Record<PieceRole, number>;
   combinations: number;
-  /** Groups above their limit (a set read from the looks may be). */
+  /** Groups above the hard ceiling (a set read from the looks may be). */
   over: PieceGroup[];
+  /** The seasonal soft guide. */
+  guide: Record<PieceGroup, number>;
+  /** Groups above their soft guide: a big capsule, never an error. */
+  aboveGuide: PieceGroup[];
 }
 
 export function capsuleSet(db: DB, c: Capsule): CapsuleSet {
@@ -137,21 +152,36 @@ export function capsuleSet(db: DB, c: Capsule): CapsuleSet {
     counts[p.group] += 1;
     roles[p.role] += 1;
   }
-  const limits = capsuleLimits(c);
-  const over = (Object.keys(limits) as PieceGroup[]).filter((g) => counts[g] > limits[g]);
+  const groups = Object.keys(CAPSULE_LIMITS) as PieceGroup[];
+  const over = groups.filter((g) => counts[g] > CAPSULE_LIMITS[g]);
+  const guide = capsuleGuide(c);
+  const aboveGuide = groups.filter((g) => counts[g] > guide[g]);
   // A dress worn as the top is a whole outfit on its own: it counts as a dress, not as a top to pair with bottoms.
   const dresses = pieces.filter((p) => p.category === 'dresses' && p.role === 'top').length;
-  return { saved: Boolean(c.pieces), pieces, counts, roles, combinations: capsuleCombinations({ ...roles, top: roles.top - dresses, dresses }), over };
+  return { saved: Boolean(c.pieces), pieces, counts, roles, combinations: capsuleCombinations({ ...roles, top: roles.top - dresses, dresses }), over, guide, aboveGuide };
+}
+
+/**
+ * Room for NEW pieces to buy per group, for a saved set or one read from the looks: up to the soft guide, or — when
+ * the owner asked for it in words — up to the hard ceiling. Planned purchases of the set and replacements need none.
+ */
+export function newPieceRoom(db: DB, c: Capsule, explicit = false): Record<PieceGroup, number> {
+  const set = capsuleSet(db, c);
+  const room = { garments: 0, shoes: 0, accessories: 0 };
+  for (const g of Object.keys(room) as PieceGroup[]) {
+    room[g] = Math.max(0, Math.min(CAPSULE_LIMITS[g], explicit ? CAPSULE_LIMITS[g] : set.guide[g]) - set.counts[g]);
+  }
+  return room;
 }
 
 const GROUP_LIMIT_TEXT: Record<PieceGroup, string> = {
   garments: `до ${CAPSULE_LIMITS.garments} речей одягу`,
   shoes: `до ${CAPSULE_LIMITS.shoes} пар взуття`,
-  accessories: 'аксесуарів',
+  accessories: `до ${CAPSULE_LIMITS.accessories} аксесуарів`,
 };
 
 /** Why a set cannot be saved, or null. Products must already be normalized to their purchase. */
-export function pieceSetError(db: PieceDb, pieces: SlotRef[], base: SlotRef[] = [], capsule: LimitOptions = {}): string | null {
+export function pieceSetError(db: PieceDb, pieces: SlotRef[], base: SlotRef[] = [], _capsule: LimitOptions = {}): string | null {
   const keys = new Set<string>();
   const counts: Record<PieceGroup, number> = { garments: 0, shoes: 0, accessories: 0 };
   for (const r of pieces) {
@@ -162,12 +192,8 @@ export function pieceSetError(db: PieceDb, pieces: SlotRef[], base: SlotRef[] = 
     keys.add(pieceKey(r));
     counts[pieceGroup(category)] += 1;
   }
-  const limits = capsuleLimits(capsule);
-  for (const g of Object.keys(limits) as PieceGroup[]) {
-    if (counts[g] > limits[g]) {
-      const limit = g === 'accessories' ? `до ${limits[g]} ${GROUP_LIMIT_TEXT[g]}` : GROUP_LIMIT_TEXT[g];
-      return `У капсулі ${limit}. Що замінити?`;
-    }
+  for (const g of Object.keys(CAPSULE_LIMITS) as PieceGroup[]) {
+    if (counts[g] > CAPSULE_LIMITS[g]) return `У капсулі ${GROUP_LIMIT_TEXT[g]}. Що замінити?`;
   }
   if (base.length > MAX_BASE_PIECES) return `База капсули — до ${MAX_BASE_PIECES} речей`;
   for (const r of base) if (!keys.has(pieceKey(r))) return 'База капсули має бути з її набору';
@@ -184,10 +210,10 @@ export function piecesOutsideSet(db: DB, c: Capsule, slots: Slots): SlotRef[] {
 /** The fashion capsules shown on the site (selections, hidden and moved capsules are not). */
 export const fashionCapsules = (db: DB) => db.capsules.filter((c) => c.kind !== 'selection' && !isCapsuleArchived(c) && !isCapsuleHidden(db, c));
 
-/** Free places of a saved set per group; null while the set is still read from the looks. */
+/** Free places of a saved set per group under the hard ceiling; null while the set is still read from the looks. */
 export function freePlaces(db: PieceDb, c: Capsule): Record<PieceGroup, number> | null {
   if (!c.pieces) return null;
-  const free = capsuleLimits(c);
+  const free = capsuleLimits();
   for (const r of c.pieces) {
     const category = pieceCategory(db, r);
     if (category) free[pieceGroup(category)] -= 1;
@@ -230,18 +256,21 @@ export function sameTitle(a: string, b: string) {
 
 /**
  * The open purchase a proposed piece to buy would become on accepting (the same rule as accepting): a planned
- * purchase of the capsule's set first, then any open purchase of the same kind and name.
+ * purchase of the capsule's set (saved or derived) first, then any open purchase of the same kind and name.
  */
-export function matchingNeed(db: Pick<DB, 'needs'>, buy: { title: string; category: Category }, capsule?: Pick<Capsule, 'pieces'>) {
+export function matchingNeed(db: Pick<DB, 'needs'>, buy: { title: string; category: Category }, capsule?: Pick<Capsule, 'pieces'> | Capsule) {
   const same = (n: DB['needs'][number]) => n.status === 'open' && n.category === buy.category && sameTitle(n.title, buy.title);
-  return db.needs.find((n) => same(n) && capsule?.pieces?.some((r) => r.kind === 'need' && r.id === n.id)) ?? db.needs.find(same);
+  const refs = capsule && 'lookIds' in capsule && 'looks' in db && 'products' in db
+    ? capsulePieceRefs(db as DB, capsule as Capsule)
+    : capsule?.pieces;
+  return db.needs.find((n) => same(n) && refs?.some((r) => r.kind === 'need' && r.id === n.id)) ?? db.needs.find(same);
 }
 
 /**
  * A proposed look as it would be saved: each piece to buy is the open purchase it would reuse, or stands in by its
  * name as a purchase still to make. Duplicate and closeness checks compare this, never the raw names.
  */
-export function resolveSuggestionSlots(db: Pick<DB, 'needs'>, slots: Slots, buy: { slot: SlotKey; title: string; category: Category }[] = [], capsule?: Pick<Capsule, 'pieces'>): Slots {
+export function resolveSuggestionSlots(db: Pick<DB, 'needs'>, slots: Slots, buy: { slot: SlotKey; title: string; category: Category }[] = [], capsule?: Pick<Capsule, 'pieces'> | Capsule): Slots {
   const out = JSON.parse(JSON.stringify(slots)) as Slots;
   for (const b of buy) {
     const need = matchingNeed(db, b, capsule);
@@ -250,21 +279,89 @@ export function resolveSuggestionSlots(db: Pick<DB, 'needs'>, slots: Slots, buy:
   return out;
 }
 
+/** Whether a planned purchase resolves to the exact open need already inside `refs`. */
+export function isPlannedSetBuy(db: DB, c: Capsule, refs: SlotRef[], b: { title: string; category: Category }): boolean {
+  const matched = matchingNeed(db, b, c);
+  return Boolean(matched && refs.some((r) => r.kind === 'need' && r.id === matched.id));
+}
+
+/** Combined owned + buy slot cardinality check: max 1 per non-accessory slot, max 2 accessories. */
+export function buysFitSlots(slots: Slots, buys: { slot?: SlotKey }[] = []): boolean {
+  const counts: Record<SlotKey, number> = {
+    top: slots.top.length,
+    layer: slots.layer.length,
+    bottom: slots.bottom.length,
+    shoes: slots.shoes.length,
+    accessories: slots.accessories.length,
+  };
+  for (const b of buys) {
+    if (!b.slot) continue;
+    counts[b.slot] += 1;
+    if (counts[b.slot] > (b.slot === 'accessories' ? 2 : 1)) return false;
+  }
+  return true;
+}
+
 /**
- * Whether a proposed look's purchases fit a capsule's closed set: each is a planned purchase of the set, replaces
- * a piece of the set of the same kind, or takes a free place. A capsule without a saved set takes any.
+ * Whether a proposed look's purchases fit a capsule's set (saved, or read from its looks): each replaces an existing
+ * piece of a saved set of the same kind, resolves to a planned purchase already in the set, or is a new piece within
+ * the room left — the soft guide, or the hard ceiling when the owner asked for it (`explicit`).
  */
-export function buysFitSet(db: PieceDb, c: Capsule, buys: { title: string; category: Category; replaces?: string }[] = []): boolean {
-  const free = freePlaces(db, c);
-  if (!free || !c.pieces) return true;
+export function buysFitSet(db: DB, c: Capsule, buys: { slot?: SlotKey; title: string; category: Category; replaces?: string }[] = [], explicit = false): boolean {
+  if (!buys.length) return true;
+  const refs = capsulePieceRefs(db, c);
+  const room = newPieceRoom(db, c, explicit);
   for (const b of buys) {
     const group = pieceGroup(b.category);
-    if (c.pieces.some((r) => r.kind === 'need' && db.needs.some((n) => n.id === r.id && n.category === b.category && sameTitle(n.title, b.title)))) continue;
-    const target = b.replaces ? c.pieces.find((r) => pieceKey(r) === b.replaces) : undefined;
-    const targetCategory = target ? pieceCategory(db, target) : undefined;
-    if (targetCategory && pieceGroup(targetCategory) === group) continue;
-    if (free[group] <= 0) return false;
-    free[group] -= 1;
+    if (b.replaces) {
+      const target = c.pieces ? c.pieces.find((r) => pieceKey(r) === b.replaces) : undefined;
+      const targetCategory = target ? pieceCategory(db, target) : undefined;
+      if (targetCategory && pieceGroup(targetCategory) === group) continue;
+      return false;
+    }
+    if (isPlannedSetBuy(db, c, refs, b)) continue;
+    if (room[group] <= 0) return false;
+    room[group] -= 1;
+  }
+  return true;
+}
+
+/**
+ * Whether a proposed look (owned slots + purchases) fits a capsule's set: checks combined slot cardinality, then for a
+ * saved set every owned slot must be in `c.pieces` and purchases must fit; for a derived (unsaved) set the projected
+ * union of existing derived pieces, newly introduced owned pieces (capped by the hard ceiling), and new purchases
+ * (capped by the guide or ceiling when explicit) must stay within limits.
+ */
+export function lookFitsSet(db: DB, c: Capsule, slots: Slots, buys: { slot?: SlotKey; title: string; category: Category; replaces?: string }[] = [], explicit = false): boolean {
+  if (!buysFitSlots(slots, buys)) return false;
+  if (c.pieces) {
+    return Object.values(slots).flat().every((r) => inSavedSet(db, c, r)) && buysFitSet(db, c, buys, explicit);
+  }
+  const refs = capsulePieceRefs(db, c);
+  const known = new Set(refs.map(pieceKey));
+  const counts: Record<PieceGroup, number> = { garments: 0, shoes: 0, accessories: 0 };
+  for (const r of refs) {
+    const cat = pieceCategory(db, r);
+    if (cat) counts[pieceGroup(cat)] += 1;
+  }
+  // Newly introduced owned pieces count toward the hard ceiling AND reduce remaining guide room for purchases.
+  for (const r of uniquePieces(db, slotPieces(slots))) {
+    const key = pieceKey(r);
+    if (known.has(key)) continue;
+    known.add(key);
+    const cat = pieceCategory(db, r);
+    if (!cat) return false;
+    const g = pieceGroup(cat);
+    if (counts[g] >= CAPSULE_LIMITS[g]) return false;
+    counts[g] += 1;
+  }
+  const cap = explicit ? capsuleLimits(c) : capsuleGuide(c);
+  for (const b of buys) {
+    if (b.replaces) return false;
+    const g = pieceGroup(b.category);
+    if (isPlannedSetBuy(db, c, refs, b)) continue;
+    if (counts[g] >= Math.min(CAPSULE_LIMITS[g], cap[g])) return false;
+    counts[g] += 1;
   }
   return true;
 }

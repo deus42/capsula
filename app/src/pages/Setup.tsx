@@ -7,7 +7,7 @@ import { Badge, CategoryIcon, ConfirmButton, Empty, JobBar, LookArt } from '../c
 import { PaywallBanner } from '../components/Paywall.tsx';
 import { CATEGORY_LABEL, PERIOD_LABEL, capsuleLooks, capsuleRating, currentCover, distinctLooks, isBlockedEyewear, scoreLabel } from '../lib.ts';
 import { canEnterWardrobeEarly, starterActivationPending, starterPendingStage } from '../starter-activation.ts';
-import { MAX_BASE_PIECES, capsuleCombinations, capsuleLimits, pieceGroup, type PieceGroup } from '../capsule-pieces.ts';
+import { MAX_BASE_PIECES, STARTER_CAPSULE_LIMITS, capsuleCombinations, pieceGroup, type PieceGroup } from '../capsule-pieces.ts';
 import { LOOKS, plural, t } from '../i18n.ts';
 
 type Step = 1 | 2 | 3 | 4;
@@ -547,7 +547,8 @@ interface DraftEdit extends BootstrapCapsuleDraft { off: string[] }
 /** One proposed capsule: name, periods, own pieces (tap to leave out, star for an anchor) and its purchases. */
 function BootstrapCard({ d, onChange }: { d: DraftEdit; onChange: (next: DraftEdit) => void }) {
   const db = useDb();
-  const limits = capsuleLimits({});
+  // A proposed capsule starts compact: the starter size, well under the hard ceiling.
+  const limits = STARTER_CAPSULE_LIMITS;
   const kept = d.ownedItemIds.filter((id) => !d.off.includes(id));
   const counts: Record<PieceGroup, number> = { garments: 0, shoes: 0, accessories: 0 };
   const roles = { top: 0, layer: 0, bottom: 0, shoes: 0, dresses: 0 };

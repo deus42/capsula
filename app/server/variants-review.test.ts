@@ -501,7 +501,7 @@ test('P3 #5: the variants runbook pulls, stops, dry-runs, migrates and only then
 function setFixture(extraGarments = 0) {
   const db = fixture();
   const item = (id: string, category: DB['items'][number]['category']) => ({ ...db.items[0], id, title: id, category });
-  for (let i = 1; i <= 6; i++) db.items.push(item(`G${i}`, 'shirts'));
+  for (let i = 1; i <= 20; i++) db.items.push(item(`G${i}`, 'shirts'));
   // Sibling 1 (the look) wears T1; sibling 2 (its variant) plans the purchase N-1.
   db.variants = [variant('V-1', 'L-1', slotsOf({ top: [need('N-1')], bottom: [ref('B1')], shoes: [ref('S2')] }))];
   db.capsules[0].pieces = [ref('T1'), need('N-1'), ref('B1'), ref('S1'), ref('S2'), ...Array.from({ length: extraGarments }, (_, i) => ref(`G${i + 1}`))];
@@ -536,17 +536,17 @@ test('P3 #1: undoing a cover keeps the item a sibling still wears and brings the
 });
 
 test('P3 #1: an undo that would overfill the closed set is refused with 409 and changes nothing', async () => {
-  // A full set: 10 garments (T1, N-1, B1, G1–G5, T2, T3).
+  // A set at the hard ceiling: 24 garments (T1, N-1, B1, G1–G19, T2, T3).
   const seed = () => {
-    const db = setFixture(5);
+    const db = setFixture(19);
     db.capsules[0].pieces!.push(ref('T2'), ref('T3'));
     return db;
   };
-  assert.equal(validateDb(seed()), null, '10 garments: the set is full');
+  assert.equal(validateDb(seed()), null, '24 garments: the set is full');
   const { store, call } = setup(seed);
   await call('POST', '/api/needs/N-1/cover', { itemId: 'T1' });
   // The cover freed a place; the owner fills it before undoing.
-  await store.mutate((db) => { db.capsules[0].pieces!.push(ref('G6')); });
+  await store.mutate((db) => { db.capsules[0].pieces!.push(ref('G20')); });
   const before = store.read();
   await assert.rejects(call('POST', '/api/needs/N-1/uncover'), { status: 409, message: 'У капсулі «Smart» немає вільного місця, щоб повернути «Top need» у набір' });
   const after = store.read();

@@ -11,7 +11,7 @@ import { HttpError, newId, now } from './store.ts';
 import { focusLine, replyLanguage } from './person.ts';
 import { CATEGORY_UK, ownedItems } from './analysis.ts';
 import { PERIOD_LABEL, currentPeriod, isBlockedEyewear } from '../src/lib.ts';
-import { CAPSULE_LIMITS, MAX_BASE_PIECES, capsuleLimits, fashionCapsules, pieceGroup, pieceKey, sameTitle, type PieceGroup } from '../src/capsule-pieces.ts';
+import { MAX_BASE_PIECES, STARTER_CAPSULE_LIMITS, fashionCapsules, pieceGroup, pieceKey, sameTitle, type PieceGroup } from '../src/capsule-pieces.ts';
 import { placeLook, setCapsulePieces } from './capsule-membership.ts';
 import { addVariant, closeLook, exactComposition } from './variants.ts';
 import { queueAdvice } from './advisor.ts';
@@ -127,7 +127,7 @@ export function capsulePlanPrompt(db: DB, job: Job): string {
     '',
     'Design 2 to 4 DISTINCT fashion capsules tailored to this person.',
     'Strict Capsula rules:',
-    '- Each capsule is ONE distinct fashion style (silhouette, colour palette, materials, mood) built on a compact closed set (up to 10 garments, 3 pairs of shoes, 3 accessories) where almost every top pairs with every bottom.',
+    `- Each capsule is ONE distinct fashion style (silhouette, colour palette, materials, mood) built on a compact closed set (up to ${STARTER_CAPSULE_LIMITS.garments} garments, ${STARTER_CAPSULE_LIMITS.shoes} pairs of shoes, ${STARTER_CAPSULE_LIMITS.accessories} accessories) where almost every top pairs with every bottom.`,
     '- NEVER create a capsule that is merely a season ("Summer"), a ranking ("Best"), or a dump of random clothes.',
     '- Use clear, modern, refined style names (e.g. Smart Casual, Coastal Linen, Quiet City, Studio Minimal, Weekend Outdoor — in English or natural local fashion naming matching the language).',
     `- description: 2–3 concise sentences in ${lang} covering the style idea, neutral + accent colour palette, and key fabrics/materials.`,
@@ -255,7 +255,7 @@ export function capsuleMatchPrompt(db: DB, job: Job, attached: string[]): string
     fitPromptBlock(db),
     '',
     'Task: match the person\'s existing wardrobe items onto their fashion capsules as COMPACT CLOSED SETS.',
-    `Standard capsules hold up to ${CAPSULE_LIMITS.garments} garments (outerwear + knitwear + shirts + tees + dresses + trousers + shorts + skirts), ${CAPSULE_LIMITS.shoes} pairs of shoes, and ${CAPSULE_LIMITS.accessories} accessories. Multisport capsules may specify 4 accessories. Follow the limits shown per capsule below, counting ownedItemIds and missing purchases together.`,
+    `A starter capsule holds up to ${STARTER_CAPSULE_LIMITS.garments} garments (outerwear + knitwear + shirts + tees + dresses + trousers + shorts + skirts), ${STARTER_CAPSULE_LIMITS.shoes} pairs of shoes, and ${STARTER_CAPSULE_LIMITS.accessories} accessories, counting ownedItemIds and missing purchases together.`,
     'Rules:',
     '- Every capsule must stay true to its aesthetic, palette, materials and weather periods. Prefer cohesion over stuffing every item in.',
     '- A truly versatile basic (e.g. white sneakers, plain tee, neutral coat) may be shared across 2 capsules, but each capsule should keep a distinct core.',
@@ -265,11 +265,8 @@ export function capsuleMatchPrompt(db: DB, job: Job, attached: string[]): string
     `- note: one concise sentence in ${lang} explaining the cohesion and main gap of the capsule.`,
     attached.length ? `Catalogue thumbnails of ${attached.length} owned items are attached (named by item id) for colour and silhouette reference.` : '',
     '',
-    'Capsules (id | name | periods | brief | limits: garments/shoes/accessories):',
-    caps.map((c) => {
-      const lim = capsuleLimits(c);
-      return `${c.id} | ${c.name} | ${(c.periods ?? []).map((p) => PERIOD_LABEL[p]).join(', ') || '—'} | ${c.description.replace(/\s+/g, ' ').slice(0, 350)} | limits: ${lim.garments}/${lim.shoes}/${lim.accessories}`;
-    }).join('\n'),
+    'Capsules (id | name | periods | brief):',
+    caps.map((c) => `${c.id} | ${c.name} | ${(c.periods ?? []).map((p) => PERIOD_LABEL[p]).join(', ') || '—'} | ${c.description.replace(/\s+/g, ' ').slice(0, 350)}`).join('\n'),
     '',
     'Owned wardrobe items (id | category | title | details):',
     items.map((i) => `${i.id} | ${CATEGORY_UK[i.category]} (${i.category}) | ${i.title}${[i.color, i.brand, i.fit].filter(Boolean).length ? ` | ${[i.color, i.brand, i.fit].filter(Boolean).join(', ')}` : ''}`).join('\n'),
@@ -303,7 +300,7 @@ export function applyCapsuleMatch(db: DB, job: Job, reply: CapsuleMatchReply): s
   for (const raw of reply.sets ?? []) {
     const cap = validCaps.get(raw.capsuleId);
     if (!cap || drafts.some((d) => d.capsuleId === raw.capsuleId)) continue;
-    const limits = capsuleLimits(cap);
+    const limits = STARTER_CAPSULE_LIMITS;
     const counts: Record<PieceGroup, number> = { garments: 0, shoes: 0, accessories: 0 };
     const ownedItemIds: string[] = [];
     for (const id of [...new Set(raw.ownedItemIds ?? [])]) {
@@ -374,18 +371,23 @@ export function approveSets(db: DB, sets: ApprovedSetInput[]): { capsules: numbe
     if (!capsule || capsule.redirectCapsuleIds) throw new HttpError(404, 'Капсулу не знайдено');
     const pieces: SlotRef[] = [];
     const seen = new Set<string>();
+    // The starter size, as in the proposal: whatever exceeds it is left out, never saved half-valid.
+    const counts: Record<PieceGroup, number> = { garments: 0, shoes: 0, accessories: 0 };
     for (const id of s.ownedItemIds ?? []) {
       const item = db.items.find((i) => i.id === id && i.status !== 'inactive' && !i.mergedInto);
       if (!item) continue;
       const ref: SlotRef = { kind: 'item', id: item.id };
-      if (!seen.has(pieceKey(ref))) {
+      const g = pieceGroup(item.category);
+      if (!seen.has(pieceKey(ref)) && counts[g] < STARTER_CAPSULE_LIMITS[g]) {
         seen.add(pieceKey(ref));
+        counts[g] += 1;
         pieces.push(ref);
       }
     }
     for (const m of s.missing ?? []) {
       const title = clip(m.title, 120);
       if (!title || !CATEGORIES.includes(m.category)) continue;
+      if (counts[pieceGroup(m.category)] >= STARTER_CAPSULE_LIMITS[pieceGroup(m.category)]) continue;
       let need = db.needs.find((n) => n.status === 'open' && n.category === m.category && sameTitle(n.title, title));
       if (!need) {
         need = {
@@ -410,6 +412,7 @@ export function approveSets(db: DB, sets: ApprovedSetInput[]): { capsules: numbe
       const ref: SlotRef = { kind: 'need', id: need.id };
       if (!seen.has(pieceKey(ref))) {
         seen.add(pieceKey(ref));
+        counts[pieceGroup(m.category)] += 1;
         pieces.push(ref);
       }
     }
@@ -528,7 +531,7 @@ export function capsuleBootstrapPrompt(db: DB, job: Job, attached: string[]): st
     'Strict Capsula rules:',
     '- Each capsule is ONE distinct fashion style (silhouette, colour palette, materials, mood) — never a season ("Summer"), a ranking ("Best") or a dump of random clothes. The capsules must clearly differ from each other.',
     '- Use clear, modern, refined style names (e.g. Smart Casual, Coastal Linen, Quiet City, Studio Minimal, Weekend Outdoor).',
-    `- Each capsule is a COMPACT CLOSED SET: up to ${CAPSULE_LIMITS.garments} garments, ${CAPSULE_LIMITS.shoes} pairs of shoes and ${CAPSULE_LIMITS.accessories} accessories, counting ownedItemIds and missing purchases together, where almost every top pairs with every bottom.`,
+    `- Each capsule is a COMPACT CLOSED SET: up to ${STARTER_CAPSULE_LIMITS.garments} garments, ${STARTER_CAPSULE_LIMITS.shoes} pairs of shoes and ${STARTER_CAPSULE_LIMITS.accessories} accessories, counting ownedItemIds and missing purchases together, where almost every top pairs with every bottom.`,
     '- ownedItemIds: the owned item ids from the list below that belong to the style. A truly versatile basic may be shared by 2 capsules; leave out pieces that fit none.',
     `- baseItemIds: 1 to ${MAX_BASE_PIECES} anchor ids from that capsule's ownedItemIds that hold the style together.`,
     `- missing: 1 to ${MAX_FILLERS} high-leverage pieces to BUY that fit the remaining capacity and multiply the valid outfits most (formula: (tops × bottoms + dresses) × (layers + 1) × shoes). Never propose something the person already owns.`,
@@ -555,10 +558,10 @@ interface CapsuleBootstrapReply {
   capsules: { name: string; season: string; periods: string[]; description: string; situations: string[]; ownedItemIds: string[]; baseItemIds: string[]; missing: MissingReply[]; note: string }[];
 }
 
-/** Owned pieces and purchases within a capsule's limits: the closed set's own rules, applied to a proposal. */
-function closedSet(db: DB, capsule: Pick<Capsule, 'accessoryLimit'>, owned: string[], missing: MissingReply[]) {
+/** Owned pieces and purchases within the starter size: the closed set's own rules, applied to a proposal. */
+function closedSet(db: DB, owned: string[], missing: MissingReply[]) {
   const itemById = new Map(matchableItems(db).map((i) => [i.id, i] as const));
-  const limits = capsuleLimits(capsule);
+  const limits = STARTER_CAPSULE_LIMITS;
   const counts: Record<PieceGroup, number> = { garments: 0, shoes: 0, accessories: 0 };
   const ownedItemIds: string[] = [];
   for (const id of [...new Set(owned ?? [])]) {
@@ -592,7 +595,7 @@ export function applyCapsuleBootstrap(db: DB, _job: Job, reply: CapsuleBootstrap
     if (drafts.length >= MAX_BOOTSTRAP_CAPSULES) break;
     const name = clip(raw?.name, 80);
     if (!name || taken.has(name.toLowerCase())) continue;
-    const { ownedItemIds, fillers } = closedSet(db, {}, raw.ownedItemIds, raw.missing);
+    const { ownedItemIds, fillers } = closedSet(db, raw.ownedItemIds, raw.missing);
     if (!ownedItemIds.length) continue;
     taken.add(name.toLowerCase());
     const season: Season = SEASONS.includes(raw.season as Season) ? (raw.season as Season) : 'all';
@@ -687,7 +690,7 @@ export function approveBootstrapCapsules(db: DB, input: BootstrapApproval[]): { 
     if (raw.situations !== undefined) capsule.situations = (raw.situations ?? []).map((x) => clip(x, 60)).filter(Boolean).slice(0, 6);
     const kept = (raw.missing ?? []).filter((m) => m && m.selected !== false);
     // The same closed-set limits as the proposal: whatever exceeds them is left out, never saved half-valid.
-    const { ownedItemIds, fillers } = closedSet(db, capsule, raw.ownedItemIds ?? [], kept.map((m) => ({ title: m.title, category: m.category, priority: m.priority ?? 'core', why: m.why ?? '' })));
+    const { ownedItemIds, fillers } = closedSet(db, raw.ownedItemIds ?? [], kept.map((m) => ({ title: m.title, category: m.category, priority: m.priority ?? 'core', why: m.why ?? '' })));
     if (!ownedItemIds.length && !fillers.length) throw new HttpError(400, `Капсула «${name}» без речей`);
     const pieces: SlotRef[] = ownedItemIds.map((id) => ({ kind: 'item', id }));
     for (const f of fillers) {

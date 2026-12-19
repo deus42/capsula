@@ -26,7 +26,7 @@ export function t(text: string, vars?: Record<string, string | number>): string 
   let out = text;
   if (lang === 'en') {
     if (text in en) out = en[text];
-    else for (const [re, to] of enPatterns) if (re.test(text)) { out = text.replace(re, to); break; }
+    else for (const [re, to] of enPatterns) if (re.test(text)) { out = typeof to === 'string' ? text.replace(re, to) : text.replace(re, to); break; }
   }
   return vars ? out.replace(/\{(\w+)\}/g, (m, k: string) => (k in vars ? String(vars[k]) : m)) : out;
 }

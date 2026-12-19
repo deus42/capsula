@@ -10,7 +10,7 @@ import { pickTheme } from './analysis.ts';
 import { acceptSuggestion, dropReplacementsFor, keepItem, queueAdvice, rememberDeclined } from './advisor.ts';
 import { rendersPaused, targetsNeedingRender } from '../src/render-need.ts';
 import { hiddenLookIds } from '../src/rating.ts';
-import { normalizePiece, pieceKey, pieceSetError, resolveSuggestionSlots } from '../src/capsule-pieces.ts';
+import { normalizePiece, pieceKey, resolveSuggestionSlots } from '../src/capsule-pieces.ts';
 import { itemCoverOptions, primaryPhotoFirst } from '../src/item-images.ts';
 import { SLOT_CATEGORIES, eyewearBlocked, hasPieces, isBlockedEyewear, isEyewear, needGarmentPhotos, openSuggestions, resolveRef, suggestionCover, suggestionJob, suggestionRender } from '../src/lib.ts';
 import { matchesProfileIdentity } from '../src/identity-match.ts';
@@ -25,7 +25,7 @@ import { allCompositions, compositionSlots, findVariant, rowKey, targetKey, targ
 import { addVariant, closeLook, exactComposition, lookToVariant, promoteVariant, pruneCovered, reparentVariant, variantToLook } from './variants.ts';
 import { queueDiscover } from './discover.ts';
 import { sameIdentity } from './identity.ts';
-import { addLookPieceToSet, assertFitsCapsule, assertLookFits, placeLook, replaceInSets, requireParentCapsule, setCapsulePieces, stripFromSets } from './capsule-membership.ts';
+import { addLookPieceToSet, assertFitsCapsule, assertLookFits, placeLook, replaceCapsulePieces, replaceInSets, requireParentCapsule, setCapsulePieces, stripFromSets } from './capsule-membership.ts';
 import { MAX_WEAR_PHOTOS, newWearId, queueWearReview, reviewPending, wearRender } from './wear-review.ts';
 import { approveIdentityDraft, queueIdentityPrep } from './identity-prep.ts';
 import { approveBootstrapCapsules, approveCapsules, approveSets, queueCapsuleBootstrap, queueCapsuleMatch, queueCapsulePlan, type ApprovedSetInput, type BootstrapApproval } from './onboarding.ts';
@@ -1332,8 +1332,9 @@ on('POST', '/api/capsules', (ctx, _p, b) =>
   }),
 );
 
-on('PATCH', '/api/capsules/:id', (ctx, [id], b) =>
-  ctx.store.mutate((db) => {
+on('PATCH', '/api/capsules/:id', async (ctx, [id], b) => {
+  let changed: TargetIn[] = [];
+  const out = await ctx.store.mutate((db) => {
     const c = findOr404(db.capsules, id, 'Капсула');
     bump(c, b.rev);
     pick(c, b, ['name', 'description']);
@@ -1348,16 +1349,21 @@ on('PATCH', '/api/capsules/:id', (ctx, [id], b) =>
       }
       c.lookIds = ids as string[];
     }
-    const previousLimit = c.accessoryLimit;
+    // Legacy multisport flag: still accepted, it changes no limit.
     setAccessoryLimit(c, b.accessoryLimit);
-    if ('pieces' in b || 'base' in b) setCapsulePieces(db, c, b.pieces, b.base);
-    else if (c.accessoryLimit !== previousLimit && c.pieces) {
-      const error = pieceSetError(db, c.pieces, c.base ?? [], c);
-      if (error) throw new HttpError(422, error);
-    }
+    if (b.replacements !== undefined && b.replacements !== null) {
+      // One-click replacement across the capsule's looks: all or nothing, separate from purchases and their undo.
+      changed = replaceCapsulePieces(db, c, b);
+      if (changed.length) {
+        settleChangedCompositions(db, changed, ctx.autoTryOn);
+        queueAdvice(db, `Замінено речі в капсулі «${c.name}»`);
+      }
+    } else if ('pieces' in b || 'base' in b) setCapsulePieces(db, c, b.pieces, b.base);
     return c;
-  }),
-);
+  });
+  if (changed.length) ctx.drain();
+  return out;
+});
 
 /** Like / dislike / clear. Dislike hides without deleting; like ranks first. */
 function rate(target: { favorite: boolean; disliked?: boolean; ratedAt?: string }, value: unknown) {

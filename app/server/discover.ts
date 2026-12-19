@@ -12,7 +12,7 @@ import { CATEGORY_UK, ownedItems } from './analysis.ts';
 import { PERIOD_LABEL, PERIOD_TEMP, SLOT_CATEGORIES, currentPeriod, eyewearBlocked, isBlockedEyewear, itemSearchOptions, weakPiece } from '../src/lib.ts';
 import { hiddenLookIds } from '../src/rating.ts';
 import { alreadySeen, refusedPieces, seenCompositions, withBuys } from '../src/look-memory.ts';
-import { fashionCapsules, freePlaces, inSavedSet, normalizePiece, pieceCategory, pieceGroup, pieceKey, sameTitle } from '../src/capsule-pieces.ts';
+import { CAPSULE_LIMITS, capsulePieceRefs, capsuleSet, fashionCapsules, inSavedSet, isPlannedSetBuy, lookFitsSet, newPieceRoom, normalizePiece, pieceCategory, pieceGroup, pieceKey } from '../src/capsule-pieces.ts';
 
 const SLOT_KEYS = ['top', 'layer', 'bottom', 'shoes', 'accessories'] as const;
 const str = { type: 'string' } as const;
@@ -80,7 +80,7 @@ export function queueDiscover(db: DB, opts: { prompt?: string; capsuleId?: strin
   const j: Job = {
     id: newId('J'), kind: 'discover', capsuleId, requiredItemIds: picked.length ? picked.map((i) => i.id) : undefined, lookVersion: 0,
     snapshot: { lookName: 'Нові образи', slots: [], basePhotoIds: [], basePhotoPaths: [] },
-    instructions: text(opts.prompt, 400) || (picked.length ? `Доповнити: ${picked.map((i) => i.title).join(', ')}` : ''),
+    instructions: text(opts.prompt, 400) || (picked.length ? `${PICKED_NOTE}${picked.map((i) => i.title).join(', ')}` : ''),
     state: 'queued', origin: 'site', createdAt: now(),
   };
   // Never widen a multi-piece search or a job whose piece was removed after queueing.
@@ -117,7 +117,7 @@ export function discoverPrompt(db: DB, job: Job) {
     '',
     'Capsules (id | name | periods | brief):',
     caps.map((c) => `${c.id} | ${c.name} | ${(c.periods ?? []).map((p) => PERIOD_LABEL[p]).join(', ') || '—'} | ${c.description.replace(/\s+/g, ' ').slice(0, 300)}`).join('\n'),
-    ...setRules(db, caps),
+    ...setRules(db, caps, explicitRequest(job)),
     job.proposedItemId ? 'The required piece is included provisionally in the sets above. Its place has already been counted. Never replace any piece in this search. Use only a planned purchase or a free place, with replaces empty.' : '',
     '',
     'Owned pieces (id | kind | title | colour):',
@@ -135,19 +135,45 @@ export function discoverPrompt(db: DB, job: Job) {
   ].filter((x) => x !== '').join('\n');
 }
 
+/** The note a search for picked pieces carries when the owner wrote nothing. */
+const PICKED_NOTE = 'Доповнити: ';
+
+/**
+ * The owner asked in their own words: new purchases may then take a set past its soft guide, up to the ceiling.
+ * Picking pieces alone writes a note for the stylist, not a request to buy more.
+ */
+export const explicitRequest = (job: Pick<Job, 'instructions' | 'requiredItemIds'>) => {
+  const words = (job.instructions ?? '').trim();
+  return Boolean(words) && !(job.requiredItemIds?.length && words.startsWith(PICKED_NOTE));
+};
+
+const sizeLine = (db: DB, c: DB['capsules'][number], explicit: boolean) => {
+  const set = capsuleSet(db, c);
+  const room = newPieceRoom(db, c, explicit);
+  const groups = Object.keys(CAPSULE_LIMITS) as (keyof typeof CAPSULE_LIMITS)[];
+  return `size: ${groups.map((g) => `${g} ${set.counts[g]} (guide ${set.guide[g]}, ceiling ${CAPSULE_LIMITS[g]})`).join(', ')}; new pieces to buy: up to ${groups.map((g) => `${room[g]} ${g}`).join(', ')}`;
+};
+
 /**
  * A capsule with a saved set (owner, 20.11) takes looks made of its set only: owned pieces of the set, its planned
- * purchases by exact name, a new purchase only into a free place, or one that replaces a piece of the set.
+ * purchases by exact name, a new purchase only within the room left (the soft guide, or the ceiling when the owner
+ * asked), or one that replaces a piece of the set. Capsules without a saved set have the same room for new purchases.
  */
-function setRules(db: DB, caps: DB['capsules']): string[] {
+function setRules(db: DB, caps: DB['capsules'], explicit: boolean): string[] {
   const withSets = caps.filter((c) => c.pieces);
-  if (!withSets.length) return [];
-  const out = ['', 'Closed sets — a look for one of these capsules uses ONLY its set. Owned ids must be from the set; a planned purchase of the set goes into buy with its exact name and replaces "". A NEW piece to buy is allowed only into a free place (replaces ""), or with replaces = the id of the set piece of the same kind it replaces (then it takes that piece\'s place in the whole capsule). Otherwise use replaces "".'];
-  for (const c of withSets) {
-    const free = freePlaces(db, c)!;
-    const owned = c.pieces!.filter((r) => r.kind === 'item').map((r) => r.id);
-    const planned = c.pieces!.filter((r) => r.kind === 'need').map((r) => `${r.id} «${db.needs.find((n) => n.id === r.id)?.title ?? r.id}»`);
-    out.push(`${c.id} set — owned: ${owned.join(', ') || '—'}; planned purchases: ${planned.join('; ') || '—'}; free places: garments ${free.garments}, shoes ${free.shoes}, accessories ${free.accessories}.`);
+  const derived = caps.filter((c) => !c.pieces);
+  const out: string[] = [];
+  if (withSets.length) {
+    out.push('', 'Closed sets — a look for one of these capsules uses ONLY its set. Prefer owned pieces of the set and its planned purchases. Owned ids must be from the set; a planned purchase of the set goes into buy with its exact name and replaces "". A NEW piece to buy is allowed only within the room listed (replaces ""), or with replaces = the id of the set piece of the same kind it replaces (then it takes that piece\'s place in the whole capsule). Otherwise use replaces "".');
+    for (const c of withSets) {
+      const owned = c.pieces!.filter((r) => r.kind === 'item').map((r) => r.id);
+      const planned = c.pieces!.filter((r) => r.kind === 'need').map((r) => `${r.id} «${db.needs.find((n) => n.id === r.id)?.title ?? r.id}»`);
+      out.push(`${c.id} set — owned: ${owned.join(', ') || '—'}; planned purchases: ${planned.join('; ') || '—'}; ${sizeLine(db, c, explicit)}.`);
+    }
+  }
+  if (derived.length) {
+    out.push('', 'Capsules without a saved set — a NEW piece to buy only within the room listed; prefer owned pieces and planned purchases:');
+    for (const c of derived) out.push(`${c.id} ${sizeLine(db, c, explicit)}.`);
   }
   return out;
 }
@@ -160,6 +186,7 @@ export function applyDiscover(db: DB, job: Job, reply: DiscoverReply) {
   for (const i of owned.values()) if (weakPiece(i)) avoid.add(i.id);
   for (const id of required) avoid.delete(id);
   const caps = new Map(eligibleCapsules(db, job).map((c) => [c.id, c] as const));
+  const explicit = explicitRequest(job);
   const at = now();
   // The previous search's unanswered cards make room; one whose try-on is running waits hidden until it settles.
   const replaced = (db.suggestions ?? []).filter((s) => s.source === 'search' && s.status === 'open');
@@ -182,36 +209,38 @@ export function applyDiscover(db: DB, job: Job, reply: DiscoverReply) {
     }
     if (bad || required.some((id) => !Object.values(slots).flat().some((r) => r.id === id))) continue;
     const buy: NonNullable<Suggestion['looks'][number]['buy']> = [];
-    const free = freePlaces(db, capsule);
+    // Room for new purchases, saved set or not: the soft guide, or the ceiling when the owner asked.
+    const room = newPieceRoom(db, capsule, explicit);
+    const setRefs = capsulePieceRefs(db, capsule);
     const replaced = new Set<string>();
     for (const b of (o.buy ?? []).slice(0, 2)) {
       const slot = b.slot as SlotKey;
       const category = b.category as Category;
       const title = text(b.title, 80);
       if (!title || !(SLOT_KEYS as readonly string[]).includes(slot) || !SLOT_CATEGORIES[slot].includes(category)) continue;
-      if (slot !== 'accessories' && slots[slot].length) continue;
+      if (isBlockedEyewear(db, title)) { bad = true; break; }
+      const slotUsed = slots[slot].length + buy.filter((x) => x.slot === slot).length;
+      if (slotUsed >= (slot === 'accessories' ? 2 : 1)) continue;
       // A dress is the whole outfit: nothing to buy for the bottom beside it.
       if (slot === 'bottom' && slots.top.some((r) => owned.get(r.id)?.category === 'dresses')) continue;
-      if (free && setKeys) {
-        // A closed set: a planned purchase of the set, a free place, or a named piece of the set it replaces.
-        const planned = capsule.pieces!.some((r) => r.kind === 'need' && db.needs.some((n) => n.id === r.id && n.category === category && sameTitle(n.title, title)));
-        const group = pieceGroup(category);
-        const rep = text(b.replaces, 80);
-        if (job.proposedItemId && rep) { bad = true; break; }
-        const target = rep ? capsule.pieces!.find((r) => pieceKey(r) === rep || r.id === rep) : undefined;
-        if (planned) buy.push({ slot, title, category });
-        else if (target && !replaced.has(pieceKey(target)) && pieceCategory(db, target) && pieceGroup(pieceCategory(db, target)!) === group) {
-          replaced.add(pieceKey(target));
-          buy.push({ slot, title, category, replaces: pieceKey(target) });
-        } else if (free[group] > 0) {
-          free[group] -= 1;
-          buy.push({ slot, title, category });
-        } else bad = true;
-        continue;
-      }
-      buy.push({ slot, title, category });
+      // A planned purchase of the set is always welcome (matching the exact need ID); a new one needs room, or (saved sets) a named piece it replaces.
+      const planned = isPlannedSetBuy(db, capsule, setRefs, { title, category });
+      const group = pieceGroup(category);
+      const rep = text(b.replaces, 80);
+      if (setKeys && job.proposedItemId && rep) { bad = true; break; }
+      const target = setKeys && rep ? capsule.pieces!.find((r) => pieceKey(r) === rep || r.id === rep) : undefined;
+      if (planned) buy.push({ slot, title, category });
+      else if (target && !replaced.has(pieceKey(target)) && pieceCategory(db, target) && pieceGroup(pieceCategory(db, target)!) === group) {
+        replaced.add(pieceKey(target));
+        buy.push({ slot, title, category, replaces: pieceKey(target) });
+      } else if (room[group] > 0) {
+        room[group] -= 1;
+        buy.push({ slot, title, category });
+      } else bad = true;
     }
     if (bad) continue;
+    // Validate the complete projected union (owned slots + purchases) against guide/ceiling — saved or derived.
+    if (!lookFitsSet(db, capsule, slots, buy, explicit)) continue;
     // A replaced piece cannot stay in the same look.
     if ([...replaced].some((key) => Object.values(slots).flat().some((r) => pieceKey(r) === key))) continue;
     const has = (k: SlotKey) => slots[k].length > 0 || buy.some((b) => b.slot === k);
@@ -221,7 +250,7 @@ export function applyDiscover(db: DB, job: Job, reply: DiscoverReply) {
     fresh.push(check);
     const name = text(o.name, 80) || 'Новий образ';
     const why = text(o.why, 240);
-    db.suggestions.push({ id: newId('A'), kind: 'look', status: 'open', source: 'search', name, why, capsuleId: capsule.id, proposedItemId: job.proposedItemId, looks: [{ name, why, slots, buy: buy.length ? buy : undefined }], jobId: job.id, createdAt: at });
+    db.suggestions.push({ id: newId('A'), kind: 'look', status: 'open', source: 'search', name, why, capsuleId: capsule.id, proposedItemId: job.proposedItemId, ...(explicit ? { explicit: true as const } : {}), looks: [{ name, why, slots, buy: buy.length ? buy : undefined }], jobId: job.id, createdAt: at });
     added += 1;
   }
   return added ? `Нових образів: ${added}` : 'Нового не знайдено — усе схоже вже було';

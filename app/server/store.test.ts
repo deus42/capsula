@@ -28,7 +28,7 @@ import { alreadySeen, refusedPieces, tooClose } from '../src/look-memory.ts';
 import { applyDiscover, discoverPrompt } from './discover.ts';
 import { stylistContext } from './stylist-context.ts';
 import { CAPSULE_LIMITS, capsuleCombinations, capsuleSet, combinationGains } from '../src/capsule-pieces.ts';
-import { capsuleSetsReport } from './capsule-sets.ts';
+import { capsuleSetsReport, formatReport } from './capsule-sets.ts';
 import { computeDhash, dhashDistance } from './media.ts';
 import { DHASH_MAX_DISTANCE, queueMissingNeedPackshots, queueNewLookRenders, resumeWaitingTryonsForRef } from './routes.ts';
 import { colourFamilies, intakeComparisonGroups, stem } from './analysis.ts';
@@ -345,10 +345,10 @@ function pick<T extends object, K extends keyof T>(o: T, keys: K[]) {
   return Object.fromEntries(keys.map((k) => [k, o[k]])) as Pick<T, K>;
 }
 
-test('sports tagging preserves item categories and a multisport capsule can store four accessories', async () => {
+test('sports tagging preserves item categories; the legacy multisport flag is accepted but changes no limit', async () => {
   const { store, call } = setup();
   const refs: DB["looks"][number]["slots"]["accessories"] = [];
-  for (const name of ['Helmet', 'Cycling glasses', 'Swim cap', 'Goggles']) {
+  for (const name of ['Helmet', 'Cycling cap', 'Swim cap', 'Bottle', 'Watch']) {
     const item = await call('POST', '/api/items', { title: name, category: 'accessories', sport: true });
     assert.equal(item.category, 'accessories');
     assert.equal(item.sport, true);
@@ -358,19 +358,17 @@ test('sports tagging preserves item categories and a multisport capsule can stor
   assert.equal(store.read().items.find((item) => item.id === refs[0].id)?.sport, false);
   const capsule = await call('POST', '/api/capsules', { name: 'Pool and road' });
   const url = `/api/capsules/${capsule.id}`;
-  await assert.rejects(call('PATCH', url, { pieces: refs }), /до 3 аксесуарів/);
-  assert.equal((await call('PATCH', url, { accessoryLimit: 4 })).accessoryLimit, 4);
+  // Five accessories fit any capsule now (ceiling 8); the flag is kept for old wardrobes only.
   const saved = await call('PATCH', url, { pieces: refs });
-  await assert.rejects(call('PATCH', url, { accessoryLimit: null }), { status: 422, message: /до 3 аксесуарів/ });
-  const db = store.read();
-  assert.deepEqual(db.capsules.find((c) => c.id === capsule.id), saved, 'the rejected shortcut changes neither the set nor its limit');
-  assert.equal(capsuleSet(db, saved).counts.accessories, 4);
-  assert.equal(validateDb(db), null);
+  assert.equal(capsuleSet(store.read(), saved).counts.accessories, 5);
+  assert.equal((await call('PATCH', url, { accessoryLimit: 4 })).accessoryLimit, 4);
   for (const accessoryLimit of [null, 3]) {
-    const cleared = await call('PATCH', url, { accessoryLimit, pieces: refs.slice(0, 3) });
+    const cleared = await call('PATCH', url, { accessoryLimit });
     assert.equal(cleared.accessoryLimit, undefined);
-    await call('PATCH', url, { accessoryLimit: 4, pieces: refs });
+    assert.equal(cleared.pieces.length, 5, 'clearing the flag never trims or refuses the set');
+    await call('PATCH', url, { accessoryLimit: 4 });
   }
+  assert.equal(validateDb(store.read()), null);
   assert.equal((await call('POST', '/api/capsules', { name: 'Triathlon', accessoryLimit: 4 })).accessoryLimit, 4);
 });
 
@@ -2609,10 +2607,11 @@ test('a look can explicitly add its chosen piece to the set in the same revision
 test('a saved set keeps its limits, its base and its looks: nothing outside the set enters the capsule', async () => {
   const { call, store } = setup();
   await store.mutate((db) => {
-    for (let i = 0; i < 11; i++) db.items.push({ id: `G-${i}`, rev: 1, category: 'tees', title: `Tee ${i}`, status: 'confirmed', photoIds: [], origin: 'manual', history: [], createdAt: at, updatedAt: at });
+    for (let i = 0; i < 23; i++) db.items.push({ id: `G-${i}`, rev: 1, category: 'tees', title: `Tee ${i}`, status: 'confirmed', photoIds: [], origin: 'manual', history: [], createdAt: at, updatedAt: at });
   });
-  const ten = Array.from({ length: 9 }, (_, i) => ({ kind: 'item', id: `G-${i}` }));
-  await assert.rejects(call('PATCH', '/api/capsules/C-1', { pieces: [...ten, { kind: 'item', id: 'G-9' }, { kind: 'item', id: 'G-10' }, { kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }] }), /до 10 речей одягу/);
+  // The hard ceiling: 25 garments (23 tees, the chinos and the planned tee) are one too many.
+  const tees = Array.from({ length: 23 }, (_, i) => ({ kind: 'item', id: `G-${i}` }));
+  await assert.rejects(call('PATCH', '/api/capsules/C-1', { pieces: [...tees, { kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }] }), { status: 422, message: /до 24 речей одягу/ });
   await assert.rejects(call('PATCH', '/api/capsules/C-1', { pieces: [{ kind: 'item', id: 'W-1' }] }), /Образів поза набором: 1 \(Молочна футболка\)/, 'a visible look still uses a piece left out');
   await assert.rejects(call('PATCH', '/api/capsules/C-1', { pieces: [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }], base: [{ kind: 'item', id: 'W-2' }] }), /База капсули має бути з її набору/);
   const saved = await call('PATCH', '/api/capsules/C-1', { pieces: [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }, { kind: 'item', id: 'G-0' }], base: [{ kind: 'item', id: 'W-1' }] });
@@ -2659,14 +2658,18 @@ test('capsule sets follow merges and deletions, and the stored set is validated'
 
 test('the capsule sets report reads every fashion capsule, flags limits and never writes', () => {
   const db = fixture();
-  for (let i = 0; i < 4; i++) db.items.push({ id: `A-${i}`, rev: 1, category: 'accessories', title: `Belt ${i}`, status: 'confirmed', photoIds: [], origin: 'manual', history: [], createdAt: at, updatedAt: at });
-  db.looks[0].slots.accessories = [0, 1, 2, 3].map((i) => ({ kind: 'item' as const, id: `A-${i}` }));
+  for (let i = 0; i < 9; i++) db.items.push({ id: `A-${i}`, rev: 1, category: 'accessories', title: `Belt ${i}`, status: 'confirmed', photoIds: [], origin: 'manual', history: [], createdAt: at, updatedAt: at });
+  db.looks[0].slots.accessories = [0, 1, 2, 3, 4, 5].map((i) => ({ kind: 'item' as const, id: `A-${i}` }));
   db.capsules.push({ ...db.capsules[0], id: 'C-sel', kind: 'selection', name: 'Selection', lookIds: [] });
   const before = JSON.stringify(db);
   const report = capsuleSetsReport(db);
   assert.equal(JSON.stringify(db), before);
   assert.deepEqual(report.capsules.map((c) => c.name), ['Urban'], 'selections are not fashion capsules');
-  assert.deepEqual(report.capsules[0].over, ['accessories']);
+  assert.deepEqual(report.capsules[0].over, [], 'six accessories are a big capsule, not over the ceiling');
+  assert.deepEqual(report.capsules[0].aboveGuide, ['accessories']);
+  assert.match(formatReport(report), /велика капсула: аксесуари/);
+  db.looks[0].slots.accessories = Array.from({ length: 9 }, (_, i) => ({ kind: 'item' as const, id: `A-${i}` }));
+  assert.deepEqual(capsuleSetsReport(db).capsules[0].over, ['accessories']);
   assert.equal(report.capsules[0].limits.garments, CAPSULE_LIMITS.garments);
   assert.equal(report.capsules[0].toBuy, 1);
 });
@@ -2733,7 +2736,8 @@ test('single-item discovery reserves a place for the shirt only, and saves it wi
 test('the last free place cannot be promised twice or taken after the capsule fills up', async () => {
   const { store, call, outfit } = await unplacedShirt();
   await store.mutate((db) => {
-    for (let i = 0; i < 8; i++) {
+    // The trousers and 22 tees: the shirt takes the 24th place, the hard ceiling.
+    for (let i = 0; i < 22; i++) {
       db.items.push(owned('top' + i, 'tees', 'Tee ' + i));
       db.capsules[0].pieces!.push({ kind: 'item', id: 'top' + i });
     }
@@ -2757,7 +2761,8 @@ test('the last free place cannot be promised twice or taken after the capsule fi
 test('a same-run shopping idea cannot displace the new garment from its last available place', async () => {
   const { store, outfit } = await unplacedShirt();
   const db = store.read();
-  for (let i = 0; i < 8; i++) {
+  // The trousers and 14 tees: one garment place left under the soft guide (16), reserved for the new shirt.
+  for (let i = 0; i < 14; i++) {
     db.items.push(owned('top' + i, 'tees', 'Tee ' + i));
     db.capsules[0].pieces!.push({ kind: 'item', id: 'top' + i });
   }
@@ -2786,13 +2791,13 @@ test('picked boots restrict discovery to capsules that can use them, even in ano
   await store.mutate((db) => {
     db.items.push(owned(boots.id, 'shoes', 'Winter boots'));
     db.capsules[0].pieces = Object.values(db.looks[0].slots).flat();
-    for (const id of ['s1', 's2', 's3']) {
+    for (const id of ['s1', 's2', 's3', 's4', 's5', 's6', 's7', 's8']) {
       db.items.push(owned(id, 'shoes', id));
       db.capsules[0].pieces.push({ kind: 'item', id });
     }
     db.capsules[0].periods = ['late-autumn'];
   });
-  await assert.rejects(call('POST', '/api/discover', { itemIds: [boots.id] }), { status: 409 }, 'no footwear place available');
+  await assert.rejects(call('POST', '/api/discover', { itemIds: [boots.id] }), { status: 409 }, 'no footwear place under the ceiling');
   assert.equal(store.read().jobs.length, 0);
   assert.equal(drained(), 0);
   await store.mutate((db) => {
@@ -2830,14 +2835,14 @@ test('«Нові» for a closed set: only its pieces, new purchases into free pl
   const { store, call } = setup();
   await store.mutate((d) => {
     d.items.push(owned('W-K', 'knitwear', 'Бордовий джемпер'), owned('W-P', 'trousers', 'Вовняні штани'), owned('W-P2', 'trousers', 'Чіноси'), owned('W-S', 'shoes', 'Черевики'), owned('W-OUT', 'tees', 'Футболка поза набором'));
-    for (let i = 0; i < 7; i++) d.items.push(owned(`G-${i}`, 'tees', `Tee ${i}`));
+    for (let i = 0; i < 13; i++) d.items.push(owned(`G-${i}`, 'tees', `Tee ${i}`));
     d.looks[0].slots = { ...emptySlots(), top: [{ kind: 'item', id: 'W-K' }], bottom: [{ kind: 'item', id: 'W-P' }], shoes: [{ kind: 'item', id: 'W-S' }] };
-    d.capsules[0].pieces = [{ kind: 'item', id: 'W-K' }, { kind: 'item', id: 'W-P' }, { kind: 'item', id: 'W-P2' }, { kind: 'item', id: 'W-S' }, ...Array.from({ length: 7 }, (_, i) => ({ kind: 'item' as const, id: `G-${i}` }))];
+    d.capsules[0].pieces = [{ kind: 'item', id: 'W-K' }, { kind: 'item', id: 'W-P' }, { kind: 'item', id: 'W-P2' }, { kind: 'item', id: 'W-S' }, ...Array.from({ length: 13 }, (_, i) => ({ kind: 'item' as const, id: `G-${i}` }))];
   });
-  assert.equal(validateDb(store.read()), null, 'ten garments: the set is full');
+  assert.equal(validateDb(store.read()), null, 'sixteen garments: the set is at its soft guide');
   const job = await call('POST', '/api/discover', { capsuleId: 'C-1' });
   let db = store.read();
-  assert.match(discoverPrompt(db, db.jobs.find((j) => j.id === job.id)!), /C-1 set — owned: W-K, W-P, W-P2, W-S[\s\S]*free places: garments 0, shoes 2, accessories 3/);
+  assert.match(discoverPrompt(db, db.jobs.find((j) => j.id === job.id)!), /C-1 set — owned: W-K, W-P, W-P2, W-S[\s\S]*size: garments 16 \(guide 16, ceiling 24\)[\s\S]*new pieces to buy: up to 0 garments, 4 shoes, 5 accessories/);
   const o = (name: string, top: string[], bottom: string[], buy: { slot: string; title: string; category: string; replaces: string }[] = []) => ({ capsuleId: 'C-1', name, why: 'x', top, layer: [], bottom, shoes: ['W-S'], accessories: [], buy });
   await store.mutate((d) => void applyDiscover(d, d.jobs.find((j) => j.id === job.id)!, { status: 'done', reason: '', looks: [
     o('Річ поза набором', ['W-OUT'], ['W-P']),
@@ -2862,7 +2867,9 @@ test('«Нові» for a closed set: only its pieces, new purchases into free pl
   const c = db.capsules[0];
   assert.ok(c.pieces!.some((r) => r.kind === 'need' && r.id === coat.id) && !c.pieces!.some((r) => r.id === 'G-0'), 'the coat took the tee\'s place in the set');
   const teeLook = db.looks.find((l) => l.id === 'L-G0')!;
-  assert.deepEqual(teeLook.slots.top, [{ kind: 'need', id: coat.id }]);
+  // A coat is worn as the layer, never in the top slot: the outfit keeps something on top.
+  assert.deepEqual(teeLook.slots.top, []);
+  assert.deepEqual(teeLook.slots.layer, [{ kind: 'need', id: coat.id }]);
   assert.equal(teeLook.version, 2);
   await call('POST', `/api/suggestions/${open[1].id}/accept`, {});
   db = store.read();
@@ -2876,8 +2883,8 @@ test('the advisor keeps new looks, swaps and capsule purchases inside a closed s
     d.items[0].status = 'confirmed';
     d.items.push(owned('W-T', 'tees', 'Tee in set'), owned('W-X', 'tees', 'Tee outside'), owned('W-S', 'shoes', 'Shoes'));
     d.looks[0].slots = { ...emptySlots(), top: [{ kind: 'item', id: 'W-T' }], bottom: [{ kind: 'item', id: 'W-1' }], shoes: [{ kind: 'item', id: 'W-S' }] };
-    for (let i = 0; i < 2; i++) d.items.push(owned(`SH-${i}`, 'shoes', `Shoes ${i}`));
-    d.capsules[0].pieces = (['W-T', 'W-1', 'W-S', 'SH-0', 'SH-1'] as const).map((id) => ({ kind: 'item' as const, id }));
+    for (let i = 0; i < 4; i++) d.items.push(owned(`SH-${i}`, 'shoes', `Shoes ${i}`));
+    d.capsules[0].pieces = (['W-T', 'W-1', 'W-S', 'SH-0', 'SH-1', 'SH-2', 'SH-3'] as const).map((id) => ({ kind: 'item' as const, id }));
     d.suggestions = [{ id: 'A-old', kind: 'look', status: 'open', name: 'Old', why: '', capsuleId: 'C-1', looks: [{ name: 'Old', why: '', slots: { ...emptySlots(), top: [{ kind: 'item', id: 'W-X' }], bottom: [{ kind: 'item', id: 'W-1' }], shoes: [{ kind: 'item', id: 'W-S' }] } }], jobId: 'J-x', createdAt: at }];
   });
   assert.equal(openSuggestions(store.read()).length, 0, 'a proposal with a piece outside the set is not shown');
@@ -2894,24 +2901,24 @@ test('the advisor keeps new looks, swaps and capsule purchases inside a closed s
   const db = store.read();
   assert.equal(db.looks[0].advice?.swap, undefined, 'a swap to a piece outside the set is not offered');
   assert.ok(!db.suggestions!.some((s) => s.name === 'Outside'), 'a new look outside the set is dropped');
-  assert.ok(!db.needs.some((n) => n.title === 'Ще одні кеди'), 'no free place for shoes: no purchase');
+  assert.ok(!db.needs.some((n) => n.title === 'Ще одні кеди'), 'shoes at their soft guide: no purchase');
   assert.ok(db.needs.some((n) => n.title === 'Ремінь' && n.forCapsule === 'C-1'), 'a free accessory place takes a purchase');
 });
 
 test('a proposal is shown only while its purchases fit the closed set: planned, replacing a piece, or into a free place', () => {
   const db = fixture();
   db.items[0].status = 'confirmed';
-  db.items.push(owned('W-S', 'shoes', 'Shoes'), owned('SH-1', 'shoes', 'Shoes 1'), owned('SH-2', 'shoes', 'Shoes 2'));
-  db.capsules[0].pieces = [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }, { kind: 'item', id: 'W-S' }, { kind: 'item', id: 'SH-1' }, { kind: 'item', id: 'SH-2' }];
+  db.items.push(owned('W-S', 'shoes', 'Shoes'), owned('SH-1', 'shoes', 'Shoes 1'), owned('SH-2', 'shoes', 'Shoes 2'), owned('SH-3', 'shoes', 'Shoes 3'), owned('SH-4', 'shoes', 'Shoes 4'));
+  db.capsules[0].pieces = [{ kind: 'item', id: 'W-1' }, { kind: 'need', id: 'N-1' }, { kind: 'item', id: 'W-S' }, { kind: 'item', id: 'SH-1' }, { kind: 'item', id: 'SH-2' }, { kind: 'item', id: 'SH-3' }, { kind: 'item', id: 'SH-4' }];
   const slots = { ...emptySlots(), bottom: [{ kind: 'item' as const, id: 'W-1' }], shoes: [{ kind: 'item' as const, id: 'W-S' }] };
-  const card = (id: string, buy: NonNullable<DB['suggestions']>[number]['looks'][number]['buy']) => ({ id, kind: 'look' as const, status: 'open' as const, name: id, why: '', capsuleId: 'C-1', looks: [{ name: id, why: '', slots, buy }], jobId: 'J', createdAt: at });
+  const card = (id: string, buy: NonNullable<DB['suggestions']>[number]['looks'][number]['buy'], cardSlots = slots) => ({ id, kind: 'look' as const, status: 'open' as const, name: id, why: '', capsuleId: 'C-1', looks: [{ name: id, why: '', slots: cardSlots, buy }], jobId: 'J', createdAt: at });
   // The fixture's own look wears the planned tee with the same trousers: «planned» would be one piece from it.
   db.looks[0].slots.top = [];
   db.looks[0].slots.bottom = [{ kind: 'item', id: 'W-2' }];
   db.suggestions = [
     card('planned', [{ slot: 'top', title: 'Молочна футболка', category: 'tees' }]),
-    card('no-place', [{ slot: 'top', title: 'Футболка', category: 'tees' }, { slot: 'shoes', title: 'Челсі', category: 'shoes' }]),
-    card('replaces', [{ slot: 'shoes', title: 'Челсі', category: 'shoes', replaces: 'item:SH-2' }]),
+    card('no-place', [{ slot: 'top', title: 'Футболка', category: 'tees' }, { slot: 'shoes', title: 'Челсі', category: 'shoes' }], { ...slots, shoes: [] }),
+    card('replaces', [{ slot: 'shoes', title: 'Челсі', category: 'shoes', replaces: 'item:SH-2' }], { ...slots, shoes: [] }),
     card('free', [{ slot: 'accessories', title: 'Ремінь', category: 'accessories' }]),
   ];
   assert.deepEqual(openSuggestions(db).map((s) => s.id).sort(), ['free', 'planned', 'replaces']);

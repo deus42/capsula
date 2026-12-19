@@ -1,5 +1,5 @@
 // Read-only view of every fashion capsule as a closed set (spec 2026-11-20-capsule-system-design.md, stage 1).
-// `node app/server/capsule-sets.ts` prints the current sets — saved, or read from the looks — with their limits;
+// `node app/server/capsule-sets.ts` prints the current sets — saved, or read from the looks — with their soft guide and ceiling;
 // `--json` prints the same as JSON. It never writes: the stylist proposes the cuts and the owner approves them.
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -14,6 +14,10 @@ export interface CapsuleSetReport {
   periods: string[];
   saved: boolean;
   counts: { garments: number; shoes: number; accessories: number };
+  /** The seasonal soft guide and the groups above it (a big capsule, not an error). */
+  guide: { garments: number; shoes: number; accessories: number };
+  aboveGuide: string[];
+  /** The hard ceiling and the groups above it. */
   limits: typeof CAPSULE_LIMITS;
   over: string[];
   owned: number;
@@ -36,6 +40,8 @@ export function capsuleSetsReport(db: DB): { capsules: CapsuleSetReport[]; share
       periods: c.periods ?? [],
       saved: set.saved,
       counts: set.counts,
+      guide: set.guide,
+      aboveGuide: set.aboveGuide,
       limits: CAPSULE_LIMITS,
       over: set.over,
       owned: set.pieces.filter((p) => p.owned).length,
@@ -62,9 +68,10 @@ const ROLE_UK: Record<PieceRole, string> ={ layer: 'Шар', top: 'Верх', bo
 export function formatReport(report: ReturnType<typeof capsuleSetsReport>): string {
   const lines: string[] = [];
   for (const c of report.capsules) {
-    const over = c.over.length ? `  ПОНАД МЕЖУ: ${c.over.map((g) => GROUP_UK[g] ?? g).join(', ')}` : '';
+    const over = c.over.length ? `  ПОНАД МЕЖУ: ${c.over.map((g) => GROUP_UK[g] ?? g).join(', ')}` : c.aboveGuide.length ? `  велика капсула: ${c.aboveGuide.map((g) => GROUP_UK[g] ?? g).join(', ')}` : '';
     lines.push(`${c.name} (${c.periods.join(', ') || 'без періоду'}) — ${c.saved ? 'набір збережено' : 'набір з образів'}`);
-    lines.push(`  одяг ${c.counts.garments}/${c.limits.garments} · взуття ${c.counts.shoes}/${c.limits.shoes} · аксесуари ${c.counts.accessories}/${c.limits.accessories} · свої ${c.owned}, докупити ${c.toBuy} · поєднань ${c.combinations}${over}`);
+    const size = (g: keyof CapsuleSetReport['counts'], name: string) => `${name} ${c.counts[g]} (орієнтир ${c.guide[g]}, межа ${c.limits[g]})`;
+    lines.push(`  ${size('garments', 'одяг')} · ${size('shoes', 'взуття')} · ${size('accessories', 'аксесуари')} · свої ${c.owned}, докупити ${c.toBuy} · поєднань ${c.combinations}${over}`);
     for (const role of ['layer', 'top', 'bottom', 'shoes', 'accessories'] as PieceRole[]) {
       const ps = c.pieces.filter((p) => p.role === role);
       if (!ps.length) continue;

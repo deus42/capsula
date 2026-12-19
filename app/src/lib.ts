@@ -3,7 +3,7 @@ import { hiddenLookIds, isCapsuleHidden } from './rating.ts';
 import { compositionSlots, lookCompositions, sameVariantId, type LookView } from './look-variation.ts';
 import { itemCoverOptions } from './item-images.ts';
 import { tooClose } from './look-memory.ts';
-import { buysFitSet, capsulePieceRefs, combinationGains, fashionCapsules, freePlaces, inSavedSet, matchingNeed, pieceGroup, resolveSuggestionSlots } from './capsule-pieces.ts';
+import { CAPSULE_LIMITS, capsulePieceRefs, capsuleSet, combinationGains, fashionCapsules, freePlaces, inSavedSet, lookFitsSet, matchingNeed, pieceGroup, resolveSuggestionSlots } from './capsule-pieces.ts';
 import { matchesProfileIdentity } from './identity-match.ts';
 import { LOOKS, currentLanguage, plural, t } from './i18n.ts';
 
@@ -413,29 +413,51 @@ export const isEyewear = (title: string) => /окуляр|оправ|glasses|eye
 export const eyewearBlocked = (db: DB) => !db.profile.allowEyewear;
 export const isBlockedEyewear = (db: DB, title: string) => eyewearBlocked(db) && isEyewear(title);
 
-/** Project one confirmed piece into a free place. The saved set changes only on «Додати». */
+/**
+ * Project one confirmed piece into a free place, under the hard ceiling: an owned piece may take a capsule past its
+ * soft guide. A set read from the looks keeps reading from them; it only needs room for the piece. The saved set
+ * changes only on «Додати».
+ */
 export function previewItem(db: DB, capsule: Capsule, itemId: string): Capsule | undefined {
   const item = db.items.find((i) => i.id === itemId);
   if (!item || item.status !== 'confirmed' || item.mergedInto || weakPiece(item) || isBlockedEyewear(db, item.title)) return;
   const ref = { kind: 'item' as const, id: itemId };
-  if (!capsule.pieces || inSavedSet(db, capsule, ref)) return capsule;
-  if (freePlaces(db, capsule)![pieceGroup(item.category)] <= 0) return;
+  const group = pieceGroup(item.category);
+  if (!capsule.pieces) {
+    if (holdsItem(db, capsule, itemId)) return capsule;
+    return capsuleSet(db, capsule).counts[group] < CAPSULE_LIMITS[group] ? capsule : undefined;
+  }
+  if (inSavedSet(db, capsule, ref)) return capsule;
+  if (freePlaces(db, capsule)![group] <= 0) return;
   return { ...capsule, pieces: [...capsule.pieces, ref] };
 }
 
-/** Search saved sets first. An item without a home can be proposed where there is room. */
+/** Whether a capsule's set already holds the item: its saved set, or — until saved — the pieces its looks use. */
+const holdsItem = (db: DB, c: Capsule, itemId: string) =>
+  c.pieces ? inSavedSet(db, c, { kind: 'item', id: itemId }) : capsulePieceRefs(db, c).some((r) => r.kind === 'item' && r.id === itemId);
+
+/**
+ * Search the capsules whose set already holds the item first. An item without a home is proposed in every capsule
+ * with room for it under the ceiling, saved or read from its looks; an unrelated capsule never hides the others.
+ */
 export function itemSearchOptions(db: DB, itemId: string) {
   const all = fashionCapsules(db);
-  const existing = all.filter((c) => !c.pieces || inSavedSet(db, c, { kind: 'item', id: itemId }));
+  const existing = all.filter((c) => holdsItem(db, c, itemId));
   if (existing.length) return { capsules: existing };
   return { capsules: all.flatMap((c) => previewItem(db, c, itemId) ?? []), proposedItemId: itemId };
 }
 
+/**
+ * Whether a proposal still fits its capsule's set: owned pieces of a saved set (plus the proposed piece), and pieces to
+ * buy within the room left. A search the owner asked for in words may buy up to the ceiling; everything else stops at
+ * the soft guide.
+ */
 export function suggestionFitsSet(db: DB, c: Capsule, s: Suggestion) {
   if (s.proposedItemId && c.kind === 'selection') return false;
   const set = s.proposedItemId ? previewItem(db, c, s.proposedItemId) : c;
-  return Boolean(set && (!set.pieces || s.looks.every((l) =>
-    Object.values(l.slots).flat().every((r) => inSavedSet(db, set, r)) && buysFitSet(db, set, l.buy))));
+  if (!set) return false;
+  const explicit = s.source === 'search' && s.explicit === true;
+  return s.looks.every((l) => lookFitsSet(db, set, l.slots, l.buy, explicit));
 }
 
 /** Advisor proposals still worth showing, optionally limited to a wardrobe piece. */

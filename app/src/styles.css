@@ -977,7 +977,7 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
   .miss-t { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 }
 
-/* Capsule set (owner, 20.11): «Речі» under the looks — ten garments, then shoes and accessories after a fine line. */
+/* Capsule set (owner, 20.11): «Речі» under the looks — garments, then shoes and accessories after a fine line. */
 .h2 .count.over { color: var(--warn); }
 .set-combos { font-size: 13px; color: var(--faint); letter-spacing: 0.01em; }
 /* A piece's line under its name: a fine «докупити» label and its looks, level across the row. */
@@ -990,8 +990,10 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 
 /* The set in the capsule's pencil modal: quiet rows, quiet text toggles. */
 .set-edit { gap: 10px; }
-.set-counts { display: flex; flex-wrap: wrap; gap: 0 18px; margin: 0; font-size: 12.5px; color: var(--muted); }
+.set-counts { display: flex; flex-wrap: wrap; gap: 0 6px; margin: 0; font-size: 12.5px; color: var(--muted); }
+.set-counts span + span::before { content: '·'; margin-right: 6px; color: var(--faint); }
 .set-counts .over { color: var(--warn); }
+.set-hint { margin: 0; font-size: 12px; color: var(--faint); }
 .filters.set-filters { justify-content: flex-start; gap: 0 16px; margin: 0; }
 .set-choices { display: grid; gap: 16px; padding: 2px 0 6px; }
 /* The counts and the replace question stay in sight while the catalogue scrolls (owner, 24.11). */
@@ -1006,7 +1008,10 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 .set-own .own-pick:not(.on) { opacity: 0.45; }
 .set-own .own-pick:not(.on):hover { opacity: 0.8; }
 .own-pick.pending { border-style: dashed; border-color: var(--ink); }
-.own-pick.blocked, .set-card .own-pick.blocked { border-color: var(--warn); box-shadow: 0 0 0 1px var(--warn); }
+.own-pick.dim, .set-own .own-pick.dim { opacity: 0.35; cursor: default; }
+.own-pick.dim:hover, .set-own .own-pick.dim:hover { background: var(--surface); opacity: 0.35; }
+.set-note a { color: inherit; text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
+.set-replace .set-thumb:disabled { opacity: 0.35; cursor: default; }
 .set-replace { display: flex; flex-wrap: wrap; gap: 6px; }
 .set-replace .set-thumb { width: 44px; height: 44px; cursor: pointer; transition: border-color 0.15s; }
 .set-replace .set-thumb:hover, .set-replace .set-thumb:focus-visible { border-color: var(--ink); outline: none; }

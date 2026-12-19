@@ -231,18 +231,16 @@ function EditCapsule({ capsule, onClose }: { capsule: Capsule; onClose: () => vo
   const { act } = useApp();
   const db = useDb();
   const isSelection = capsule.kind === 'selection';
-  // The set (owner, 20.11) is sent only when it changed, so renaming never trips over an unsaved, too-large set.
-  const [initialSet] = useState(() => initialSetDraft(db, capsule));
+  // The set and revision the editor opened with: a concurrent rename or edit cannot be overwritten silently.
+  const [{ initialSet, rev }] = useState(() => ({ initialSet: initialSetDraft(db, capsule), rev: capsule.rev }));
   const [setDraft, setSetDraft] = useState(initialSet);
-  const [multi, setMulti] = useState(capsule.accessoryLimit === 4);
   const [name, setName] = useState(capsule.name);
   const [description, setDescription] = useState(capsule.description);
   const [season, setSeason] = useState<Season>(capsule.season);
   const [situations, setSituations] = useState(capsule.situations.join('\n'));
   const save = async () => {
     const set = !isSelection && !sameSetDraft(setDraft, initialSet) ? setDraftPayload(setDraft) : {};
-    const limit = isSelection ? {} : { accessoryLimit: multi ? 4 : null };
-    const ok = await act(() => api('PATCH', `/api/capsules/${capsule.id}`, { rev: capsule.rev, name, description, season, situations: situations.split('\n'), ...limit, ...set }), t('Збережено'));
+    const ok = await act(() => api('PATCH', `/api/capsules/${capsule.id}`, { rev, name, description, season, situations: situations.split('\n'), ...set }), t('Збережено'));
     if (ok) onClose();
   };
   return (
@@ -264,7 +262,7 @@ function EditCapsule({ capsule, onClose }: { capsule: Capsule; onClose: () => vo
           </ConfirmButton>
           <span style={{ flex: 1 }} />
           <button className="btn" onClick={onClose}>{t('Скасувати')}</button>
-          <button className="btn primary" onClick={() => void save()}>{t('Зберегти')}</button>
+          <button className="btn primary" disabled={Boolean(setDraft.pending || setDraft.replacing)} onClick={() => void save()}>{t('Зберегти')}</button>
         </>
       }
     >
@@ -278,10 +276,7 @@ function EditCapsule({ capsule, onClose }: { capsule: Capsule; onClose: () => vo
           </select>
         </label>
         <label className="field full"><span>{t('Ситуації (по рядку)')}</span><textarea className="textarea" value={situations} onChange={(e) => setSituations(e.target.value)} /></label>
-        {!isSelection && <>
-          <label className="row full"><input type="checkbox" checked={multi} onChange={(event) => setMulti(event.target.checked)} /> {t('4 аксесуари (мультиспорт)')}</label>
-          <CapsuleSetEditor capsule={{ ...capsule, accessoryLimit: multi ? 4 : undefined }} draft={setDraft} onChange={setSetDraft} />
-        </>}
+        {!isSelection && <CapsuleSetEditor capsule={capsule} draft={setDraft} onChange={setSetDraft} />}
       </div>
     </Modal>
   );
