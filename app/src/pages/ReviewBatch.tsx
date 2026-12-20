@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Check, ImageOff } from 'lucide-react';
+import { Check, ImageOff, Plus } from 'lucide-react';
 import type { DB, Slots, UploadBatch } from '../api.ts';
 import { api, thumb } from '../api.ts';
 import { go, useApp, useDb } from '../store.tsx';
@@ -165,18 +165,27 @@ function ReadyReview({ batch, switcher }: { batch: UploadBatch; switcher: ReactN
     setSending(false);
   };
   const dismiss = () => void actResult(() => api('POST', `/api/upload-batches/${batch.id}/dismiss`));
-  const counts = [ids.length && plural(ids.length, NEW_PIECES), cards.length && plural(cards.length, LOOKS)].filter(Boolean).join(' · ');
+  // What «Застосувати» will take: the pieces kept and the looks still chosen.
+  const keptCount = ids.filter(kept).length;
+  const lookCount = cards.filter((c) => c.on).length;
+  const counts = [ids.length && plural(keptCount, NEW_PIECES), cards.length && plural(lookCount, LOOKS)].filter(Boolean).join(' · ');
 
   return (
     <>
-      <div className="page-head review-head">
-        <div>
-          <h1>{t('Нові речі')}</h1>
-          {counts && <p>{counts}</p>}
+      <div className="review-top">
+        <div className="page-head review-head">
+          <div>
+            <h1>{t('Нові речі')}</h1>
+            {counts && <p className="review-counts">{counts}</p>}
+          </div>
         </div>
-        <div className="actions review-actions">
+        <div className="review-actions">
+          {/* Phones keep the counts beside the actions while the page scrolls; wide screens show them under the title. */}
+          {counts && <span className="review-counts">{counts}</span>}
           <button type="button" className="review-later" disabled={sending} onClick={dismiss}>{t('Пізніше')}</button>
-          <button type="button" className="btn primary review-apply" disabled={sending || stale || lostDup.length > 0} aria-label={t('Застосувати')} title={t('Застосувати')} onClick={() => void apply()}><Check size={18} strokeWidth={2.2} /></button>
+          <button type="button" className="btn primary review-apply" disabled={sending || stale || lostDup.length > 0} onClick={() => void apply()}>
+            <span className="review-apply-pill"><Check size={15} strokeWidth={2.4} aria-hidden="true" />{t('Застосувати')}</span>
+          </button>
         </div>
       </div>
       {switcher}
@@ -189,17 +198,20 @@ function ReadyReview({ batch, switcher }: { batch: UploadBatch; switcher: ReactN
         )}
         {batch.placementNote && <p className="muted small">{t(batch.placementNote)}</p>}
         {cards.length > 0 && (
-          <section className="review-looks" aria-label={t('Образи')}>
-            {cards.map((card) => (
-              <div key={card.key} className={`review-look${card.on ? '' : ' off'}`}>
-                <button type="button" className="review-pick cover" aria-pressed={card.on} disabled={!card.usable} aria-label={card.kind === 'new' ? t('Додати образ «{name}»', { name: card.name }) : t('Оновити «{name}»', { name: card.name })} onClick={card.toggle}>
-                  <LookCollage slots={card.slots} marked={card.marked} />
-                  <PickMark on={card.on} />
-                </button>
-                <span className="review-eyebrow">{[db.capsules.find((c) => c.id === card.capsuleId)?.name, t(card.kind === 'new' ? 'новий' : 'оновлено')].filter(Boolean).join(' · ')}</span>
-                <span className="nm">{card.name}{card.why && <InfoMark title={card.name} text={card.why} />}</span>
-              </div>
-            ))}
+          <section className="review-section first" aria-label={t('Образи')}>
+            <h2 className="review-eyebrow ink">{t('Образи')}</h2>
+            <div className="review-looks">
+              {cards.map((card) => (
+                <div key={card.key} className={`review-look${card.on ? '' : ' off'}`}>
+                  <button type="button" className="review-pick cover" aria-pressed={card.on} disabled={!card.usable} aria-label={card.kind === 'new' ? t('Додати образ «{name}»', { name: card.name }) : t('Оновити «{name}»', { name: card.name })} onClick={card.toggle}>
+                    <LookCollage slots={card.slots} marked={card.marked} />
+                    <PickMark on={card.on} />
+                  </button>
+                  <span className="review-eyebrow">{[db.capsules.find((c) => c.id === card.capsuleId)?.name, t(card.kind === 'new' ? 'новий' : 'оновлений')].filter(Boolean).join(' · ')}</span>
+                  <span className="nm"><WithMark text={card.name} mark={card.why && <InfoMark title={card.name} text={card.why} />} /></span>
+                </div>
+              ))}
+            </div>
           </section>
         )}
         {ids.length > 0 && (
@@ -213,7 +225,8 @@ function ReadyReview({ batch, switcher }: { batch: UploadBatch; switcher: ReactN
                 const art = r.art ?? r.photo;
                 const c = choices.items[id];
                 const dup = dupOf(id);
-                const note = [batch.itemDrafts?.find((d) => d.itemId === id)?.why, dup && t('схоже на «{title}»', { title: dup.title })].filter(Boolean).join(' · ');
+                // The possible original is named on its own toggle, so the note keeps only the reason.
+                const note = batch.itemDrafts?.find((d) => d.itemId === id)?.why ?? '';
                 const keep = c.action === 'confirm';
                 return (
                   <div key={id} className={`review-item${keep ? '' : ' off'}`}>
@@ -222,12 +235,12 @@ function ReadyReview({ batch, switcher }: { batch: UploadBatch; switcher: ReactN
                       <PickMark on={keep} />
                     </button>
                     <div className="review-item-text">
-                      <span className="nm">{item.title}{note && <InfoMark title={item.title} text={note} />}</span>
+                      <span className="nm"><WithMark text={item.title} mark={note && <InfoMark title={item.title} text={note} />} /></span>
                       {capsules.length > 0 && (
                         <div className="filters review-toggles" role="group" aria-label={t('Капсули')}>
                           {capsules.map((cap) => {
                             const on = c.capsuleIds.includes(cap.id);
-                            return <button key={cap.id} type="button" className={on ? 'on' : undefined} aria-pressed={on} disabled={!keep} onClick={() => setItem(id, { capsuleIds: on ? c.capsuleIds.filter((x) => x !== cap.id) : [...c.capsuleIds, cap.id] })}>{cap.name}</button>;
+                            return <button key={cap.id} type="button" className={on ? 'on' : undefined} aria-pressed={on} disabled={!keep} onClick={() => setItem(id, { capsuleIds: on ? c.capsuleIds.filter((x) => x !== cap.id) : [...c.capsuleIds, cap.id] })}><ToggleMark on={on} />{cap.name}</button>;
                           })}
                         </div>
                       )}
@@ -235,13 +248,13 @@ function ReadyReview({ batch, switcher }: { batch: UploadBatch; switcher: ReactN
                         const need = db.needs.find((n) => n.id === cv.needId);
                         return need && (
                           <div key={coverKey(cv)} className="filters review-toggles" role="group" aria-label={t('Покупка «{title}»', { title: need.title })}>
-                            <button type="button" className={coverOn(cv) ? 'on' : undefined} aria-pressed={coverOn(cv)} disabled={!keep} onClick={() => flipCover(cv)}>{t('Закриває «{title}»', { title: need.title })}</button>
+                            <button type="button" className={coverOn(cv) ? 'on' : undefined} aria-pressed={coverOn(cv)} disabled={!keep} onClick={() => flipCover(cv)}><ToggleMark on={coverOn(cv)} />{t('Закриває «{title}»', { title: need.title })}</button>
                           </div>
                         );
                       })}
                       {dup && (
-                        <div className="filters review-toggles" role="group" aria-label={t('Що з річчю «{title}»', { title: item.title })}>
-                          <button type="button" className={c.action === 'merge' ? 'on' : undefined} aria-pressed={c.action === 'merge'} onClick={() => setItem(id, { action: c.action === 'merge' ? 'confirm' : 'merge' })}>{t(c.action === 'merge' ? 'Це дубль' : 'Це дубль?')}</button>
+                        <div className="filters review-toggles review-dup" role="group" aria-label={t('Що з річчю «{title}»', { title: item.title })}>
+                          <button type="button" className={c.action === 'merge' ? 'on' : undefined} aria-pressed={c.action === 'merge'} onClick={() => setItem(id, { action: c.action === 'merge' ? 'confirm' : 'merge' })}><ToggleMark on={c.action === 'merge'} />{t(c.action === 'merge' ? 'Це дубль «{title}»' : 'Це дубль «{title}»?', { title: dup.title })}</button>
                         </div>
                       )}
                       {lostDup.includes(id) && <span className="review-warn small" role="alert">{t('Оригінал дубля вже недоступний — обери іншу дію')}</span>}
@@ -255,6 +268,18 @@ function ReadyReview({ batch, switcher }: { batch: UploadBatch; switcher: ReactN
       </div>
     </>
   );
+}
+
+/** A title whose info mark never wraps alone: the mark stays with the last word. */
+function WithMark({ text, mark }: { text: string; mark?: ReactNode }) {
+  if (!mark) return <>{text}</>;
+  const cut = text.lastIndexOf(' ');
+  return <>{cut > 0 ? text.slice(0, cut + 1) : ''}<span className="nowrap">{text.slice(cut + 1)}{mark}</span></>;
+}
+
+/** The small mark before a capsule word: in (✓) or not yet (+). */
+function ToggleMark({ on }: { on: boolean }) {
+  return <span className="toggle-mark" aria-hidden="true">{on ? <Check size={11} strokeWidth={2.6} /> : <Plus size={11} strokeWidth={2.2} />}</span>;
 }
 
 /** The quiet round mark on a picture that is chosen (filled) or left out (empty ring). */
