@@ -244,10 +244,37 @@ h1, h2, h3, h4, h5, p { margin: 0; }
 .gtile .cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 26px 10px 9px; background: linear-gradient(180deg, transparent, rgba(0,0,0,.55)); color: #fff; font-size: 12px; opacity: 0; transition: opacity .2s; }
 .gtile:hover .cap { opacity: 1; }
 
-.collage { display: grid; grid-template-columns: 1.2fr 1fr; grid-template-rows: minmax(0, 1fr); gap: 8px; padding: 14px; background: #fff; }
-.collage.n1 { grid-template-columns: 1fr; }
-.collage.n2 { grid-template-columns: 1fr 1fr; }
-.collage .side { display: grid; gap: 8px; min-height: 0; }
+.collage { display: grid; grid-template-rows: minmax(0, 1fr); padding: 14px; background: #fff; }
+/* As worn: one line of top, bottom and shoes; the outer layer and accessories stand to its left. */
+.collage.worn { grid-template-columns: minmax(0, 44fr) minmax(0, 44fr); gap: 0 3%; padding: 7% 6%; }
+.collage.worn.alone { grid-template-columns: minmax(0, 1fr); }
+.collage.worn.extras { grid-template-columns: minmax(0, 24fr) minmax(0, 46fr); padding-right: 14%; }
+/* A new piece is named beside it, so the line leaves room for the word on its right. */
+.collage.worn.noted { grid-template-columns: minmax(0, 42fr) minmax(0, 37fr); padding: 5% 16% 5% 4%; }
+.collage.worn.noted.extras { grid-template-columns: minmax(0, 24fr) minmax(0, 46fr); }
+.collage.worn.noted.alone { grid-template-columns: minmax(0, 1fr); padding-inline: 18%; }
+/* The liked or disliked mark in a tile's corner stays clear of the clothes. */
+.mosaic.n1:has(.corner-r) .cell .collage.worn:not(.alone), .mosaic:not(.n1):has(.corner-r) .cell:nth-child(2) .collage.worn:not(.alone) { padding-top: 46px; }
+.lay-side, .lay-line { display: grid; min-width: 0; min-height: 0; }
+.lay-side { row-gap: 4%; }
+.lay-line { row-gap: 1%; }
+.extras .lay-side { align-content: center; }
+/* Each cell measures itself; the garment's box is the largest of its proportions (--r) that fits. */
+.lay { --word: 0px; container-type: size; display: grid; grid-template: "a" minmax(0, 1fr) / minmax(0, 1fr); place-items: center; min-width: 0; min-height: 0; }
+.lay > .piece { --r: .8; grid-area: a; width: min(100cqw, (100cqh - var(--word)) * var(--r)); aspect-ratio: var(--r); min-height: 0; border-radius: 0; overflow: visible; background: none; }
+.lay > .piece > img { display: block; width: 100%; height: 100%; padding: 0; object-fit: contain; }
+.lay > .piece.ph { --r: 1; padding: 0; background: none; }
+.lay-side > .lay:not(.accessories, .shoes) { align-items: start; }
+.lay-line > .lay.top { align-items: end; }
+.lay-line > .lay:is(.bottom, .shoes) { align-items: start; }
+.lay-line > .lay:only-child { align-items: center; }
+/* Accessories keep their true, smaller size beside a coat or jacket. */
+.worn:not(.extras) > .lay-side > .lay:is(.accessories, .shoes) > .piece { width: min(60cqw, (100cqh - var(--word)) * var(--r)); }
+.lay-side > .lay.new { --word: 16px; }
+.lay-new { position: absolute; z-index: 1; font-size: 10px; font-weight: 500; line-height: 1; letter-spacing: .1em; text-transform: uppercase; white-space: nowrap; color: var(--ink-2); }
+.piece:not(.ph, [data-in]) > .lay-new { visibility: hidden; }
+.lay-line .lay-new { left: calc(100% + 6px); top: 50%; transform: translateY(-50%); }
+.lay-side .lay-new { left: 50%; top: calc(100% + 6px); transform: translateX(-50%); }
 .piece { position: relative; border-radius: 10px; overflow: hidden; background: #fff; min-height: 0; display: grid; place-items: center; }
 .piece img { width: 100%; height: 100%; object-fit: contain; mix-blend-mode: multiply; }
 .piece.ph { background: #f6f6f7; color: var(--ink-2); padding: 12px; text-align: center; font-size: 12px; line-height: 1.3; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; }
@@ -355,7 +382,7 @@ h1, h2, h3, h4, h5, p { margin: 0; }
 .capsule-card .cover.mosaic.n3 .cell:first-child { grid-row: span 2; }
 .capsule-card .cover.mosaic.n4 { grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; }
 .capsule-card .cover.mosaic .cell { position: relative; background: #fff; overflow: hidden; min-height: 0; }
-.capsule-card .cover.mosaic .cell img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: center top; padding: 6px 0 2px; }
+.capsule-card .cover.mosaic .cell .look-art > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; object-position: center top; padding: 6px 0 2px; }
 .capsule-card .cover.mosaic .render-ph { font-size: 11px; }
 .look-page { display: grid; grid-template-columns: minmax(280px, 460px) minmax(0, 1fr); gap: 34px; align-items: start; }
 .look-hero { display: flex; flex-direction: column; gap: 12px; position: sticky; top: 16px; }
@@ -734,11 +761,10 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 .own-pick.on { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
 .sib .img { position: relative; }
 .wtile.add .img { display: grid; place-items: center; color: var(--muted); border-style: dashed; }
-.capsule-card .cover.mosaic .cell .look-art .collage { padding: 6px; gap: 4px; }
-.appear .ai .collage { padding: 4px; gap: 3px; }
 .term-i { position: relative; display: inline-grid; place-items: center; width: 18px; height: 18px; margin-left: 5px; vertical-align: -3px; border-radius: 50%; color: var(--muted); cursor: help; }
 .term-i:hover, .term-i:focus-visible { color: var(--ink); background: var(--hover); outline: none; }
 .term-pop { position: fixed; z-index: 300; width: min(300px, calc(100vw - 24px)); display: flex; flex-direction: column; gap: 12px; padding: 12px 14px; background: #fff; border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); font-size: 12.5px; line-height: 1.4; font-weight: 400; color: var(--ink-2); text-align: left; white-space: normal; cursor: default; }
+@media (max-width: 640px) { .term-pop { width: calc(100vw - 32px); } }
 .term-card { display: flex; flex-direction: column; gap: 4px; }
 .term-card b { font-size: 13.5px; color: var(--ink); font-weight: 600; }
 .term-card i { font-style: normal; color: var(--muted); }
@@ -1260,17 +1286,12 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 .review-pick { position: relative; display: block; width: 100%; padding: 0; border-radius: 6px; overflow: hidden; background: #f4f2ee; text-align: left; }
 .review-pick > :not(.pick-mark) { transition: opacity .25s; }
 .review-pick:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.review-pick.cover { aspect-ratio: 1; }
-.review-pick.cover .collage { position: absolute; inset: 0; background: transparent; }
-.review-pick.cover .collage .piece { background: transparent; }
-.review-pick.cover .collage .piece > img { position: absolute; inset: 0; padding: 4px; }
-.piece.ph.marked > .ico { outline: 1px solid var(--ink); }
-.collage .piece.marked > img { outline: 1px solid rgba(24, 24, 27, .5); outline-offset: 2px; border-radius: 3px; }
-/* The review sizes the new piece's picture to itself, so its fine frame hugs the photo, not the cell. */
-.review-pick.cover .collage .piece.marked > img { inset: 4px; margin: auto; width: auto; height: auto; max-width: calc(100% - 8px); max-height: calc(100% - 8px); padding: 0; object-fit: contain; }
+.review-pick.cover { aspect-ratio: 4 / 5; }
+.review-pick.cover .collage { position: absolute; inset: 0; background: inherit; }
 .review-look.off .review-pick > :not(.pick-mark), .review-item.off .review-pick > :not(.pick-mark) { opacity: .38; }
-.review-look > .review-eyebrow, .review-look > .nm, .review-item .nm { transition: opacity .25s; }
-.review-look.off > .review-eyebrow, .review-look.off > .nm, .review-item.off .nm { opacity: .45; }
+/* Left out: the picture fades and the words go grey, never too pale to read. */
+.review-look > .nm, .review-item .nm { transition: color .25s; }
+.review-look.off > .nm, .review-item.off .nm, .review-item.off .filters.review-toggles button:not(.on) { color: var(--muted); }
 .pick-mark { position: absolute; top: 10px; right: 10px; z-index: 2; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; background: #fff; box-shadow: inset 0 0 0 1.5px var(--ink-2); color: #fff; transition: transform .12s; }
 .review-pick:active .pick-mark { transform: scale(.88); }
 .pick-mark.on { background: var(--ink); box-shadow: none; }
@@ -1294,7 +1315,7 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 .filters.review-dup .toggle-mark { height: 1.35em; }
 .review-page .nm .nowrap { display: inline-block; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .filters.review-dup button.on { font-weight: 600; color: var(--ink); }
-.filters.review-toggles button:disabled { opacity: .45; cursor: default; }
+.filters.review-toggles button:disabled { color: var(--muted); font-weight: 500; cursor: default; }
 .review-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; font-size: 14px; color: var(--faint); }
 .review-steps li { padding-left: 18px; position: relative; }
 .review-steps li::before { content: ''; position: absolute; left: 0; top: 0.55em; width: 7px; height: 7px; border-radius: 50%; border: 1px solid currentColor; }
@@ -1318,10 +1339,12 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 @media (max-width: 560px) {
   .review-looks { grid-template-columns: 1fr; gap: 30px; }
   .review-look { max-width: none; }
-  .review-items { grid-template-columns: 1fr; gap: 20px; }
+  .review-items { grid-template-columns: 1fr; gap: 36px; }
   .review-item { display: grid; grid-template-columns: 96px minmax(0, 1fr); column-gap: 14px; row-gap: 0; align-items: center; }
   .review-item-text { display: contents; }
   .review-item > .review-pick.img { grid-row: 1; margin-bottom: 6px; }
+  .review-pick.img > img { padding: 16px; }
+  .review-pick.img > .pick-mark { top: 5px; right: 5px; }
   .review-item .nm { grid-column: 2; grid-row: 1; margin: 0; }
   .review-item .review-toggles, .review-item .review-warn { grid-column: 1 / -1; }
 }

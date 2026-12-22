@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Info } from 'lucide-react';
 import { t } from '../i18n.ts';
@@ -60,6 +60,7 @@ export function termsIn(...texts: (string | undefined)[]) {
  */
 function InfoPop({ label, children }: { label: string; children: ReactNode }) {
   const ref = useRef<HTMLSpanElement>(null);
+  const popRef = useRef<HTMLSpanElement>(null);
   const [at, setAt] = useState<{ left: number; top?: number; bottom?: number } | null>(null);
   useEffect(() => {
     if (!at) return;
@@ -74,10 +75,23 @@ function InfoPop({ label, children }: { label: string; children: ReactNode }) {
   const open = () => {
     const r = ref.current?.getBoundingClientRect();
     if (!r) return;
-    const width = Math.min(300, window.innerWidth - 24);
-    const left = Math.max(12, Math.min(r.left - 12, window.innerWidth - width - 12));
-    setAt(r.bottom > window.innerHeight * 0.6 ? { left, bottom: window.innerHeight - r.top + 6 } : { left, top: r.bottom + 6 });
+    // Phones: the note takes the page's own width instead of hanging off to one side.
+    const phone = window.innerWidth <= 640;
+    const left = phone ? 16 : Math.max(12, Math.min(r.left - 12, window.innerWidth - 312));
+    setAt({ left, top: r.bottom + 6 });
   };
+  // Below the mark while it fits above the phone's bottom bar; otherwise above the whole name, never over the words it explains.
+  useLayoutEffect(() => {
+    const mark = ref.current;
+    const pop = popRef.current?.getBoundingClientRect();
+    if (!at || at.top === undefined || !mark || !pop) return;
+    const name = (mark.closest('.nm') ?? mark).getBoundingClientRect();
+    const rail = document.querySelector('.rail')?.getBoundingClientRect();
+    const floor = rail && rail.top > window.innerHeight / 2 ? rail.top : window.innerHeight;
+    const below = floor - 8 - pop.top;
+    const above = name.top - 14;
+    if (pop.height > below && above > below) setAt({ left: at.left, bottom: window.innerHeight - name.top + 2 });
+  }, [at]);
   return (
     <span
       ref={ref}
@@ -103,7 +117,7 @@ function InfoPop({ label, children }: { label: string; children: ReactNode }) {
       }}
     >
       <Info size={13} />
-      {at && <span className="term-pop" style={at} role="tooltip">{children}</span>}
+      {at && <span ref={popRef} className="term-pop" style={at} role="tooltip">{children}</span>}
     </span>
   );
 }

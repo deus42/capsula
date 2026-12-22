@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import sharp from 'sharp';
+import sharp, { type Sharp } from 'sharp';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -182,7 +182,7 @@ export function dropThumbnails(dataDir: string, rel: string) {
   }
   const thumbs = path.join(dataDir, 'media', 'thumbs');
   const prefix = `${rel.replace(/[^\w.-]/g, '_')}-`;
-  const match = (name: string) => name.startsWith(prefix) && /^\d+\.jpg$/.test(name.slice(prefix.length));
+  const match = (name: string) => name.startsWith(prefix) && /^\d+(-cut)?\.jpg$/.test(name.slice(prefix.length));
   try {
     for (const f of fs.readdirSync(thumbs)) if (match(f)) fs.rmSync(path.join(thumbs, f), { force: true });
   } catch {
@@ -197,17 +197,25 @@ export function dropThumbnails(dataDir: string, rel: string) {
   }
 }
 
+/** A studio packshot's empty margin cut away, so a collage can lay the garment itself out; a photo with no plain light backdrop stays whole. */
+async function cutMargins(src: string): Promise<Sharp> {
+  const upright = await sharp(src).rotate().flatten({ background: '#fff' }).toBuffer();
+  const corner = await sharp(upright).extract({ left: 0, top: 0, width: 1, height: 1 }).raw().toBuffer();
+  return Math.min(...corner) < 225 ? sharp(upright) : sharp(upright).trim({ threshold: 12 });
+}
+
 /** Lazily builds a cached JPEG thumbnail with sharp (EXIF-upright, never enlarged); concurrent requests share one run. */
-export async function thumbnail(projectRoot: string, dataDir: string, key: string, relPath: string, size = 720) {
+export async function thumbnail(projectRoot: string, dataDir: string, key: string, relPath: string, size = 720, cut = false) {
   const dir = path.join(dataDir, 'media', 'thumbs');
   fs.mkdirSync(dir, { recursive: true });
-  const out = path.join(dir, `${key.replace(/[^\w.-]/g, '_')}-${size}.jpg`);
+  const out = path.join(dir, `${key.replace(/[^\w.-]/g, '_')}-${size}${cut ? '-cut' : ''}.jpg`);
   const src = path.join(projectRoot, relPath);
   if (fs.existsSync(out) && fs.statSync(out).mtimeMs >= fs.statSync(src).mtimeMs) return out;
   const pending = inflight.get(out);
   if (pending) return pending;
   const tmp = `${out}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.jpg`;
-  const job = sharp(src).rotate().resize({ width: size, height: size, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 82 }).toFile(tmp)
+  const job = (cut ? cutMargins(src) : Promise.resolve(sharp(src).rotate()))
+    .then((image) => image.resize({ width: size, height: size, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 82 }).toFile(tmp))
     // A format sharp cannot read falls back to macOS `sips` on the owner's Mac.
     .catch((e: unknown) => (process.platform === 'darwin' ? run('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '82', '-Z', String(size), src, '--out', tmp]) : Promise.reject(e)))
     .then(() => {

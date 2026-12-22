@@ -368,7 +368,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const file = resolveAllowed(root, store.dataDir, rel);
     if (!fs.existsSync(file)) return send(res, 404, { error: 'Файл не знайдено' });
     const size = snapWidth(Number(url.searchParams.get('w')) || 480);
-    const thumb = await thumbnail(root, store.dataDir, rel, rel, size);
+    const thumb = await thumbnail(root, store.dataDir, rel, rel, size, url.searchParams.get('cut') === '1');
     return sendFile(res, thumb, 'private, max-age=86400');
   }
 

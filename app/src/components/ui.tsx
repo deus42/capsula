@@ -2,13 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowUp, Check, Footprints, ImagePlus, Layers, Loader2, PersonStanding, RefreshCw, Shirt, ThumbsDown, ThumbsUp, Upload, Watch, X } from 'lucide-react';
-import type { Category, Job, Look, Photo, PhotoKind, Slots, Suggestion } from '../api.ts';
+import type { Category, Job, Look, Photo, PhotoKind, SlotKey, Slots, Suggestion } from '../api.ts';
 import { quotaNote, thumb, uploadFile } from '../api.ts';
 import { useApp, useDb } from '../store.tsx';
 import { api } from '../api.ts';
 import { ratingOf } from '../rating.ts';
 import type { LookView, ResolvedRef } from '../lib.ts';
-import { REF_KIND_LABEL, currentCover, indoorOnly, expectedSeconds, jobProgress, lookJob, missingInfo, piecesOf, progressShare, canRenderSuggestion, suggestionJob, suggestionJobNote, suggestionRender } from '../lib.ts';
+import { REF_KIND_LABEL, currentCover, indoorOnly, expectedSeconds, jobProgress, lookJob, missingInfo, piecesOf, progressShare, resolveRef, canRenderSuggestion, suggestionJob, suggestionJobNote, suggestionRender } from '../lib.ts';
 import { TermInfo } from '../pages/Glossary.tsx';
 import { t } from '../i18n.ts';
 
@@ -267,24 +267,43 @@ export function Empty({ icon, title, children }: { icon: ReactNode; title: strin
   );
 }
 
+/** Trousers in the icon set's own line: the set has none. */
+function Trousers({ size, short }: { size: number; short: boolean }) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d={short ? 'M6 6h12l2 12h-6.5L12 11l-1.5 7H4z' : 'M7 2h10l2 20h-5L12 9l-2 13H5z'} />
+    </svg>
+  );
+}
+
 export function CategoryIcon({ category, size = 18 }: { category?: Category; size?: number }) {
   if (category === 'shoes') return <Footprints size={size} />;
   if (category === 'accessories') return <Watch size={size} />;
   if (category === 'outerwear') return <Layers size={size} />;
+  if (category === 'trousers' || category === 'shorts') return <Trousers size={size} short={category === 'shorts'} />;
   return <Shirt size={size} />;
 }
 
-export function Piece({ r, w = 520, marked = false }: { r: ResolvedRef; w?: number; marked?: boolean }) {
+export function Piece({ r, w = 520, word }: { r: ResolvedRef; w?: number; word?: string }) {
+  const note = word && <span className="lay-new">{word}</span>;
   if (r.art) {
+    // The box takes the garment's own proportions once they are known, so a word beside it stands at its edge.
+    const fit = (img: HTMLImageElement) => {
+      const box = img.parentElement!;
+      if (img.naturalWidth) box.style.setProperty('--r', String(img.naturalWidth / img.naturalHeight));
+      box.dataset.in = '';
+    };
     return (
-      <div className={`piece${marked ? ' marked' : ''}`} title={`${r.title} — ${t(REF_KIND_LABEL[r.kind])}`}>
-        <img src={thumb(r.art, w)} alt={r.title} loading="lazy" />
+      <div className="piece" title={`${r.title} — ${t(REF_KIND_LABEL[r.kind])}`}>
+        <img src={thumb(r.art, w, true)} alt={r.title} loading="lazy" onLoad={(e) => fit(e.currentTarget)} onError={(e) => fit(e.currentTarget)} />
+        {note}
       </div>
     );
   }
   return (
-    <div className={`piece ph${marked ? ' marked' : ''}`} title={`${r.title} — ${t(REF_KIND_LABEL[r.kind])}`}>
+    <div className="piece ph" title={`${r.title} — ${t(REF_KIND_LABEL[r.kind])}`}>
       <span className="ico"><CategoryIcon category={r.category} size={18} /></span>
+      {note}
     </div>
   );
 }
@@ -475,31 +494,44 @@ export function Missing({ look }: { look: Look }) {
   </>;
 }
 
-/** A look's pieces as a collage; `marked` (`kind-id` keys) outlines the pieces to notice, such as the new ones. */
+/**
+ * A look's pieces laid out as they are worn: top, bottom and shoes on one line, the outer layer and accessories
+ * beside them. `marked` (`kind-id` keys) are the pieces to notice, such as the new ones: a quiet word names them.
+ */
 export function LookCollage({ slots, max = 5, marked }: { slots: Slots; max?: number; marked?: Set<string> }) {
   const db = useDb();
-  const on = (r: ResolvedRef) => Boolean(marked?.has(`${r.ref.kind}-${r.ref.id}`));
+  const on = (p: { r: ResolvedRef }) => Boolean(marked?.has(`${p.r.ref.kind}-${p.r.ref.id}`));
   // Marked pieces are never the ones cut: the last unmarked ones give way to them, in their own order.
-  const all = piecesOf(db, slots);
-  let pieces = all.filter((r, i) => i < max || on(r));
+  let pieces = LAY_ORDER.flatMap((slot) => slots[slot].map((ref) => ({ slot, r: resolveRef(db, ref) }))).filter((p, i) => i < max || on(p));
   while (pieces.length > max) {
-    const drop = pieces.findLastIndex((r) => !on(r));
+    const drop = pieces.findLastIndex((p) => !on(p));
     if (drop < 0) break;
     pieces = pieces.filter((_, i) => i !== drop);
   }
   pieces = pieces.slice(0, max);
-  if (pieces.length === 0) return <div className="collage n1"><div className="piece ph"><Shirt size={20} /><span>{t('Образ порожній')}</span></div></div>;
-  if (pieces.length <= 2) return <div className={`collage n${pieces.length}`}>{pieces.map((r) => <Piece key={r.ref.id} r={r} marked={on(r)} />)}</div>;
-  const [first, ...rest] = pieces;
+  if (pieces.length === 0) return <div className="collage"><div className="piece ph"><Shirt size={20} /><span>{t('Образ порожній')}</span></div></div>;
+  // One top, one bottom and one pair of shoes make the line; whatever else the look has stands beside it.
+  const worn = (['top', 'bottom', 'shoes'] as const).flatMap((slot) => pieces.find((p) => p.slot === slot) ?? []);
+  const line = worn.length ? worn : pieces;
+  const side = pieces.filter((p) => !line.includes(p));
+  const small = (p: { slot: SlotKey }) => p.slot === 'accessories' || p.slot === 'shoes';
+  const rows = (list: typeof pieces, share: (p: (typeof pieces)[number]) => number) => ({ gridTemplateRows: list.map((p) => `minmax(0, ${share(p)}fr)`).join(' ') });
+  const cell = (p: (typeof pieces)[number]) => (
+    <div key={`${p.r.ref.kind}-${p.r.ref.id}`} className={`lay ${p.slot}${on(p) ? ' new' : ''}`}>
+      <Piece r={p.r} w={small(p) || max < 4 ? 480 : 720} word={on(p) ? t('нова') : undefined} />
+    </div>
+  );
   return (
-    <div className="collage">
-      <Piece r={first} w={720} marked={on(first)} />
-      <div className="side" style={{ gridTemplateRows: `repeat(${rest.length}, minmax(0, 1fr))` }}>
-        {rest.map((r) => <Piece key={`${r.ref.kind}-${r.ref.id}`} r={r} w={360} marked={on(r)} />)}
-      </div>
+    <div className={`collage worn${side.length ? (side.every(small) ? ' extras' : '') : ' alone'}${pieces.some(on) ? ' noted' : ''}`}>
+      {side.length > 0 && <div className="lay-side" style={rows(side, (p) => (small(p) ? 17 : 62))}>{side.map(cell)}</div>}
+      <div className="lay-line" style={rows(line, (p) => LINE_SHARE[p.slot])}>{line.map(cell)}</div>
     </div>
   );
 }
+
+const LAY_ORDER: SlotKey[] = ['layer', 'top', 'bottom', 'shoes', 'accessories'];
+/** Height of each piece on the line, in the proportions of a dressed person. */
+const LINE_SHARE: Record<SlotKey, number> = { layer: 45, top: 34, bottom: 46, shoes: 15, accessories: 17 };
 
 export interface SubNavItem {
   key: string;

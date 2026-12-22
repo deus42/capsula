@@ -137,5 +137,6 @@ export async function getLog(jobId: string) {
   return parse<{ log: string }>(await fetch(`/api/jobs/${encodeURIComponent(jobId)}/log`));
 }
 
-export const thumb = (p: string, w = 720) => `/thumb/${p.split('/').map(encodeURIComponent).join('/')}?w=${w}`;
+/** `cut`: the picture without its empty studio margin (collages). */
+export const thumb = (p: string, w = 720, cut = false) => `/thumb/${p.split('/').map(encodeURIComponent).join('/')}?w=${w}${cut ? '&cut=1' : ''}`;
 export const media = (p: string) => `/media/${p.split('/').map(encodeURIComponent).join('/')}`;
