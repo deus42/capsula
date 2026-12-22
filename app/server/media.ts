@@ -197,11 +197,23 @@ export function dropThumbnails(dataDir: string, rel: string) {
   }
 }
 
-/** A studio packshot's empty margin cut away, so a collage can lay the garment itself out; a photo with no plain light backdrop stays whole. */
+/**
+ * A studio packshot's empty margin cut away, so a collage can lay the garment itself out; a photo with no plain light
+ * backdrop stays whole. The margin is measured on a small copy: on the full picture it takes several times longer.
+ */
 async function cutMargins(src: string): Promise<Sharp> {
-  const upright = await sharp(src).rotate().flatten({ background: '#fff' }).toBuffer();
-  const corner = await sharp(upright).extract({ left: 0, top: 0, width: 1, height: 1 }).raw().toBuffer();
-  return Math.min(...corner) < 225 ? sharp(upright) : sharp(upright).trim({ threshold: 12 });
+  const upright = () => sharp(src).rotate().flatten({ background: '#fff' });
+  const { data, info } = await upright().resize({ width: 480, height: 480, fit: 'inside', withoutEnlargement: true }).raw().toBuffer({ resolveWithObject: true });
+  if (Math.min(...data.subarray(0, info.channels)) < 225) return upright();
+  const small = sharp(data, { raw: { width: info.width, height: info.height, channels: info.channels } });
+  const { info: cut } = await small.trim({ threshold: 12 }).raw().toBuffer({ resolveWithObject: true });
+  const { width, height } = (await sharp(src).metadata()).autoOrient;
+  const scale = width / info.width;
+  const x = -(cut.trimOffsetLeft ?? 0);
+  const y = -(cut.trimOffsetTop ?? 0);
+  const left = Math.floor(x * scale);
+  const top = Math.floor(y * scale);
+  return upright().extract({ left, top, width: Math.min(width, Math.ceil((x + cut.width) * scale)) - left, height: Math.min(height, Math.ceil((y + cut.height) * scale)) - top });
 }
 
 /** Lazily builds a cached JPEG thumbnail with sharp (EXIF-upright, never enlarged); concurrent requests share one run. */
