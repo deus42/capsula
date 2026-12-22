@@ -284,7 +284,7 @@ export function CategoryIcon({ category, size = 18 }: { category?: Category; siz
   return <Shirt size={size} />;
 }
 
-export function Piece({ r, w = 520, word }: { r: ResolvedRef; w?: number; word?: string }) {
+export function Piece({ r, w = 520, word, eager = false }: { r: ResolvedRef; w?: number; word?: string; eager?: boolean }) {
   const note = word && <span className="lay-new">{word}</span>;
   if (r.art) {
     // The box takes the garment's own proportions once they are known, so a word beside it stands at its edge.
@@ -295,7 +295,7 @@ export function Piece({ r, w = 520, word }: { r: ResolvedRef; w?: number; word?:
     };
     return (
       <div className="piece" title={`${r.title} — ${t(REF_KIND_LABEL[r.kind])}`}>
-        <img src={thumb(r.art, w, true)} alt={r.title} loading="lazy" onLoad={(e) => fit(e.currentTarget)} onError={(e) => fit(e.currentTarget)} />
+        <img src={thumb(r.art, w, true)} alt={r.title} loading={eager ? 'eager' : 'lazy'} onLoad={(e) => fit(e.currentTarget)} onError={(e) => fit(e.currentTarget)} />
         {note}
       </div>
     );
@@ -431,7 +431,7 @@ export function LookArt({ look, w = 700, max, busy, label = false, reviewLatest 
   const job = busy === false ? undefined : lookJob(db, look.id, busy === true, look.variantId);
   return (
     <span className="look-art">
-      {cover ? <img src={thumb(cover.imagePath, w)} alt={look.name} loading={eager ? 'eager' : 'lazy'} /> : <LookCollage slots={look.slots} max={max} />}
+      {cover ? <img src={thumb(cover.imagePath, w)} alt={look.name} loading={eager ? 'eager' : 'lazy'} /> : <LookCollage slots={look.slots} max={max} eager={eager} />}
       {job && <JobBar job={job} label={label} />}
     </span>
   );
@@ -497,8 +497,9 @@ export function Missing({ look }: { look: Look }) {
 /**
  * A look's pieces laid out as they are worn: top, bottom and shoes on one line, the outer layer and accessories
  * beside them. `marked` (`kind-id` keys) are the pieces to notice, such as the new ones: a quiet word names them.
+ * `eager`: in a swiped card, where a browser may not ask for the pictures of a slide that is still out of sight.
  */
-export function LookCollage({ slots, max = 5, marked }: { slots: Slots; max?: number; marked?: Set<string> }) {
+export function LookCollage({ slots, max = 5, marked, eager }: { slots: Slots; max?: number; marked?: Set<string>; eager?: boolean }) {
   const db = useDb();
   const on = (p: { r: ResolvedRef }) => Boolean(marked?.has(`${p.r.ref.kind}-${p.r.ref.id}`));
   // Marked pieces are never the ones cut: the last unmarked ones give way to them, in their own order.
@@ -518,7 +519,7 @@ export function LookCollage({ slots, max = 5, marked }: { slots: Slots; max?: nu
   const rows = (list: typeof pieces, share: (p: (typeof pieces)[number]) => number) => ({ gridTemplateRows: list.map((p) => `minmax(0, ${share(p)}fr)`).join(' ') });
   const cell = (p: (typeof pieces)[number]) => (
     <div key={`${p.r.ref.kind}-${p.r.ref.id}`} className={`lay ${p.slot}${on(p) ? ' new' : ''}`}>
-      <Piece r={p.r} w={small(p) || max < 4 ? 480 : 720} word={on(p) ? t('нова') : undefined} />
+      <Piece r={p.r} w={small(p) || max < 4 ? 480 : 720} word={on(p) ? t('нова') : undefined} eager={eager} />
     </div>
   );
   return (
