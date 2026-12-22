@@ -5,6 +5,7 @@
   --frame: #fbfbfb;
   --surface: #ffffff;
   --sunken: #f4f4f5;
+  --stone: #f4f2ee;
   --line: #e7e7e9;
   --line-strong: #d4d4d8;
   --ink: #18181b;
@@ -244,7 +245,8 @@ h1, h2, h3, h4, h5, p { margin: 0; }
 .gtile .cap { position: absolute; left: 0; right: 0; bottom: 0; padding: 26px 10px 9px; background: linear-gradient(180deg, transparent, rgba(0,0,0,.55)); color: #fff; font-size: 12px; opacity: 0; transition: opacity .2s; }
 .gtile:hover .cap { opacity: 1; }
 
-.collage { display: grid; grid-template-rows: minmax(0, 1fr); padding: 14px; background: #fff; }
+/* Warm, so white clothes keep their edges. */
+.collage { display: grid; grid-template-rows: minmax(0, 1fr); padding: 14px; background: var(--stone); }
 /* As worn: one line of top, bottom and shoes; the outer layer and accessories stand to its left. */
 .collage.worn { grid-template-columns: minmax(0, 44fr) minmax(0, 44fr); gap: 0 3%; padding: 7% 6%; }
 .collage.worn.alone { grid-template-columns: minmax(0, 1fr); }
@@ -1285,11 +1287,11 @@ button.wtile { border: 0; background: none; padding: 0; font: inherit; color: in
 .review-looks { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 34px 22px; }
 .review-look { max-width: 460px; }
 .review-look, .review-item { display: flex; flex-direction: column; min-width: 0; }
-.review-pick { position: relative; display: block; width: 100%; padding: 0; border-radius: 6px; overflow: hidden; background: #f4f2ee; text-align: left; }
+.review-pick { position: relative; display: block; width: 100%; padding: 0; border-radius: 6px; overflow: hidden; background: var(--stone); text-align: left; }
 .review-pick > :not(.pick-mark) { transition: opacity .25s; }
 .review-pick:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .review-pick.cover { aspect-ratio: 4 / 5; }
-.review-pick.cover .collage { position: absolute; inset: 0; background: inherit; }
+.review-pick.cover .collage { position: absolute; inset: 0; }
 .review-look.off .review-pick > :not(.pick-mark), .review-item.off .review-pick > :not(.pick-mark) { opacity: .38; }
 /* Left out: the picture fades and the words go grey, never too pale to read. */
 .review-look > .nm, .review-item .nm { transition: color .25s; }
